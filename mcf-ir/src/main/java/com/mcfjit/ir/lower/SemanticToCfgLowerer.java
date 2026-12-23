@@ -286,7 +286,7 @@ public final class SemanticToCfgLowerer {
         }
 
         Builder ctx = new Builder(fn, pack, promoted, promotedMap, effects, liveness, snapshots,
-                enableSnapshotElimination, strictQuota);
+                enableSnapshotElimination, strictQuota, captureTopLevelResult);
         int entryId = ctx.newBlock();
         int exitId = ctx.newBlock();
         ctx.exitBlockId = exitId;
@@ -301,7 +301,7 @@ public final class SemanticToCfgLowerer {
             }
         }
 
-        ctx.lowerRegion(fn.body(), captureTopLevelResult);
+        ctx.lowerRegion(fn.body(), false);
 
         if (!ctx.isTerminated()) {
             ctx.emit(new LoweredInst.Jump(exitId));
@@ -353,6 +353,10 @@ public final class SemanticToCfgLowerer {
         for (IrOp op : body.ops()) {
             if (op instanceof IrOp.WriteState ws) {
                 seenRead |= collectExprScoreReadsMask(ws.value(), promoted, promotedMap, pack);
+                if (ws.ensurePresentSrc() != null) {
+                    Integer eIdx = promotedMap.get(ws.ensurePresentSrc());
+                    if (eIdx != null) seenRead |= (1L << eIdx);
+                }
                 if (ws.target() instanceof StateLoc.Score sc) {
                     Integer idx = promotedMap.get(sc.slot());
                     if (idx != null) {
@@ -365,7 +369,8 @@ public final class SemanticToCfgLowerer {
             } else if (op instanceof IrOp.Intrinsic intr) {
                 String n = intr.desc().name();
                 if (n.equals("score.div") || n.equals("score.mod") || n.equals("score.get")
-                        || n.equals("score.reset") || n.equals("score.enable") || n.equals("score.swap")) {
+                        || n.equals("score.reset") || n.equals("score.enable") || n.equals("score.swap")
+                        || n.equals("score.ensure_present")) {
                     for (Expr a : intr.args()) {
                         if (a instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
                             Integer idx = promotedMap.get(ss);
@@ -471,6 +476,7 @@ public final class SemanticToCfgLowerer {
         final SelectorAliasAnalysis.SnapshotAnalysis snapshots;
         final boolean enableSnapshotElimination;
         final boolean strictQuota;
+        final boolean captureTopLevelResult;
 
         final List<List<LoweredInst>> blocks = new ArrayList<>();
         final Deque<ActiveStore> activeStores = new ArrayDeque<>();
@@ -516,7 +522,8 @@ public final class SemanticToCfgLowerer {
                 ContextLivenessAnalysis liveness,
                 SelectorAliasAnalysis.SnapshotAnalysis snapshots,
                 boolean enableSnapshotElimination,
-                boolean strictQuota
+                boolean strictQuota,
+                boolean captureTopLevelResult
         ) {
             this.fn = fn;
             this.pack = pack;
@@ -527,6 +534,7 @@ public final class SemanticToCfgLowerer {
             this.snapshots = snapshots;
             this.enableSnapshotElimination = enableSnapshotElimination;
             this.strictQuota = strictQuota;
+            this.captureTopLevelResult = captureTopLevelResult;
             this.nextSyntheticLocalId = findMaxLocalId(fn.body()) + 1;
         }
 
@@ -665,7 +673,7 @@ public final class SemanticToCfgLowerer {
         }
 
         void emitFailureCommits(int line, boolean insideReturnRun) {
-            if (!activeStores.isEmpty() || insideReturnRun) {
+            if (!activeStores.isEmpty() || insideReturnRun || captureTopLevelResult) {
                 emit(new LoweredInst.SetLastResult(false, 0, line));
                 if (!activeStores.isEmpty()) {
                     emitStoreCommits(line);
@@ -688,7 +696,7 @@ public final class SemanticToCfgLowerer {
         }
 
         void lowerOp(IrOp op, boolean insideReturnRun) {
-            boolean needResult = !activeStores.isEmpty() || insideReturnRun;
+            boolean needResult = !activeStores.isEmpty() || insideReturnRun || captureTopLevelResult;
             int line = op.sourceLine();
 
             switch (op) {
@@ -742,10 +750,14 @@ public final class SemanticToCfgLowerer {
                         lowerRegion(g.elseBody(), insideReturnRun);
                         if (!isTerminated()) emit(new LoweredInst.Jump(mergeBlock, line));
                     } else {
-                        if (needResult) {
+                        if (terminalGuard && needResult) {
+                            // Terminal `execute store ... if/unless <cond>` fails with ERROR_CONDITIONAL_FAILED -> commits 0!
                             emit(new LoweredInst.SetLastResult(false, 0, line));
                             emitStoreCommits(line);
                         }
+                        // Non-terminal empty fork does NOT overwrite lastSuccess/lastResult: under `return run`,
+                        // IrOp.Return already initialized (false, 0) on entry, so skipping here preserves any
+                        // earlier succeeding iteration in an enclosing ForEachEntity fork!
                         emit(new LoweredInst.Jump(mergeBlock, line));
                     }
 
@@ -782,10 +794,7 @@ public final class SemanticToCfgLowerer {
                         lowerRegion(sw.defaultBody(), insideReturnRun);
                         if (!isTerminated()) emit(new LoweredInst.Jump(mergeBlock, line));
                     } else {
-                        if (needResult) {
-                            emit(new LoweredInst.SetLastResult(false, 0, line));
-                            emitStoreCommits(line);
-                        }
+                        // Do not clobber lastSuccess/lastResult (IrOp.Return already initialized (false, 0) on entry).
                         emit(new LoweredInst.Jump(mergeBlock, line));
                     }
 
@@ -861,7 +870,7 @@ public final class SemanticToCfgLowerer {
                     } else {
                         Expr retVal = r.value();
                         boolean hasAnyStores = !activeStores.isEmpty() || !detachedReturnRunStores.isEmpty();
-                        if (hasAnyStores || insideReturnRun) {
+                        if (hasAnyStores || insideReturnRun || captureTopLevelResult) {
                             if (r.isFail()) {
                                 emit(new LoweredInst.SetLastResult(false, 0, line));
                             } else if (retVal instanceof Expr.Const c) {
@@ -910,7 +919,9 @@ public final class SemanticToCfgLowerer {
                             snap, bodyBlock, emptyBlock, exitBlock, line));
 
                     setCurrent(emptyBlock);
-                    emitFailureCommits(line, insideReturnRun);
+                    // MC 1.20.3+ BuildContexts.execute: 0-entity fork never fires outer store callbacks and
+                    // must not clobber prior fork iterations' lastSuccess/lastResult (IrOp.Return already
+                    // initialized (false, 0) on entry for FallthroughTask).
                     emit(new LoweredInst.Jump(exitBlock, line));
 
                     setCurrent(bodyBlock);
@@ -974,6 +985,13 @@ public final class SemanticToCfgLowerer {
                         targetReloadMask = targetEff.scoreReloadMask(promoted, pack);
                     }
                     emitFlushMask(valFlushMask | targetFlushMask, line);
+                    if (ws.ensurePresentSrc() != null && ws.target() instanceof StateLoc.Score dstSc) {
+                        List<Expr> ensureArgs = dstProm >= 0
+                                ? List.of(Expr.Const.ofObj(ws.ensurePresentSrc()))
+                                : List.of(Expr.Const.ofObj(ws.ensurePresentSrc()), Expr.Const.ofObj(dstSc.slot()));
+                        emit(new LoweredInst.IntrinsicInst(OpRegistry.SCORE_ENSURE_PRESENT,
+                                ensureArgs, -1, false, line));
+                    }
                     emit(new LoweredInst.WriteStateInst(ws.target(), ws.value(), dstProm, needResult, line));
                     emitLoadMask(targetReloadMask, line);
                     if (needResult) {
@@ -1036,7 +1054,7 @@ public final class SemanticToCfgLowerer {
                     }
 
                     emit(new LoweredInst.CallInst(call.target(), call.args(), call.callSiteId(),
-                            desc, prepacked, needResult, exitBlockId, line));
+                            desc, prepacked, needResult, exitBlockId, line, insideReturnRun));
                     emitLoadMask(reloadMask, line);
                     if (needResult) emitCalleeReturnCommit(line, insideReturnRun);
                 }
@@ -1071,8 +1089,22 @@ public final class SemanticToCfgLowerer {
                     emitFlushMask(flushMask, line);
                     if (desc.materializeCtx()) emit(new LoweredInst.CtxMaterialize(line));
 
+                    if ((desc == OpRegistry.SCORE_DIV || desc == OpRegistry.SCORE_MOD)
+                            && intr.args().size() >= 2
+                            && intr.args().get(0) instanceof Expr.Const cDst && cDst.value() instanceof ScoreSlot dstSlot
+                            && intr.args().get(1) instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sc
+                            && !sc.slot().equals(dstSlot)) {
+                        int dstPromIdx = promotedIdx(dstSlot);
+                        List<Expr> ensureArgs = dstPromIdx >= 0
+                                ? List.of(Expr.Const.ofObj(sc.slot()))
+                                : List.of(Expr.Const.ofObj(sc.slot()), Expr.Const.ofObj(dstSlot));
+                        emit(new LoweredInst.IntrinsicInst(OpRegistry.SCORE_ENSURE_PRESENT,
+                                ensureArgs, -1, false, line));
+                    }
                     boolean cap = needResult && desc.producesResult();
-                    emit(new LoweredInst.IntrinsicInst(desc, intr.args(), intr.dstLocal(), cap, line));
+                    boolean intrReturnRun = insideReturnRun
+                            && (desc == OpRegistry.FN_INVOKE_RESOLVED || desc == OpRegistry.FN_INVOKE_RESOLVED_WITH_DATA);
+                    emit(new LoweredInst.IntrinsicInst(desc, intr.args(), intr.dstLocal(), cap, line, intrReturnRun));
 
                     emitLoadMask(reloadMask, line);
                     if (cap) emitStoreCommits(line);
@@ -1083,7 +1115,8 @@ public final class SemanticToCfgLowerer {
         private boolean isDirectPromotedScoreIntrinsic(IrOp.Intrinsic intr) {
             String n = intr.desc().name();
             if (!n.equals("score.get") && !n.equals("score.reset") && !n.equals("score.enable")
-                    && !n.equals("score.div") && !n.equals("score.mod") && !n.equals("score.swap")) {
+                    && !n.equals("score.div") && !n.equals("score.mod") && !n.equals("score.swap")
+                    && !n.equals("score.ensure_present")) {
                 return false;
             }
             if (intr.args().isEmpty() || !(intr.args().get(0) instanceof Expr.Const c) || !(c.value() instanceof ScoreSlot s)) {

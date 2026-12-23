@@ -272,7 +272,7 @@ public final class CfgGraph {
                     qc.weight(), remap.applyAsInt(qc.bailoutBlockId()), qc.strictOnly(), qc.unconditional(), qc.sourceLine());
             case LoweredInst.CallInst ci -> new LoweredInst.CallInst(
                     ci.target(), ci.args(), ci.callSiteId(), ci.macroDesc(), ci.prepackedStaticMacroArgs(),
-                    ci.captureResult(), remap.applyAsInt(ci.bailoutBlockId()), ci.sourceLine());
+                    ci.captureResult(), remap.applyAsInt(ci.bailoutBlockId()), ci.sourceLine(), ci.returnRunMode());
             case LoweredInst.ExitInst ignored -> inst;
             case LoweredInst.SlotLoad ignored -> inst;
             case LoweredInst.SlotFlush ignored -> inst;

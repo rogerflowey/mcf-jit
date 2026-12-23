@@ -287,6 +287,94 @@ final class JsonPredicateLowererTest {
         assertTrue(containsOp(safeRes.expr(), OpRegistry.PREDICATE_EVAL_INLINE));
     }
 
+    @Test
+    void mc263TypeSchemaPreservesExact32BitIntBoundsAndScoresAbove2To24() {
+        JsonPredicateLowerer lowerer = JsonPredicateLowerer.DEFAULT;
+        // 16777217 (2^24 + 1) rounds to 16777216 under 32-bit float; MC 26.3+ "type" schema uses exact int!
+        String entityScores263 = """
+                {
+                  "type": "minecraft:entity_scores",
+                  "entity": "this",
+                  "scores": { "big": 16777217 }
+                }
+                """;
+        var res1 = lowerer.lowerJsonString(entityScores263, null, Options.DEFAULT_COMMAND);
+        assertTrue(res1.fullyNative());
+        assertTrue(containsIntConst(res1.expr(), 16777217),
+                "MC 26.3+ entity_scores must preserve exact 32-bit int 16777217, got: " + res1.expr());
+        assertFalse(containsIntConst(res1.expr(), 16777216),
+                "MC 26.3+ entity_scores must NOT float-truncate 16777217 to 16777216");
+
+        String valueCheck263 = """
+                {
+                  "type": "minecraft:value_check",
+                  "value": { "type": "minecraft:score", "target": "this", "score": "big" },
+                  "range": { "min": 16777217, "max": 16777219 }
+                }
+                """;
+        var res2 = lowerer.lowerJsonString(valueCheck263, null, Options.DEFAULT_COMMAND);
+        assertTrue(res2.fullyNative());
+        assertFalse(containsOp(res2.expr(), OpRegistry.PRED_ROUND_SCALED),
+                "MC 26.3+ ints.ScoreboardValue must NOT emit float-rounding PRED_ROUND_SCALED");
+        assertTrue(containsRangeBounds(res2.expr(), 16777217, 16777219),
+                "MC 26.3+ value_check must preserve exact int range [16777217..16777219], got: " + res2.expr());
+    }
+
+    @Test
+    void mc263BudgetOverflowFallbackUsesNamedRefForStringsAndTypeKeyForArrays() {
+        // Tight node budget = 2 so array of string refs + objects overflows mid-list
+        JsonPredicateLowerer tight = JsonPredicateLowerer.builder()
+                .maxRefDepth(16).maxExpandedNodes(2).maxNestingDepth(16).build();
+        List<JsonElement> decodedNodes = new ArrayList<>();
+        Options opts = new Options(
+                id -> null,
+                Map.of(),
+                PredicateLowerer.ContextMode.COMMAND,
+                el -> {
+                    decodedNodes.add(el.deepCopy());
+                    // Simulate MC 26.3+ DIRECT_CODEC: only accepts JsonObject with "type" (never "condition" / String / JsonArray)
+                    if (el.isJsonObject() && el.getAsJsonObject().has("type") && !el.getAsJsonObject().has("condition")) {
+                        return new FakeLootCondition(el.toString());
+                    }
+                    return null;
+                });
+
+        // 1. Array of bare string refs hitting budget overflow must produce a valid "type": "minecraft:all_of" residual
+        var resArr = tight.lowerJsonString("[\"ns:p1\", \"ns:p2\", \"ns:p3\"]", null, opts);
+        assertFalse(containsOp(resArr.expr(), OpRegistry.PREDICATE_EVAL_INLINE),
+                "MC 26.3+ array overflow must decode cleanly via 'type' discriminator, not fail to inline JSON: " + resArr.expr());
+        assertTrue(containsOp(resArr.expr(), FrontendOps.PRED_RESIDUAL_COND),
+                "Expected decoded residual condition on MC 26.3+ array overflow");
+
+        // 2. Single bare string reference hitting depth/budget overflow must emit PREDICATE_EVAL_REF (never raw String to DIRECT_CODEC)
+        JsonPredicateLowerer tiny = JsonPredicateLowerer.builder()
+                .maxRefDepth(1).maxExpandedNodes(1).maxNestingDepth(16).build();
+        var resStr = tiny.lowerJsonString("{\"type\":\"minecraft:inverted\",\"term\":\"ns:leaf\"}", null, opts);
+        assertTrue(containsOp(resStr.expr(), OpRegistry.PREDICATE_EVAL_REF),
+                "Bare string reference fallback must emit PREDICATE_EVAL_REF, got: " + resStr.expr());
+        assertFalse(containsOp(resStr.expr(), OpRegistry.PREDICATE_EVAL_INLINE));
+    }
+
+    private static boolean containsIntConst(Expr e, int target) {
+        if (e instanceof Expr.Const c) return c.value() instanceof Integer i && i == target;
+        if (e instanceof Expr.Unary u) return containsIntConst(u.operand(), target);
+        if (e instanceof Expr.Binary b) return containsIntConst(b.lhs(), target) || containsIntConst(b.rhs(), target);
+        if (e instanceof Expr.InRange ir) return containsIntConst(ir.value(), target);
+        if (e instanceof Expr.Query q) {
+            for (Expr a : q.args()) if (containsIntConst(a, target)) return true;
+        }
+        return false;
+    }
+
+    private static boolean containsRangeBounds(Expr e, int min, int max) {
+        if (e instanceof Expr.InRange ir) {
+            return Integer.valueOf(min).equals(ir.range().min()) && Integer.valueOf(max).equals(ir.range().max());
+        }
+        if (e instanceof Expr.Unary u) return containsRangeBounds(u.operand(), min, max);
+        if (e instanceof Expr.Binary b) return containsRangeBounds(b.lhs(), min, max) || containsRangeBounds(b.rhs(), min, max);
+        return false;
+    }
+
     // ---- Helpers ----
 
     private static boolean containsOp(Expr e, OpDesc desc) {

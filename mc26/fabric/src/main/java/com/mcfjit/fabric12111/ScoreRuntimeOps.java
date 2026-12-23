@@ -955,6 +955,17 @@ public final class ScoreRuntimeOps {
         return true;
     }
 
+    public static void ensureNamedScorePresent(ServerLevel level, String holder, String objective) {
+        ServerScoreboard sb = level.getScoreboard();
+        drainIfActive(sb);
+        Objective obj = getObjectiveCached(level, sb, objective);
+        if (obj == null) return;
+        ScoreHolder sh = ServerRuntimeCaches.forLevel(level).holderForName(holder);
+        if (sb.getPlayerScoreInfo(sh, obj) == null) {
+            sb.getOrCreatePlayerScore(sh, obj, false);
+        }
+    }
+
     public static int resetNamedScore(ServerLevel level, String holder, String objective) {
         ServerScoreboard sb = level.getScoreboard();
         drainIfActive(sb);
@@ -1024,6 +1035,17 @@ public final class ScoreRuntimeOps {
         if (obj == null || obj.getCriteria().isReadOnly()) return false;
         sb.getOrCreatePlayerScore(entity, obj).set(value);
         return true;
+    }
+
+    public static void ensureEntityScorePresent(ServerLevel level, Entity entity, String objective) {
+        if (entity == null) return;
+        ServerScoreboard sb = level.getScoreboard();
+        drainIfActive(sb);
+        Objective obj = getObjectiveCached(level, sb, objective);
+        if (obj == null) return;
+        if (sb.getPlayerScoreInfo(entity, obj) == null) {
+            sb.getOrCreatePlayerScore(entity, obj, false);
+        }
     }
 
     public static int resetEntityScore(ServerLevel level, Entity entity, String objective) {

@@ -13,11 +13,13 @@ import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
+import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.pass.IrPassPipeline;
+import com.mcfjit.ir.verify.IrVerifier;
 import com.mcfjit.jit.abi.BridgeDomain;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
@@ -37,8 +39,10 @@ import com.mojang.serialization.JsonOps;
 import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.EntityAnchorArgument;
+import net.minecraft.commands.execution.CommandQueueEntry;
 import net.minecraft.commands.execution.ExecutionContext;
 import net.minecraft.commands.execution.Frame;
+import net.minecraft.commands.execution.tasks.CallFunction;
 import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.commands.functions.InstantiatedFunction;
 import net.minecraft.commands.functions.MacroFunction;
@@ -445,6 +449,7 @@ public final class ServerJitManager implements AutoCloseable {
     private final LongAdder jitEntryInvocations = new LongAdder();
     private final LongAdder tier0VanillaInvocations = new LongAdder();
     private final AtomicLong opaqueFallbackCount = new AtomicLong(0);
+    private final AtomicLong verifyFailureCount = new AtomicLong(0);
     private final LongAdder macroTemplateFastDispatches = new LongAdder();
     private final LongAdder packratTier4Hits = new LongAdder();
     private final AtomicLong objectiveSnapshotCount = new AtomicLong(0);
@@ -491,14 +496,30 @@ public final class ServerJitManager implements AutoCloseable {
     private record CompiledKey(ResourceId id, boolean isMacro) {}
     private record CachedObjectiveSnapshot(long epoch, Object scoreboard, int objectiveCount, Map<String, ObjectiveKind> kinds) {}
 
+    public static boolean isVerifyEnabled() {
+        return HiddenClassLoader.isGlobalVerifyEnabled();
+    }
+
+    public long verifyFailureCount() {
+        return verifyFailureCount.get();
+    }
+
+    void recordVerifyFailure(String scope, Throwable cause) {
+        verifyFailureCount.incrementAndGet();
+        LOGGER.error("[mcf-jit VERIFY] Verification failure in {}: {}", scope, cause.toString(), cause);
+    }
+
     private ServerJitManager(MinecraftServer server) {
         this.server = server;
+        boolean verify = isVerifyEnabled();
         RuntimeConfig config = RuntimeConfig.builder(ABI)
                 .pipeline(IrPassPipeline.structuralOnly())
                 .enableSlotPromotion(true)
                 .splitBudgetBytes(McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES)
                 .tier1Threshold(T1_THRESHOLD)
                 .asyncCompileOpThreshold(DEFAULT_ASYNC_COMPILE_OP_THRESHOLD)
+                .verifyIrOnCompile(verify)
+                .verifyBytecodeOnCompile(verify)
                 .constPoolLinker(entry -> {
                     if (isClosed()) return entry;
                     Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
@@ -532,6 +553,10 @@ public final class ServerJitManager implements AutoCloseable {
 
             @Override
             public void onCompileFailed(ResourceId fnId, long generationId, boolean async, Throwable cause) {
+                if (cause instanceof IrVerifier.IrVerificationException || cause instanceof AssertionError) {
+                    recordVerifyFailure(fnId.toString(), cause);
+                    return;
+                }
                 LOGGER.warn("Failed to JIT-compile {} ({}), using Vanilla fallback", fnId, cause.toString());
             }
 
@@ -1058,7 +1083,10 @@ public final class ServerJitManager implements AutoCloseable {
                     || Thread.currentThread().isInterrupted()) {
                 return null;
             }
-            IrPack optPack = IrPassPipeline.structuralOnly().run(rawPack);
+            boolean verify = isVerifyEnabled();
+            IrPack optPack = verify
+                    ? IrPassPipeline.structuralOnly().runWithStats(rawPack, irFn.id(), new AnalysisManager(), true).pack()
+                    : IrPassPipeline.structuralOnly().run(rawPack);
             IrFunction optFn = optPack.function(irFn.id());
             if (optFn == null) {
                 return null;
@@ -1070,9 +1098,21 @@ public final class ServerJitManager implements AutoCloseable {
             ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(optPack, effects);
             SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true);
             McfBytecodeCompiler compiler = new McfBytecodeCompiler(ABI, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES);
-            return compiler.compileFusedMacro(optFn, optPack, lowerer, effects, liveness, runtime, prologueSpec);
+            McfBytecodeCompiler.CompiledFusedArtifact art =
+                    compiler.compileFusedMacro(optFn, optPack, lowerer, effects, liveness, runtime, prologueSpec);
+            if (verify && art != null) {
+                if (art.lowered() != null) {
+                    IrVerifier.assertValid(art.lowered());
+                }
+                HiddenClassLoader.verifyBytecode(art.bytecode(), ServerJitManager.class.getClassLoader());
+            }
+            return art;
         } catch (VirtualMachineError vme) {
             throw vme;
+        } catch (IrVerifier.IrVerificationException | AssertionError ve) {
+            recordVerifyFailure("tier4:" + irFn.id(), ve);
+            if (HiddenClassLoader.isGlobalVerifyFailFast()) throw ve;
+            return null;
         } catch (Throwable t) {
             LOGGER.debug("Tier-4 single-class compilation declined for {}: {}", irFn.id(), t.toString());
             return null;
@@ -1173,7 +1213,10 @@ public final class ServerJitManager implements AutoCloseable {
         }
         try {
             IrPack rawPack = buildTier4ClosurePack(gen, irFn, objKinds);
-            IrPack optPack = IrPassPipeline.structuralOnly().run(rawPack);
+            boolean verify = isVerifyEnabled();
+            IrPack optPack = verify
+                    ? IrPassPipeline.structuralOnly().runWithStats(rawPack, irFn.id(), new AnalysisManager(), true).pack()
+                    : IrPassPipeline.structuralOnly().run(rawPack);
             IrFunction optFn = optPack.function(irFn.id());
             if (optFn == null) {
                 return null;
@@ -1185,6 +1228,12 @@ public final class ServerJitManager implements AutoCloseable {
             McfBytecodeCompiler compiler = new McfBytecodeCompiler(ABI, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES);
             McfBytecodeCompiler.CompiledArtifact art = compiler.compileFunction(
                     optFn, optPack, lowerer, effects, liveness, runtime);
+            if (verify) {
+                if (art.lowered() != null) {
+                    IrVerifier.assertValid(art.lowered());
+                }
+                HiddenClassLoader.verifyBytecode(art.bytecode(), ServerJitManager.class.getClassLoader());
+            }
             if (isClosed() || this.activeGeneration != gen || this.tier4Generation.get() != t4Gen) {
                 return null;
             }
@@ -1197,6 +1246,10 @@ public final class ServerJitManager implements AutoCloseable {
             return loaded.entryHandle();
         } catch (VirtualMachineError vme) {
             throw vme;
+        } catch (IrVerifier.IrVerificationException | AssertionError ve) {
+            recordVerifyFailure("tier4-p2:" + irFn.id(), ve);
+            if (HiddenClassLoader.isGlobalVerifyFailFast()) throw ve;
+            return null;
         } catch (Throwable t) {
             LOGGER.debug("Tier-4 Phase-2 compilation declined for {}: {}", irFn.id(), t.toString());
             return null;
@@ -2269,6 +2322,8 @@ public final class ServerJitManager implements AutoCloseable {
             int ctxFlags,
             CompoundTag macroArgs
     ) {
+        boolean shortCircuitReturn = state.returnRunTagCall;
+        state.returnRunTagCall = false;
         List<ResourceId> targets = resolveTagTargetIds(tagId);
         ServerFunctionLibrary lib = this.activeGeneration.library;
         if (lib != null) {
@@ -2309,6 +2364,11 @@ public final class ServerJitManager implements AutoCloseable {
                 }
             }
             if (state.hasReturned) {
+                if (shortCircuitReturn) {
+                    state.lastSuccess = state.returnSuccess;
+                    state.lastResult = state.returnValue;
+                    return;
+                }
                 anyRet = true;
                 anySucc |= state.returnSuccess;
                 sumVal += state.returnValue;
@@ -2390,17 +2450,25 @@ public final class ServerJitManager implements AutoCloseable {
         CommandDispatcher<CommandSourceStack> disp = dispatcher();
         if (disp == null) return true;
 
+        // Match Vanilla FunctionCommand.queueFunctionsNoReturn: inner commands clear callbacks so
+        // retCb fires ONLY on explicit /return (not on every top-level command inside the callee!).
+        // Queue CallFunction directly with retCb (ExecutionContext.queueInitialFunctionCall attaches
+        // its 4th arg to the unused depth-0 top frame and passes css.callback() to CallFunction!).
+        CommandResultCallback retCb = (success, value) -> {
+            state.hasReturned = true;
+            state.returnSuccess = success;
+            state.returnValue = value;
+            state.lastSuccess = success;
+            state.lastResult = value;
+        };
         CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
-                state, level, exec, x, y, z, yaw, pitch, ctxFlags,
-                (success, value) -> {
-                    state.hasReturned = true;
-                    state.returnSuccess = success;
-                    state.returnValue = value;
-                });
+                state, level, exec, x, y, z, yaw, pitch, ctxFlags, CommandResultCallback.EMPTY);
         try {
             InstantiatedFunction<CommandSourceStack> inst = fn.instantiate(macroArgs, disp);
             CommandDispatchRuntimeOps.runSynchronouslyInFreshContext(level, state,
-                    ctx -> ExecutionContext.queueInitialFunctionCall(ctx, inst, css, css.callback()));
+                    ctx -> ctx.queueNext(new CommandQueueEntry<>(
+                            new Frame(0, CommandResultCallback.EMPTY, ctx.frameControlForDepth(0)),
+                            new CallFunction<>(inst, retCb, false).bind(css))));
             return true;
         } catch (net.minecraft.commands.FunctionInstantiationException e) {
             state.hasReturned = true;

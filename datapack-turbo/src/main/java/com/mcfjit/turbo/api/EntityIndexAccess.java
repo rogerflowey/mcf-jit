@@ -199,6 +199,13 @@ public interface EntityIndexAccess {
     int trackedCount();
 
     /**
+     * Returns all currently indexed non-empty tag names in this level (read-only view).
+     */
+    default Set<String> indexedTagNames() {
+        return Collections.emptySet();
+    }
+
+    /**
      * Returns the number of distinct non-empty entity tags currently indexed.
      */
     int indexedTagCount();

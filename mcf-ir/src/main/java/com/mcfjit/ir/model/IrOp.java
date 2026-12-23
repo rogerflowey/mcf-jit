@@ -179,13 +179,20 @@ public sealed interface IrOp permits
     /**
      * Unified state write targeting ANY {@link StateLoc} (Local, 5D Ctx, Score, Storage, EntityField, EntityTag).
      * Reading state into a local is simply {@code WriteState(Local(dst, type), Expr.Load(src), false, line)}.
+     * When {@code ensurePresentSrc} is non-null (from {@code scoreboard players operation dst <op> src}),
+     * matches Vanilla's {@code getOrCreatePlayerScore(src)} by materializing {@code src = 0} if absent.
      */
     record WriteState(
             StateLoc target,
             Expr value,
             boolean countsQuota,
-            int sourceLine
+            int sourceLine,
+            ScoreSlot ensurePresentSrc
     ) implements IrOp {
+        public WriteState(StateLoc target, Expr value, boolean countsQuota, int sourceLine) {
+            this(target, value, countsQuota, sourceLine, null);
+        }
+
         public WriteState {
             Objects.requireNonNull(target, "target");
             Objects.requireNonNull(value, "value");

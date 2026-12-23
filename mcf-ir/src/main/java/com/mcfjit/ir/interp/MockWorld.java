@@ -929,6 +929,14 @@ public final class MockWorld {
         return objMap != null && objMap.remove(holder) != null;
     }
 
+    public List<String> getTrackedScoreHolders() {
+        Set<String> holders = new LinkedHashSet<>();
+        for (Map<String, Integer> objMap : scores.values()) {
+            holders.addAll(objMap.keySet());
+        }
+        return new ArrayList<>(holders);
+    }
+
     public long scoreMapAccessCount() { return shared.scoreMapAccessCount; }
     public void resetPerfCounters() {
         shared.scoreMapAccessCount = 0;

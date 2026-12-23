@@ -137,3 +137,44 @@ These packs were strictly withheld from development benchmarks during tuning:
 | **5 Active Geomean** | **9.98×+** | **7.30×** | — | 1.24× | 0.95× | — | Broken |
 
 > **Modpack Compatibility Verified**: `mcf-jit` (w/ JiJ `datapack-turbo`) + **Lithium `0.21.4`** + **Moonrise `0.9.0-beta.4`** boots cleanly on `stellarity` + `BACAP` (7,151 functions) with **0 errors, 0 warnings, 0 Mixin conflicts**, and **508/508** bit-exact advancement parity (`LOCATION` **80.19×**, `INVENTORY_CHANGED` **18.81×**).
+
+---
+
+## 8. Reproducible Evaluation, Conformance & Arbitrary Datapack Parity Verification
+
+All correctness suites, arbitrary-datapack differential checks, and Phase 3 3-way ablation benchmarks are self-contained in this repository and runnable with one command on real-Mixin headless Fabric Dedicated Servers (with zero production overhead when harness JVM flags are unset):
+
+```bash
+# 1. Cross-version real-Mixin conformance E2E + /reload + full EntityType NBT audit
+./scripts/run-conformance.sh 1.21.11
+./scripts/run-conformance.sh 26.4.1
+
+# 2. Verify ANY arbitrary datapack (.zip or directory) against pure Vanilla (with optional tick-buffered player replay & 2x-Vanilla RNG masking)
+./scripts/verify-datapack.sh 1.21.11 /path/to/datapack.zip --ticks 100 --auto-mask-rng --require-jit
+./scripts/verify-datapack.sh 1.21.11 /path/to/datapack.zip --replay /path/to/player-trace.jsonl --ticks 200
+
+# 3. Generate & E2E-fuzz randomized .mcfunction datapacks + fake-player input traces against real Vanilla MC
+python3 scripts/gen-fuzz-datapack.py /tmp/fuzz42 --seed 42 --mc-version 1.21.11
+./scripts/verify-datapack.sh 1.21.11 /tmp/fuzz42 --setup-cmd "function fuzz:setup" --fn fuzz:tick --ticks 25 --fuzz-player-seed 42 --require-jit
+
+# 4. Reproducible Phase 3 3-way ablation (Vanilla vs Turbo vs MCF-JIT+Turbo), tail latency, heap allocation & regression gate
+./scripts/run-eval.sh 1.21.11 --compare-baseline evaluation/baselines/1.21.11.json
+./scripts/run-eval.sh 26.4.1 --compare-baseline evaluation/baselines/26.4.1.json
+```
+
+### Checked-In Phase 3 Reproducible Baselines (`evaluation/datapack/`, Direct `#minecraft:tick`, 10/10 Bit-Exact)
+
+Full tables (including 95% CI, P95/P99, Warmup P99, Entity Scaling `N=50→200→500`, and Advancement Trigger numbers) are stored in [`evaluation/baselines/1.21.11.md`](../evaluation/baselines/1.21.11.md) and [`evaluation/baselines/26.4.1.md`](../evaluation/baselines/26.4.1.md):
+
+| Workload | `1.21.11` Speedup (Turbo / **JIT+Turbo**) | `1.21.11` Alloc/t (V → **JIT**) | `26.4.1` Speedup (Turbo / **JIT+Turbo**) | `26.4.1` Alloc/t (V → **JIT**) | Parity |
+|---|---:|---:|---:|---:|:---:|
+| `compute_loop` | 1.01× / **23.67×** | 11,136 KB → **0.9 KB (-100.0%)** | 1.00× / **19.29×** | 11,089 KB → **0.9 KB (-100.0%)** | BIT-EXACT |
+| `raycast_5d` | 1.04× / **8.66×** | 3,480 KB → **0.8 KB (-100.0%)** | 1.03× / **9.37×** | 3,518 KB → **0.8 KB (-100.0%)** | BIT-EXACT |
+| `entity_nbt_read` | 5.40× / **8.14×** | 3,196 KB → **48.9 KB (-98.5%)** | 4.39× / **6.29×** | 2,535 KB → **42.2 KB (-98.3%)** | BIT-EXACT |
+| `switch_128` | 0.95× / **7.84×** | 2,184 KB → **0.8 KB (-100.0%)** | 0.85× / **5.37×** | 2,170 KB → **0.8 KB (-100.0%)** | BIT-EXACT |
+| `storage_nbt_pred` | 1.14× / **2.68×** | 165.1 KB → **2.3 KB (-98.6%)** | 1.11× / **2.23×** | 165.2 KB → **2.9 KB (-98.3%)** | BIT-EXACT |
+| `selector_50 / 200 / 500` | 1.36–1.68× / **1.77–2.05×** | 158–194 KB → **13.6–22.0 KB** | 1.44–1.64× / **1.76–1.95×** | 138–175 KB → **12.0–20.6 KB** | BIT-EXACT |
+| `macro_tier4` *(120×/t)* | 1.20× / **0.93×** | 582.6 KB → **152.6 KB (-73.8%)** | 1.26× / **1.10×** | 620.5 KB → **150.8 KB (-75.7%)** | BIT-EXACT |
+| **Active Geomean (9)** | **1.42× / 3.95×** | **111.80× less alloc** | **1.39× / 3.58×** | **107.72× less alloc** | **10/10 PASS** |
+| **Adv `INVENTORY_CHANGED`** | **176.84×** *(100.0% skip)* | — | **168.71×** *(100.0% skip)* | — | **PASS** |
+

@@ -141,6 +141,10 @@ public final class Mc12111RuntimeOps {
         return ScoreRuntimeOps.setEntityScoreChecked(level, entity, objective, value);
     }
 
+    public static void ensureEntityScorePresent(ServerLevel level, Entity entity, String objective) {
+        ScoreRuntimeOps.ensureEntityScorePresent(level, entity, objective);
+    }
+
     public static void setEntityScore(ServerLevel level, Entity entity, String objective, int value) {
         ScoreRuntimeOps.setEntityScore(level, entity, objective, value);
     }
@@ -159,6 +163,10 @@ public final class Mc12111RuntimeOps {
 
     public static boolean setNamedScoreChecked(ServerLevel level, String holder, String objective, int value) {
         return ScoreRuntimeOps.setNamedScoreChecked(level, holder, objective, value);
+    }
+
+    public static void ensureNamedScorePresent(ServerLevel level, String holder, String objective) {
+        ScoreRuntimeOps.ensureNamedScorePresent(level, holder, objective);
     }
 
     public static void setNamedScore(ServerLevel level, String holder, String objective, int value) {

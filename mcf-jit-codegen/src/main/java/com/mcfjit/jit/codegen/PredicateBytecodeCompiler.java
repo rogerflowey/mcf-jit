@@ -244,6 +244,9 @@ public final class PredicateBytecodeCompiler {
             UnaryOperator<Object> constPoolLinker
     ) {
         CompiledPredicateArtifact art = compile(debugName, predicateExpr, residualLeafDecoder);
+        if (HiddenClassLoader.isGlobalVerifyEnabled()) {
+            HiddenClassLoader.verifyBytecode(art.bytecode(), abi.levelClass().getClassLoader());
+        }
         ConstPool pool = (constPoolLinker != null) ? art.constPool().map(constPoolLinker) : art.constPool();
         return HiddenClassLoader.defineHidden(art.bytecode(), pool, art.entryMethodName(), predicateMethodType());
     }

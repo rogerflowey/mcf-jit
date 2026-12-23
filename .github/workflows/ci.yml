@@ -83,6 +83,11 @@ jobs:
           print("Verified 8 MC 1.21.x production remapped JARs cleanly.")
           PY
 
+      - name: Run real-Mixin headless conformance server (MC 1.21.1 & 1.21.11, -Dmcfjit.verify=true)
+        run: |
+          ./scripts/run-conformance.sh 1.21.1
+          ./scripts/run-conformance.sh 1.21.11
+
       - name: Upload all 8 built MC 1.21.x mod JARs
         uses: actions/upload-artifact@v4
         with:
@@ -164,6 +169,9 @@ jobs:
           assert count == 6, f"Expected 6 JARs, got {count}"
           print("Verified 6 MC 26.x production JARs cleanly.")
           PY
+
+      - name: Run real-Mixin headless conformance server (MC 26.4.1, -Dmcfjit.verify=true)
+        run: ./scripts/run-conformance.sh 26.4.1
 
       - name: Upload all 6 built MC 26.x mod JARs
         uses: actions/upload-artifact@v4

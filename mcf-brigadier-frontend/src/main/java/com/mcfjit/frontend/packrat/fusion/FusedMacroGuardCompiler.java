@@ -212,7 +212,7 @@ public final class FusedMacroGuardCompiler {
                 case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
                      ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT,
                      RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY, QUOTED_NBT_PATH_KEY -> ValueType.STRING;
-                case LONG, NBT_NUMBER, NBT_VALUE, NBT_COMPOUND, PARSED_VALUE -> ValueType.OBJECT;
+                case LONG, NBT_NUMBER, NBT_VALUE, NBT_COMPOUND, SNBT_QUOTED_STRING, PARSED_VALUE -> ValueType.OBJECT;
             };
         }
     }
@@ -1348,6 +1348,24 @@ public final class FusedMacroGuardCompiler {
                             return;
                         }
                     }
+                    case NBT_NUMBER -> {
+                        if (targetType == ValueType.OBJECT) {
+                            if (hole.staticPrefixChar() == '\0') {
+                                emitLoadUnpacker(mv);
+                                mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractNbtNumberHole",
+                                        "(" + OBJ_DESC + UNPACKER_DESC + ")" + NBT_VAL_DESC, false);
+                            } else {
+                                emitIntConst(mv, hole.staticPrefixChar());
+                                emitLoadUnpacker(mv);
+                                mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractSuffixedNbtNumberHole",
+                                        "(" + OBJ_DESC + "C" + UNPACKER_DESC + ")" + NBT_VAL_DESC, false);
+                            }
+                            mv.visitVarInsn(ASTORE, targetLocal);
+                            mv.visitVarInsn(ALOAD, targetLocal);
+                            emitJump(mv, IFNULL, deoptLabel);
+                            return;
+                        }
+                    }
                     default -> {
                     }
                 }
@@ -1355,7 +1373,9 @@ public final class FusedMacroGuardCompiler {
                 mv.visitInsn(POP);
             }
 
-            if (hole.usesDirectAffixUnbox() && targetType == ValueType.STRING) {
+            if (hole.usesDirectAffixUnbox()
+                    && (targetType == ValueType.STRING
+                            || (hole.kind() == SpineHoleSpec.HoleKind.SNBT_QUOTED_STRING && targetType == ValueType.OBJECT))) {
                 emitDirectAffixHoleExtraction(mv, hole, varToSlot, localRawArgs);
                 mv.visitVarInsn(ASTORE, targetLocal);
                 mv.visitVarInsn(ALOAD, targetLocal);
@@ -1380,10 +1400,17 @@ public final class FusedMacroGuardCompiler {
             String prefix;
             String suffix;
             String helperName;
-            if (hole.kind() == SpineHoleSpec.HoleKind.QUOTED_NBT_PATH_KEY) {
+            String retDesc;
+            if (hole.kind() == SpineHoleSpec.HoleKind.SNBT_QUOTED_STRING) {
+                prefix = pieces[0].substring(1);
+                suffix = pieces[1].substring(0, pieces[1].length() - 1);
+                helperName = "extractSnbtQuotedStringSpanUnboxed";
+                retDesc = NBT_VAL_DESC;
+            } else if (hole.kind() == SpineHoleSpec.HoleKind.QUOTED_NBT_PATH_KEY) {
                 prefix = pieces[0].substring(1);
                 suffix = pieces[1].substring(0, pieces[1].length() - 1);
                 helperName = "extractQuotedNbtKeySpanUnboxed";
+                retDesc = STRING_DESC;
             } else {
                 prefix = pieces[0];
                 suffix = pieces[1];
@@ -1393,6 +1420,7 @@ public final class FusedMacroGuardCompiler {
                     case NBT_PATH_KEY -> "extractNbtPathKeySpanUnboxed";
                     default -> throw new IllegalStateException("Unexpected direct affix kind: " + hole.kind());
                 };
+                retDesc = STRING_DESC;
             }
             mv.visitVarInsn(ALOAD, localRawArgs);
             emitIntConst(mv, callerSlot);
@@ -1401,7 +1429,7 @@ public final class FusedMacroGuardCompiler {
             mv.visitLdcInsn(suffix);
             emitLoadUnpacker(mv);
             mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, helperName,
-                    "(" + OBJ_DESC + STRING_DESC + STRING_DESC + UNPACKER_DESC + ")" + STRING_DESC, false);
+                    "(" + OBJ_DESC + STRING_DESC + STRING_DESC + UNPACKER_DESC + ")" + retDesc, false);
         }
 
         private void emitStoreExtractedObjectIntoUnboxedLocal(
@@ -1548,9 +1576,16 @@ public final class FusedMacroGuardCompiler {
                                 "(" + OBJ_DESC + "CZ" + UNPACKER_DESC + ")Ljava/lang/Float;", false);
                     }
                     case NBT_NUMBER -> {
-                        emitLoadUnpacker(mv);
-                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractNbtNumberHole",
-                                "(" + OBJ_DESC + UNPACKER_DESC + ")" + NBT_VAL_DESC, false);
+                        if (hole.staticPrefixChar() == '\0') {
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractNbtNumberHole",
+                                    "(" + OBJ_DESC + UNPACKER_DESC + ")" + NBT_VAL_DESC, false);
+                        } else {
+                            emitIntConst(mv, hole.staticPrefixChar());
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractSuffixedNbtNumberHole",
+                                    "(" + OBJ_DESC + "C" + UNPACKER_DESC + ")" + NBT_VAL_DESC, false);
+                        }
                     }
                     default -> throw new IllegalStateException("Unexpected direct scalar kind: " + hole.kind());
                 }

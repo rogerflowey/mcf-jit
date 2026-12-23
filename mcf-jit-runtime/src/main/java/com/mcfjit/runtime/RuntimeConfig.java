@@ -23,11 +23,31 @@ public record RuntimeConfig(
         int statePoolMaxSize,
         boolean enableLayer2Opt,
         UnaryOperator<Object> constPoolLinker,
-        boolean strictQuota
+        boolean strictQuota,
+        boolean verifyIrOnCompile
 ) {
     public static final int DEFAULT_TIER1_THRESHOLD = 4;
     public static final int DEFAULT_MAX_PENDING_ASYNC_QUEUE = 1024;
     public static final int DEFAULT_STATE_POOL_MAX_SIZE = 16;
+
+    public RuntimeConfig(
+            RuntimeAbiSpec abi,
+            IrPassPipeline pipeline,
+            boolean enableSlotPromotion,
+            int splitBudgetBytes,
+            int tier1Threshold,
+            int asyncCompileOpThreshold,
+            boolean verifyBytecodeOnCompile,
+            int maxPendingAsyncQueue,
+            int statePoolMaxSize,
+            boolean enableLayer2Opt,
+            UnaryOperator<Object> constPoolLinker,
+            boolean strictQuota
+    ) {
+        this(abi, pipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
+                asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize,
+                enableLayer2Opt, constPoolLinker, strictQuota, false);
+    }
 
     public RuntimeConfig(
             RuntimeAbiSpec abi,
@@ -107,6 +127,7 @@ public record RuntimeConfig(
         private int tier1Threshold = DEFAULT_TIER1_THRESHOLD;
         private int asyncCompileOpThreshold = TieredJitEngine.DEFAULT_ASYNC_COMPILE_OP_THRESHOLD;
         private boolean verifyBytecodeOnCompile = false;
+        private boolean verifyIrOnCompile = false;
         private int maxPendingAsyncQueue = DEFAULT_MAX_PENDING_ASYNC_QUEUE;
         private int statePoolMaxSize = DEFAULT_STATE_POOL_MAX_SIZE;
         private boolean enableLayer2Opt = true;
@@ -123,6 +144,7 @@ public record RuntimeConfig(
         public Builder tier1Threshold(int v) { this.tier1Threshold = v; return this; }
         public Builder asyncCompileOpThreshold(int v) { this.asyncCompileOpThreshold = v; return this; }
         public Builder verifyBytecodeOnCompile(boolean v) { this.verifyBytecodeOnCompile = v; return this; }
+        public Builder verifyIrOnCompile(boolean v) { this.verifyIrOnCompile = v; return this; }
         public Builder maxPendingAsyncQueue(int v) { this.maxPendingAsyncQueue = v; return this; }
         public Builder statePoolMaxSize(int v) { this.statePoolMaxSize = v; return this; }
         public Builder enableLayer2Opt(boolean v) { this.enableLayer2Opt = v; return this; }
@@ -139,7 +161,7 @@ public record RuntimeConfig(
             return new RuntimeConfig(
                     abi, effectivePipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
                     asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize,
-                    enableLayer2Opt, constPoolLinker, strictQuota);
+                    enableLayer2Opt, constPoolLinker, strictQuota, verifyIrOnCompile);
         }
     }
 }

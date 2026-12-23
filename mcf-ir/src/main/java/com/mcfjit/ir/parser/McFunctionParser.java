@@ -661,13 +661,14 @@ public final class McFunctionParser {
                 if (complexDst || isComplexHolder(srcHolder)) {
                     yield List.of(complexScoreOp(dst, kind, srcLoad, line));
                 }
+                ScoreSlot ensureSrc = src.equals(dst) ? null : src;
                 yield switch (kind) {
-                    case ASSIGN -> List.of(new IrOp.WriteState(dstLoc, srcLoad, true, line));
-                    case ADD -> List.of(new IrOp.WriteState(dstLoc, Expr.add(new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line));
-                    case SUB -> List.of(new IrOp.WriteState(dstLoc, Expr.sub(new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line));
-                    case MUL -> List.of(new IrOp.WriteState(dstLoc, Expr.mul(new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line));
-                    case MIN -> List.of(new IrOp.WriteState(dstLoc, new Expr.Binary(Expr.BinaryOp.MIN, new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line));
-                    case MAX -> List.of(new IrOp.WriteState(dstLoc, new Expr.Binary(Expr.BinaryOp.MAX, new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line));
+                    case ASSIGN -> List.of(new IrOp.WriteState(dstLoc, srcLoad, true, line, ensureSrc));
+                    case ADD -> List.of(new IrOp.WriteState(dstLoc, Expr.add(new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line, ensureSrc));
+                    case SUB -> List.of(new IrOp.WriteState(dstLoc, Expr.sub(new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line, ensureSrc));
+                    case MUL -> List.of(new IrOp.WriteState(dstLoc, Expr.mul(new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line, ensureSrc));
+                    case MIN -> List.of(new IrOp.WriteState(dstLoc, new Expr.Binary(Expr.BinaryOp.MIN, new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line, ensureSrc));
+                    case MAX -> List.of(new IrOp.WriteState(dstLoc, new Expr.Binary(Expr.BinaryOp.MAX, new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line, ensureSrc));
                     case DIV -> List.of(new IrOp.Intrinsic(OpRegistry.SCORE_DIV, List.of(Expr.Const.ofObj(dst), srcLoad), -1, line));
                     case MOD -> List.of(new IrOp.Intrinsic(OpRegistry.SCORE_MOD, List.of(Expr.Const.ofObj(dst), srcLoad), -1, line));
                     case SWAP -> List.of(new IrOp.Intrinsic(OpRegistry.SCORE_SWAP, List.of(Expr.Const.ofObj(dst), Expr.Const.ofObj(src)), -1, line));
@@ -679,7 +680,9 @@ public final class McFunctionParser {
     }
 
     private static boolean isComplexHolder(ScoreHolder h) {
-        return h instanceof ScoreHolder.Selected || h instanceof ScoreHolder.MacroHolder;
+        return h instanceof ScoreHolder.Selected
+                || h instanceof ScoreHolder.MacroHolder
+                || (h instanceof ScoreHolder.Named n && n.isWildcard());
     }
 
     private static IrOp.Intrinsic complexScoreOp(ScoreSlot dst, ScoreArithKind kind, Expr rhsExpr, int line) {
@@ -2237,6 +2240,10 @@ public final class McFunctionParser {
         if (arg.equals("run")) {
             String sub = joinTokens(t, 2);
             List<IrOp> inner = parseCommandMulti(sub, line, isMacroLine, objKinds, pool, paramTypes, false, true);
+            if (inner.size() == 1 && inner.get(0) instanceof IrOp.Intrinsic intr
+                    && (intr.desc().equals(OpRegistry.MACRO_TEMPLATE_LINE) || intr.desc().equals(OpRegistry.OPAQUE_ACTION))) {
+                return List.of(makeFallback(raw, line, isMacroLine));
+            }
             return List.of(new IrOp.Return(null, false, true, new Region(inner), line));
         }
         if (arg.startsWith("$(") && arg.endsWith(")")) {

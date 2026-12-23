@@ -555,7 +555,8 @@ final class Wave3IrP1RegressionTest {
         assertFalse(containsSwitch(capOpt.function(capFn.id()).body()),
                 "SwitchFormationPass MUST NOT form Switch inside CaptureResult!");
 
-        // 2. SemanticToCfgLowerer emits SetLastResult(false, 0) + StoreCommit on empty Switch default inside CaptureResult
+        // 2. MC 1.20.3+ BuildContexts.execute: empty Switch default inside plain CaptureResult does NOT commit 0,
+        //    whereas inside `return run` (`ReturnRun`) it emits SetLastResult(false, 0) for FallthroughTask!
         IrFunction explicitSw = new IrFunction(ResourceId.parse("test:explicit_sw"), FunctionKind.PLAIN, List.of(),
                 Region.of(new IrOp.CaptureResult(StoreMode.SUCCESS, new StateLoc.Score(outSlot), NumericType.INT, 1.0,
                         Region.of(new IrOp.Switch(
@@ -565,10 +566,25 @@ final class Wave3IrP1RegressionTest {
                                 Region.EMPTY, 1)), 1)), ConstPool.EMPTY);
         IrPack swPack = IrPack.builder().addFunction(explicitSw).build();
         LoweredFunction swLf = new SemanticToCfgLowerer(false, false, false).lower(explicitSw, swPack);
-        long failureResets = swLf.blocks().stream().flatMap(b -> b.instructions().stream())
+        long plainStoreCommits = swLf.blocks().stream().flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof LoweredInst.StoreCommit)
+                .count();
+        assertEquals(1, plainStoreCommits,
+                "Empty Switch default inside plain CaptureResult must NOT emit a spurious StoreCommit (only the matched case commits)!");
+
+        IrFunction retRunSw = new IrFunction(ResourceId.parse("test:ret_run_sw"), FunctionKind.PLAIN, List.of(),
+                Region.of(new IrOp.Return(null, false, true,
+                        Region.of(new IrOp.Switch(
+                                new Expr.Load(sLoc, ValueType.INT),
+                                List.of(new IrOp.SwitchCase(1, Region.of(
+                                        new IrOp.WriteState(new StateLoc.Score(ScoreSlot.dummyNamed("#hit", "obj")), Expr.Const.ofInt(1), true, 1)))),
+                                Region.EMPTY, 1)), 1)), ConstPool.EMPTY);
+        LoweredFunction retRunLf = new SemanticToCfgLowerer(false, false, false)
+                .lower(retRunSw, IrPack.builder().addFunction(retRunSw).build());
+        long failureResets = retRunLf.blocks().stream().flatMap(b -> b.instructions().stream())
                 .filter(i -> i instanceof LoweredInst.SetLastResult slr && !slr.success() && slr.result() == 0)
                 .count();
-        assertTrue(failureResets >= 1, "Empty Switch default inside CaptureResult must emit SetLastResult(false, 0)!");
+        assertTrue(failureResets >= 1, "Empty Switch default inside ReturnRun must emit SetLastResult(false, 0) for FallthroughTask!");
 
         // 3. strictQuota=true honors strictQuota across ALL 6 Layer-1 passes!
         IrPack strictPack = new McFunctionParser.PackSourceBuilder()

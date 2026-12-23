@@ -64,6 +64,8 @@ public final class JitExecState {
     public int returnValue;
     public boolean returnSuccess;
     public boolean hasReturned;
+    /** Transient flag set only around {@code return run function #tag} calls (Vanilla queueFunctionsAsReturn). */
+    public boolean returnRunTagCall;
     public boolean strictQuota;
 
     public int lastResult;
@@ -303,6 +305,7 @@ public final class JitExecState {
         this.returnValue = 0;
         this.returnSuccess = false;
         this.hasReturned = false;
+        this.returnRunTagCall = false;
         this.strictQuota = strictQuota;
         this.lastResult = 0;
         this.lastSuccess = false;
@@ -336,6 +339,7 @@ public final class JitExecState {
         this.returnValue = 0;
         this.returnSuccess = false;
         this.hasReturned = false;
+        this.returnRunTagCall = false;
         this.strictQuota = false;
         this.lastResult = 0;
         this.lastSuccess = false;

@@ -196,11 +196,27 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             int asyncCompileOpThreshold,
             boolean strictQuota
     ) {
+        this(pack, abi, pipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
+                verifyBytecodeOnCompile, asyncCompileOpThreshold, strictQuota, false);
+    }
+
+    public TieredJitEngine(
+            IrPack pack,
+            RuntimeAbiSpec abi,
+            IrPassPipeline pipeline,
+            boolean enableSlotPromotion,
+            int splitBudgetBytes,
+            int tier1Threshold,
+            boolean verifyBytecodeOnCompile,
+            int asyncCompileOpThreshold,
+            boolean strictQuota,
+            boolean enableLayer2Opt
+    ) {
         this.abi = Objects.requireNonNull(abi, "abi");
         Objects.requireNonNull(pipeline, "pipeline");
         this.pipeline = strictQuota ? pipeline.withStrictQuota(true) : pipeline;
         this.lowerer = new SemanticToCfgLowerer(
-                enableSlotPromotion, pipeline.options().snapshotElimination(), false, strictQuota);
+                enableSlotPromotion, pipeline.options().snapshotElimination(), enableLayer2Opt, strictQuota);
         this.compiler = new McfBytecodeCompiler(abi, splitBudgetBytes);
         this.tier1Threshold = Math.max(1, tier1Threshold);
         this.verifyBytecodeOnCompile = verifyBytecodeOnCompile;
@@ -1000,29 +1016,36 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             float yaw, float pitch,
             int ctxFlags
     ) throws Throwable {
+        boolean shortCircuitReturn = state.returnRunTagCall;
+        state.returnRunTagCall = false;
         PackGeneration gen = this.activeGeneration;
         List<ResourceId> targets = gen.optimizedPack().tagTargets(tagId);
         boolean anyReturned = false;
-        boolean lastRetSuccess = false;
-        int lastRetValue = 0;
+        boolean anySuccess = false;
+        int sumValue = 0;
         for (int i = 0; i < targets.size(); i++) {
             if (state.remainingQuota <= 0) break;
             ResourceId targetId = targets.get(i);
             if (gen.optimizedPack().function(targetId) == null) continue;
             state.hasReturned = false;
+            state.returnSuccess = false;
+            state.returnValue = 0;
             MethodHandle targetMh = getOrCreateSlot(targetId, false).callSite.dynamicInvoker();
             targetMh.invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags);
             if (state.hasReturned) {
+                if (shortCircuitReturn) {
+                    return;
+                }
                 anyReturned = true;
-                lastRetSuccess = state.returnSuccess;
-                lastRetValue = state.returnValue;
+                anySuccess |= state.returnSuccess;
+                sumValue += state.returnValue;
             }
             state.hasReturned = false;
         }
         if (anyReturned) {
             state.hasReturned = true;
-            state.returnSuccess = lastRetSuccess;
-            state.returnValue = lastRetValue;
+            state.returnSuccess = anySuccess;
+            state.returnValue = sumValue;
         }
     }
 }

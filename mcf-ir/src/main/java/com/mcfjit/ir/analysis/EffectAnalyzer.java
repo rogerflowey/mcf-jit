@@ -628,7 +628,14 @@ public final class EffectAnalyzer {
                         selEff.observableIo() || body.observableIo());
             }
             case IrOp.CaptureResult cr -> analyzeRegionStatic(cr.body(), fnMap, pack).merge(cr.sink().writeEffect(pack));
-            case IrOp.WriteState ws -> analyzeExprStatic(ws.value(), pack).merge(ws.target().writeEffect(pack));
+            case IrOp.WriteState ws -> {
+                EffectSummary eff = analyzeExprStatic(ws.value(), pack).merge(ws.target().writeEffect(pack));
+                if (ws.ensurePresentSrc() != null) {
+                    StateLoc srcLoc = new StateLoc.Score(ws.ensurePresentSrc());
+                    eff = eff.merge(srcLoc.readEffect(pack)).merge(srcLoc.writeEffect(pack));
+                }
+                yield eff;
+            }
             case IrOp.Call call -> analyzeCall(call, fnMap, pack);
             case IrOp.Intrinsic intr -> {
                 EffectSummary acc = intr.desc().computeEffect(intr.args(), pack);

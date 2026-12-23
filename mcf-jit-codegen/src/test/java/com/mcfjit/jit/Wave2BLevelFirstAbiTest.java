@@ -252,7 +252,9 @@ final class Wave2BLevelFirstAbiTest {
         assertDoesNotThrow(() -> jit.execute(fnId, st, jitWorld, jitWorld.allEntities().get(0), 0, 64, 0, 0f, 0f));
 
         interpWorld.assertEquivalentTo(jitWorld);
-        assertEquals(0, jitWorld.getScore("#ok", "s"));
+        // MC 1.20.3+ BuildContexts.execute: failing `in minecraft:nonexistent_dim` modifier catches CommandSyntaxException
+        // and returns without invoking outer `execute store` callback, leaving #ok untouched at 9.
+        assertEquals(9, jitWorld.getScore("#ok", "s"));
         assertEquals(0, jitWorld.getScore("#ran", "s"));
         assertEquals(1, jitWorld.getScore("#survived", "s"));
         assertEquals("minecraft:air", jitWorld.getBlock(0, 64, 0));

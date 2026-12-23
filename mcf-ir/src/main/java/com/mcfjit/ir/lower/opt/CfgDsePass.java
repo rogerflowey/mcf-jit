@@ -779,7 +779,8 @@ public final class CfgDsePass {
                                 }
                             }
                         }
-                    } else if (dname.equals("score.div") || dname.equals("score.mod") || dname.equals("score.swap")) {
+                    } else if (dname.equals("score.div") || dname.equals("score.mod") || dname.equals("score.swap")
+                            || dname.equals("score.ensure_present")) {
                         for (Expr a : ii.args()) {
                             if (a instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
                                 int pIdx = fn.promotedIndexOf(ss);
@@ -915,7 +916,8 @@ public final class CfgDsePass {
                         return !ii.captureResult() ? (cur | (1L << pIdx)) : (cur & ~(1L << pIdx));
                     }
                 }
-            } else if (dname.equals("score.div") || dname.equals("score.mod") || dname.equals("score.swap")) {
+            } else if (dname.equals("score.div") || dname.equals("score.mod") || dname.equals("score.swap")
+                    || dname.equals("score.ensure_present")) {
                 for (Expr a : ii.args()) {
                     if (a instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
                         int pIdx = fn.promotedIndexOf(ss);
@@ -937,6 +939,7 @@ public final class CfgDsePass {
                 String dname = ii.desc().name();
                 boolean readsSlotConst = dname.equals("score.get") || dname.equals("score.div")
                         || dname.equals("score.mod") || dname.equals("score.swap")
+                        || dname.equals("score.ensure_present")
                         || dname.equals("score.op_complex");
                 for (Expr a : ii.args()) {
                     if (readsSlotConst && a instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {

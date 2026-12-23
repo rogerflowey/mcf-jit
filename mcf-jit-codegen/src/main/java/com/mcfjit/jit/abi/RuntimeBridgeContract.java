@@ -54,6 +54,7 @@ public final class RuntimeBridgeContract {
     /** Compiler-inlined/specialized intrinsics verified via explicit {@link #CORE_METHODS} specs. */
     public static final Set<String> COMPILER_INLINED_OPS = Set.of(
             "score.get", "score.reset", "score.enable", "score.div", "score.mod", "score.swap",
+            "score.ensure_present",
             "pred.residual_condition"
     );
 
@@ -77,6 +78,8 @@ public final class RuntimeBridgeContract {
             abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;I)V");
     public static final MethodSpec SET_NAMED_SCORE_CHECKED = register(BridgeDomain.SCORE, "setNamedScoreChecked",
             abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;I)Z");
+    public static final MethodSpec ENSURE_NAMED_SCORE_PRESENT = register(BridgeDomain.SCORE, "ensureNamedScorePresent",
+            abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;)V");
     public static final MethodSpec RESET_NAMED_SCORE = register(BridgeDomain.SCORE, "resetNamedScore",
             abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;)I");
     public static final MethodSpec ENABLE_NAMED_TRIGGER = register(BridgeDomain.SCORE, "enableNamedTrigger",
@@ -90,6 +93,8 @@ public final class RuntimeBridgeContract {
             abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/String;I)V");
     public static final MethodSpec SET_ENTITY_SCORE_CHECKED = register(BridgeDomain.SCORE, "setEntityScoreChecked",
             abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/String;I)Z");
+    public static final MethodSpec ENSURE_ENTITY_SCORE_PRESENT = register(BridgeDomain.SCORE, "ensureEntityScorePresent",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/String;)V");
     public static final MethodSpec RESET_ENTITY_SCORE = register(BridgeDomain.SCORE, "resetEntityScore",
             abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/String;)I");
     public static final MethodSpec ENABLE_ENTITY_TRIGGER = register(BridgeDomain.SCORE, "enableEntityTrigger",
@@ -287,6 +292,7 @@ public final class RuntimeBridgeContract {
         m.put("score.div", BridgeDomain.SCORE);
         m.put("score.mod", BridgeDomain.SCORE);
         m.put("score.swap", BridgeDomain.SCORE);
+        m.put("score.ensure_present", BridgeDomain.SCORE);
         m.put("score.op_complex", BridgeDomain.SCORE);
         m.put("score.reset_all", BridgeDomain.SCORE);
         m.put("query.score_matches_check", BridgeDomain.SCORE);

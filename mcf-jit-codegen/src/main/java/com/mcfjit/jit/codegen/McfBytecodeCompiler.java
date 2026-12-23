@@ -3045,6 +3045,49 @@ public final class McfBytecodeCompiler {
         mv.visitLabel(done);
     }
 
+    private void emitEnsureScorePresent(MethodEmitCtx c, ScoreSlot slot, int pIdx, ScoreSlot dstGuard) {
+        MethodVisitor mv = c.mv;
+        Label alreadyPresent = new Label();
+        if (dstGuard != null) {
+            // Vanilla ScoreboardCommand validates target holders (@s) and destination objective writability
+            // BEFORE calling getOrCreatePlayerScore(src, srcObj, false).
+            if (dstGuard.holder() instanceof ScoreHolder.SelfEntity) {
+                mv.visitVarInsn(ALOAD, L_EXECUTOR);
+                mv.visitJumpInsn(IFNULL, alreadyPresent);
+            }
+            mv.visitVarInsn(ALOAD, L_LEVEL);
+            ExprBytecodeEmitter.emitStringConst(c, dstGuard.objective());
+            RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.IS_OBJECTIVE_WRITABLE);
+            mv.visitJumpInsn(IFEQ, alreadyPresent);
+        }
+        if (pIdx >= 0) {
+            long bit = 1L << pIdx;
+            mv.visitVarInsn(LLOAD, c.layout.presentMask);
+            mv.visitLdcInsn(bit);
+            mv.visitInsn(LAND);
+            mv.visitInsn(LCONST_0);
+            mv.visitInsn(LCMP);
+            mv.visitJumpInsn(IFNE, alreadyPresent);
+            mv.visitInsn(ICONST_0);
+            mv.visitVarInsn(ISTORE, c.layout.promotedSlot(pIdx));
+            emitMarkPromotedWritten(c, pIdx);
+        } else {
+            // Use read-only-capable ensure*ScorePresent (Vanilla getOrCreatePlayerScore(src, srcObj, false))
+            // so read-only source objectives (e.g. health / deathCount) are materialized to 0 as in Vanilla.
+            mv.visitVarInsn(ALOAD, L_LEVEL);
+            if (slot.holder() instanceof ScoreHolder.SelfEntity) {
+                mv.visitVarInsn(ALOAD, L_EXECUTOR);
+                ExprBytecodeEmitter.emitStringConst(c, slot.objective());
+                RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.ENSURE_ENTITY_SCORE_PRESENT);
+            } else if (slot.holder() instanceof ScoreHolder.Named n) {
+                ExprBytecodeEmitter.emitStringConst(c, n.name());
+                ExprBytecodeEmitter.emitStringConst(c, slot.objective());
+                RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.ENSURE_NAMED_SCORE_PRESENT);
+            }
+        }
+        mv.visitLabel(alreadyPresent);
+    }
+
     void emitSlotFlush(MethodEmitCtx c, int idx) {
         MethodVisitor mv = c.mv;
         PromotedSlot ps = c.lf.promotedSlots().get(idx);
@@ -3561,7 +3604,8 @@ public final class McfBytecodeCompiler {
     private void emitIntrinsic(MethodEmitCtx c, LoweredInst.IntrinsicInst ii) {
         String name = ii.desc().name();
         if (name.equals("score.get") || name.equals("score.reset") || name.equals("score.enable")
-                || name.equals("score.div") || name.equals("score.mod") || name.equals("score.swap")) {
+                || name.equals("score.div") || name.equals("score.mod") || name.equals("score.swap")
+                || name.equals("score.ensure_present")) {
             emitScoreIntrinsicFast(c, ii);
             return;
         }
@@ -3624,7 +3668,21 @@ public final class McfBytecodeCompiler {
             return;
         }
 
+        boolean markReturnRunTag = ii.returnRunMode()
+                && (ii.desc() == OpRegistry.FN_INVOKE_RESOLVED || ii.desc() == OpRegistry.FN_INVOKE_RESOLVED_WITH_DATA);
+        if (markReturnRunTag) {
+            c.mv.visitVarInsn(ALOAD, L_STATE);
+            c.mv.visitInsn(ICONST_1);
+            c.mv.visitFieldInsn(PUTFIELD, abi.execStateInternalName(), "returnRunTagCall", "Z");
+        }
+
         ExprBytecodeEmitter.emitGenericOpDescCall(c, ii.desc(), ii.args());
+
+        if (markReturnRunTag) {
+            c.mv.visitVarInsn(ALOAD, L_STATE);
+            c.mv.visitInsn(ICONST_0);
+            c.mv.visitFieldInsn(PUTFIELD, abi.execStateInternalName(), "returnRunTagCall", "Z");
+        }
 
         ValueType ret = ii.desc().returnType();
         if (ret != ValueType.VOID) {
@@ -3708,6 +3766,12 @@ public final class McfBytecodeCompiler {
                 }
                 emitCapturePositiveCountResult(c, ii.captureResult());
             }
+            case "score.ensure_present" -> {
+                ScoreSlot dstGuard = (ii.args().size() >= 2
+                        && ii.args().get(1) instanceof Expr.Const cd
+                        && cd.value() instanceof ScoreSlot ds) ? ds : null;
+                emitEnsureScorePresent(c, slot, pIdx, dstGuard);
+            }
             case "score.div", "score.mod" -> {
                 Expr rhsArg = ii.args().get(1);
                 if (rhsArg instanceof Expr.Const con && con.asInt() != 0) {
@@ -3758,6 +3822,7 @@ public final class McfBytecodeCompiler {
                 }
                 mv.visitJumpInsn(GOTO, done);
                 mv.visitLabel(zero);
+                emitEnsureScorePresent(c, slot, pIdx, pIdx >= 0 ? null : slot);
                 if (ii.captureResult()) {
                     mv.visitInsn(ICONST_0); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
                     mv.visitInsn(ICONST_0); mv.visitVarInsn(ISTORE, c.layout.lastResult);
@@ -4042,6 +4107,13 @@ public final class McfBytecodeCompiler {
         emitClearStateReturn(c);
 
         Callee target = ci.target();
+        boolean markReturnRunTag = ci.returnRunMode()
+                && (target instanceof Callee.Tag || target instanceof Callee.TagMacro || target instanceof Callee.DynamicTarget);
+        if (markReturnRunTag) {
+            mv.visitVarInsn(ALOAD, L_STATE);
+            mv.visitInsn(ICONST_1);
+            mv.visitFieldInsn(PUTFIELD, abi.execStateInternalName(), "returnRunTagCall", "Z");
+        }
         if (target instanceof Callee.Direct d) {
             MutableCallSite mcs = c.resolver.resolveDirectCallSite(d.target());
             int csCid = c.pool.add(mcs);
@@ -4125,6 +4197,11 @@ public final class McfBytecodeCompiler {
             ExprBytecodeEmitter.emitMacroArgsOrNull(c);
             ExprBytecodeEmitter.emitConst(c, c.paramNamesConstId, "Ljava/lang/Object;");
             RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.INVOKE_DYNAMIC_FUNCTION_CALL);
+        }
+        if (markReturnRunTag) {
+            mv.visitVarInsn(ALOAD, L_STATE);
+            mv.visitInsn(ICONST_0);
+            mv.visitFieldInsn(PUTFIELD, abi.execStateInternalName(), "returnRunTagCall", "Z");
         }
         if (!ci.captureResult()) {
             emitClearStateReturn(c);

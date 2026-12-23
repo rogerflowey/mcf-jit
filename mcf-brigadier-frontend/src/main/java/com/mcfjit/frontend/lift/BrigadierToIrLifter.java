@@ -1782,13 +1782,14 @@ public final class BrigadierToIrLifter {
                         if (complexDst || isComplexSlot(src)) {
                             yield List.of(complexScoreOp(dst, kind, srcLoad, line));
                         }
+                        ScoreSlot ensureSrc = src.equals(dst) ? null : src;
                         yield switch (kind) {
-                            case ASSIGN -> List.of(new IrOp.WriteState(dstLoc, srcLoad, true, line));
-                            case ADD -> List.of(new IrOp.WriteState(dstLoc, Expr.add(new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line));
-                            case SUB -> List.of(new IrOp.WriteState(dstLoc, Expr.sub(new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line));
-                            case MUL -> List.of(new IrOp.WriteState(dstLoc, Expr.mul(new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line));
-                            case MIN -> List.of(new IrOp.WriteState(dstLoc, new Expr.Binary(Expr.BinaryOp.MIN, new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line));
-                            case MAX -> List.of(new IrOp.WriteState(dstLoc, new Expr.Binary(Expr.BinaryOp.MAX, new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line));
+                            case ASSIGN -> List.of(new IrOp.WriteState(dstLoc, srcLoad, true, line, ensureSrc));
+                            case ADD -> List.of(new IrOp.WriteState(dstLoc, Expr.add(new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line, ensureSrc));
+                            case SUB -> List.of(new IrOp.WriteState(dstLoc, Expr.sub(new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line, ensureSrc));
+                            case MUL -> List.of(new IrOp.WriteState(dstLoc, Expr.mul(new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line, ensureSrc));
+                            case MIN -> List.of(new IrOp.WriteState(dstLoc, new Expr.Binary(Expr.BinaryOp.MIN, new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line, ensureSrc));
+                            case MAX -> List.of(new IrOp.WriteState(dstLoc, new Expr.Binary(Expr.BinaryOp.MAX, new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line, ensureSrc));
                             case DIV -> List.of(new IrOp.Intrinsic(OpRegistry.SCORE_DIV, List.of(Expr.Const.ofObj(dst), srcLoad), -1, line));
                             case MOD -> List.of(new IrOp.Intrinsic(OpRegistry.SCORE_MOD, List.of(Expr.Const.ofObj(dst), srcLoad), -1, line));
                             case SWAP -> List.of(new IrOp.Intrinsic(OpRegistry.SCORE_SWAP, List.of(Expr.Const.ofObj(dst), Expr.Const.ofObj(src)), -1, line));

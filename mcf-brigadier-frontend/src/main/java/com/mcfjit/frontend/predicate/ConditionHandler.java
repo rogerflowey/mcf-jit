@@ -38,6 +38,15 @@ public interface ConditionHandler {
 
         boolean isDummyObjective(String objective);
 
+        /**
+         * Returns {@code true} when lowering MC 26.3+ {@code "type"}-keyed predicates whose integer
+         * range predicates and int providers use exact 32-bit integer arithmetic (no {@code float}
+         * rounding).
+         */
+        default boolean exactIntSchema() {
+            return false;
+        }
+
         void markNativeLeaf();
         void markUsesRng();
         void markUsesOrigin();

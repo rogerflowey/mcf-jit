@@ -364,7 +364,8 @@ public final class LocalSsaForm {
                     out.add(new SsaVar.LocalVar(ii.dstLocal(), ii.desc().returnType()));
                 }
                 String n = ii.desc().name();
-                if (n.equals("score.div") || n.equals("score.mod") || n.equals("score.reset") || n.equals("score.swap")) {
+                if (n.equals("score.div") || n.equals("score.mod") || n.equals("score.reset")
+                        || n.equals("score.swap") || n.equals("score.ensure_present")) {
                     for (Expr a : ii.args()) {
                         if (a instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
                             int pIdx = fn.promotedIndexOf(ss);

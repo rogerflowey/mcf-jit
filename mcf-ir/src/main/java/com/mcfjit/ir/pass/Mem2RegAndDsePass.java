@@ -274,6 +274,10 @@ public final class Mem2RegAndDsePass implements IrPass {
                     considerSlot(sc.slot(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
                             anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
                 }
+                if (ws.ensurePresentSrc() != null) {
+                    considerSlot(ws.ensurePresentSrc(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                            anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+                }
                 collectPromotableExpr(ws.value(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
                         anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
             } else if (op instanceof IrOp.Call call) {
@@ -411,6 +415,7 @@ public final class Mem2RegAndDsePass implements IrPass {
     private static Region forwardOptimizeRegion(Region region, IrPack pack, EffectAnalyzer effects, boolean insideCapture, boolean[] changed) {
         // Maps StateLoc -> known equivalent simple expression (Const, Local load, affine Local+Const, or EntityField(SELF))
         Map<StateLoc, Expr> known = new HashMap<>();
+        Set<ScoreSlot> ensuredPresent = new HashSet<>();
         // Maps StateLoc.Ctx -> StateLoc.Local that currently holds a snapshot of the exact current value of that Ctx slot!
         Map<StateLoc, Integer> savedAliasLocal = new HashMap<>();
         List<IrOp> out = new ArrayList<>(region.ops().size());
@@ -467,12 +472,29 @@ public final class Mem2RegAndDsePass implements IrPass {
                     out.add(val == ws.value() ? ws : new IrOp.WriteState(dst, val, ws.countsQuota(), ws.sourceLine()));
                 } else if (dst instanceof StateLoc.Score sc) {
                     boolean dummyNamed = sc.slot().isPromotableNamedDummy(pack);
+                    ScoreSlot ensureSrc = ws.ensurePresentSrc();
+                    if (ensureSrc != null) {
+                        if (known.containsKey(new StateLoc.Score(ensureSrc)) || ensuredPresent.contains(ensureSrc)) {
+                            ensureSrc = null;
+                            changed[0] = true;
+                        } else if (dummyNamed && ensureSrc.isPromotableNamedDummy(pack)) {
+                            // Only record ensureSrc as guaranteed present when dst is a known promotable
+                            // named dummy slot (non-empty holder + writable objective). If dst is @s or
+                            // non-dummy, dst may fail at runtime and leave ensureSrc unmaterialized!
+                            ensuredPresent.add(ensureSrc);
+                        }
+                    }
                     // Invalidate exact slot AND any player-nameable Named slot that may alias `@s`/selector/macro!
                     invalidateAliasedScores(known, sc.slot(), pack);
-                    if (dummyNamed && val instanceof Expr.Const) {
-                        known.put(dst, val);
+                    if (dummyNamed) {
+                        ensuredPresent.add(sc.slot());
+                        if (val instanceof Expr.Const) {
+                            known.put(dst, val);
+                        }
                     }
-                    out.add(val == ws.value() ? ws : new IrOp.WriteState(dst, val, ws.countsQuota(), ws.sourceLine()));
+                    out.add((val == ws.value() && ensureSrc == ws.ensurePresentSrc())
+                            ? ws
+                            : new IrOp.WriteState(dst, val, ws.countsQuota(), ws.sourceLine(), ensureSrc));
                 } else {
                     // EntityField / EntityTag / Storage / Block
                     EffectSummary eff = effects.analyzeOp(ws);
@@ -499,6 +521,7 @@ public final class Mem2RegAndDsePass implements IrPass {
                                 : Math.floorMod(cLhs.asInt(), cRhs.asInt());
                         Expr foldedVal = Expr.Const.ofInt(res);
                         known.put(loc, foldedVal);
+                        ensuredPresent.add(slot);
                         changed[0] = true;
                         out.add(new IrOp.WriteState(loc, foldedVal, true, intr.sourceLine()));
                         continue;
@@ -514,14 +537,34 @@ public final class Mem2RegAndDsePass implements IrPass {
                 if ((dname.equals("score.div") || dname.equals("score.mod") || dname.equals("score.reset"))
                         && !foldedArgs.isEmpty() && foldedArgs.get(0) instanceof Expr.Const cs && cs.value() instanceof ScoreSlot ss) {
                     invalidateAliasedScores(known, ss, pack);
+                    if (dname.equals("score.reset")) {
+                        invalidateAliasedEnsured(ensuredPresent, ss, pack);
+                    } else if (ss.isPromotableNamedDummy(pack)) {
+                        boolean rhsSafe = !(foldedArgs.size() >= 2
+                                && foldedArgs.get(1) instanceof Expr.Load ld
+                                && ld.loc() instanceof StateLoc.Score rhsSc)
+                                || rhsSc.slot().isPromotableNamedDummy(pack);
+                        if (rhsSafe) {
+                            ensuredPresent.add(ss);
+                        }
+                    }
                 } else if (dname.equals("score.swap") && foldedArgs.size() >= 2
                         && foldedArgs.get(0) instanceof Expr.Const c0 && c0.value() instanceof ScoreSlot s0
                         && foldedArgs.get(1) instanceof Expr.Const c1 && c1.value() instanceof ScoreSlot s1) {
                     invalidateAliasedScores(known, s0, pack);
                     invalidateAliasedScores(known, s1, pack);
-                } else if (!dname.equals("score.get") && !dname.equals("score.enable") && !dname.equals("entity.sync") && !dname.equals("entity.local_sync")) {
+                    if (s0.isPromotableNamedDummy(pack) && s1.isPromotableNamedDummy(pack)) {
+                        ensuredPresent.add(s0);
+                        ensuredPresent.add(s1);
+                    }
+                } else if (!dname.equals("score.get") && !dname.equals("score.enable")
+                        && !dname.equals("score.ensure_present")
+                        && !dname.equals("entity.sync") && !dname.equals("entity.local_sync")) {
                     EffectSummary eff = effects.analyzeOp(rebuilt);
                     invalidateConflicting(known, savedAliasLocal, eff, pack);
+                    if (eff.opaqueWorldBarrier() || eff.scores().writesAnyScore()) {
+                        ensuredPresent.clear();
+                    }
                 }
                 out.add(rebuilt);
             } else if (op instanceof IrOp.Call call) {
@@ -531,13 +574,24 @@ public final class Mem2RegAndDsePass implements IrPass {
                 IrOp.Call rebuilt = new IrOp.Call(call.target(), foldedArgs, call.callSiteId(), call.sourceLine());
                 known.entrySet().removeIf(e -> !(e.getKey() instanceof StateLoc.Ctx || e.getKey() instanceof StateLoc.Local)
                         || usesNonCtxLocal(e.getValue()));
+                ensuredPresent.clear();
                 out.add(rebuilt);
             } else if (op instanceof IrOp.If g) {
                 Expr cond = foldExpr(substituteKnown(g.cond(), known, pack));
+                boolean wasNonTerminal = !g.thenBody().isEmpty() || !g.elseBody().isEmpty();
                 Region thenR = forwardOptimizeRegion(g.thenBody(), pack, effects, insideCapture, changed);
                 Region elseR = forwardOptimizeRegion(g.elseBody(), pack, effects, insideCapture, changed);
+                if (insideCapture && wasNonTerminal && thenR.isEmpty() && elseR.isEmpty()) {
+                    // Never collapse a non-terminal IrOp.If into a terminal execute-if guard (EMPTY/EMPTY)
+                    // inside CaptureResult / Return.runBody!
+                    thenR = g.thenBody();
+                    elseR = g.elseBody();
+                }
                 EffectSummary eff = effects.analyzeRegion(thenR).merge(effects.analyzeRegion(elseR));
                 invalidateConflicting(known, savedAliasLocal, eff, pack);
+                if (eff.opaqueWorldBarrier() || eff.scores().writesAnyScore()) {
+                    ensuredPresent.clear();
+                }
                 Set<Integer> writtenLocals = new HashSet<>();
                 collectRegionWrittenLocals(thenR, writtenLocals);
                 collectRegionWrittenLocals(elseR, writtenLocals);
@@ -551,16 +605,19 @@ public final class Mem2RegAndDsePass implements IrPass {
                 Region defR = forwardOptimizeRegion(sw.defaultBody(), pack, effects, insideCapture, changed);
                 known.clear();
                 savedAliasLocal.clear();
+                ensuredPresent.clear();
                 out.add(new IrOp.Switch(scrut, cases, defR, sw.sourceLine()));
             } else if (op instanceof IrOp.Loop l) {
                 known.clear();
                 savedAliasLocal.clear();
+                ensuredPresent.clear();
                 out.add(new IrOp.Loop(forwardOptimizeRegion(l.body(), pack, effects, false, changed),
                         l.quotaWeight(), l.propagateReturn(), l.sourceLine()));
             } else if (op instanceof IrOp.ForEachEntity f) {
                 Region body = forwardOptimizeRegion(f.body(), pack, effects, insideCapture, changed);
                 known.entrySet().removeIf(e -> !(e.getKey() instanceof StateLoc.Ctx || e.getKey() instanceof StateLoc.Local)
                         || usesNonCtxLocal(e.getValue()));
+                ensuredPresent.clear();
                 Set<Integer> writtenLocals = new HashSet<>();
                 writtenLocals.add(f.elemLocal());
                 collectRegionWrittenLocals(body, writtenLocals);
@@ -570,6 +627,7 @@ public final class Mem2RegAndDsePass implements IrPass {
                 Region body = forwardOptimizeRegion(cr.body(), pack, effects, true, changed);
                 known.clear();
                 savedAliasLocal.clear();
+                ensuredPresent.clear();
                 out.add(new IrOp.CaptureResult(cr.mode(), cr.sink(), cr.numericType(), cr.scale(), body, cr.sourceLine()));
             } else if (op instanceof IrOp.Return r) {
                 Expr val = r.value() != null ? foldExpr(substituteKnown(r.value(), known, pack)) : null;
@@ -631,6 +689,23 @@ public final class Mem2RegAndDsePass implements IrPass {
             ScoreEffect.DummyKey writtenKey = ScoreEffect.DummyKey.fromSlot(writtenSlot);
             known.entrySet().removeIf(e -> e.getKey() instanceof StateLoc.Score ks
                     && (ks.slot().hasDynamicObjective() || ScoreEffect.DummyKey.fromSlot(ks.slot()).aliases(writtenKey)));
+        }
+    }
+
+    private static void invalidateAliasedEnsured(Set<ScoreSlot> ensuredPresent, ScoreSlot resetSlot, IrPack pack) {
+        ensuredPresent.remove(resetSlot);
+        if (resetSlot.hasDynamicObjective()) {
+            ensuredPresent.clear();
+            return;
+        }
+        if (!resetSlot.isPromotableNamedDummy(pack)) {
+            ScoreEffect.DummyKey resetKey = ScoreEffect.DummyKey.fromSlot(resetSlot);
+            ensuredPresent.removeIf(es -> es.hasDynamicObjective()
+                    || ScoreEffect.DummyKey.fromSlot(es).aliases(resetKey));
+        } else {
+            ensuredPresent.removeIf(es -> !es.hasDynamicObjective()
+                    && es.objective().equals(resetSlot.objective())
+                    && es.holder().equals(resetSlot.holder()));
         }
     }
 
@@ -1168,7 +1243,8 @@ public final class Mem2RegAndDsePass implements IrPass {
                 // 3. Overwritten dead dummy Score write (outside CaptureResult)!
                 if (dst instanceof StateLoc.Score sc) {
                     boolean dummyNamed = sc.slot().isPromotableNamedDummy(pack);
-                    if (!insideCapture && dummyNamed && pureVal && (!strictQuota || !ws.countsQuota())
+                    if (!insideCapture && dummyNamed && pureVal && ws.ensurePresentSrc() == null
+                            && (!strictQuota || !ws.countsQuota())
                             && overwrittenDummyScores.contains(sc.slot())) {
                         kept[i] = null;
                         changed[0] = true;
@@ -1252,12 +1328,23 @@ public final class Mem2RegAndDsePass implements IrPass {
             } else if (op instanceof IrOp.If g) {
                 Set<Integer> thenLocals = new HashSet<>(liveLocalsInOut);
                 Set<Integer> elseLocals = new HashSet<>(liveLocalsInOut);
+                boolean wasNonTerminal = !g.thenBody().isEmpty() || !g.elseBody().isEmpty();
                 Region thenR = backwardDseRegion(g.thenBody(), liveCtx, thenLocals,
                         loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
                         pack, effects, liveness, insideCapture, strictQuota, changed);
                 Region elseR = backwardDseRegion(g.elseBody(), liveCtx, elseLocals,
                         loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
                         pack, effects, liveness, insideCapture, strictQuota, changed);
+                if (insideCapture && wasNonTerminal && thenR.isEmpty() && elseR.isEmpty()) {
+                    // Never collapse a non-terminal IrOp.If into a terminal execute-if guard (EMPTY/EMPTY)
+                    // inside CaptureResult / Return.runBody: that would spuriously fire callback.onResult(true, count)!
+                    thenR = g.thenBody();
+                    elseR = g.elseBody();
+                    thenLocals = new HashSet<>(liveLocalsInOut);
+                    collectRegionUsedLocals(thenR, thenLocals);
+                    elseLocals = new HashSet<>(liveLocalsInOut);
+                    collectRegionUsedLocals(elseR, elseLocals);
+                }
                 liveLocalsInOut.clear();
                 liveLocalsInOut.addAll(thenLocals);
                 liveLocalsInOut.addAll(elseLocals);
@@ -1383,7 +1470,8 @@ public final class Mem2RegAndDsePass implements IrPass {
                     // Preserve overwritten score tracking across non-score-reading intrinsics (like VISUAL_AUDIO)
                     // and handle direct SCORE_DIV/SCORE_MOD cleanly without wiping all 300 tracked slots!
                     String dname = intr.desc().name();
-                    if ((dname.equals("score.div") || dname.equals("score.mod")) && intr.args().size() >= 2) {
+                    if ((dname.equals("score.div") || dname.equals("score.mod") || dname.equals("score.ensure_present"))
+                            && !intr.args().isEmpty()) {
                         EffectSummary intrEff = effects.analyzeOp(intr);
                         removeReadScoresFromEffect(intrEff, overwrittenDummyScores);
                         for (Expr a : intr.args()) {

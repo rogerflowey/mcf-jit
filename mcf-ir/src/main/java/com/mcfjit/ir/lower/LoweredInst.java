@@ -68,8 +68,19 @@ public sealed interface LoweredInst permits
             List<Expr> args,
             int dstLocal,
             boolean captureResult,
-            int sourceLine
-    ) implements LoweredInst {}
+            int sourceLine,
+            boolean returnRunMode
+    ) implements LoweredInst {
+        public IntrinsicInst(
+                OpDesc desc,
+                List<Expr> args,
+                int dstLocal,
+                boolean captureResult,
+                int sourceLine
+        ) {
+            this(desc, args, dstLocal, captureResult, sourceLine, false);
+        }
+    }
 
     record StoreCommit(
             StoreMode mode,
@@ -149,8 +160,23 @@ public sealed interface LoweredInst permits
             Object[] prepackedStaticMacroArgs,
             boolean captureResult,
             int bailoutBlockId,
-            int sourceLine
-    ) implements LoweredInst {}
+            int sourceLine,
+            boolean returnRunMode
+    ) implements LoweredInst {
+        public CallInst(
+                Callee target,
+                List<Expr> args,
+                int callSiteId,
+                SemanticToCfgLowerer.MacroCallDesc macroDesc,
+                Object[] prepackedStaticMacroArgs,
+                boolean captureResult,
+                int bailoutBlockId,
+                int sourceLine
+        ) {
+            this(target, args, callSiteId, macroDesc, prepackedStaticMacroArgs,
+                    captureResult, bailoutBlockId, sourceLine, false);
+        }
+    }
 
     record BranchIfCalleeReturned(
             int returnedBlockId,

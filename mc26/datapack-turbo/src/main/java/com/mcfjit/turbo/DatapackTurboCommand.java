@@ -7,6 +7,7 @@ import com.mcfjit.turbo.common.IndexCoverageSnapshot;
 import com.mcfjit.turbo.common.TurboConfigState;
 import com.mcfjit.turbo.common.TurboStatsCollector;
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.serialization.MapCodec;
 //? if >=26.4 {
 import net.minecraft.commands.arguments.IntegerArgument;
 //? } else {
@@ -16,6 +17,7 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.permissions.PermissionCheck;
+import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.server.permissions.Permissions;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -39,6 +41,20 @@ import java.util.Map;
 public final class DatapackTurboCommand {
 
     public static final String BENCH_ADV_ENABLE_PROP = "datapack_turbo.enableBenchAdv";
+
+    private static final PermissionCheck BENCH_ADV_PERMISSION_CHECK = new PermissionCheck() {
+        private final PermissionCheck ownerCheck = new PermissionCheck.Require(Permissions.COMMANDS_OWNER);
+
+        @Override
+        public boolean check(PermissionSet permissions) {
+            return isBenchAdvEnabled() && ownerCheck.check(permissions);
+        }
+
+        @Override
+        public MapCodec<? extends PermissionCheck> codec() {
+            return ownerCheck.codec();
+        }
+    };
 
     private DatapackTurboCommand() {
     }
@@ -65,9 +81,11 @@ public final class DatapackTurboCommand {
                                 .then(Commands.literal("off").executes(ctx -> setNbt(ctx.getSource(), false))))
                         .then(Commands.literal("stats").executes(ctx -> stats(ctx.getSource())))
                         .then(Commands.literal("reset_stats").executes(ctx -> resetStats(ctx.getSource())))
+                        .then(Commands.literal("audit")
+                                .executes(ctx -> audit(ctx.getSource(), true))
+                                .then(Commands.literal("quick").executes(ctx -> audit(ctx.getSource(), false))))
                         .then(Commands.literal("bench_adv")
-                                .requires(src -> isBenchAdvEnabled()
-                                        && Commands.hasPermission(new PermissionCheck.Require(Permissions.COMMANDS_OWNER)).test(src))
+                                .requires(Commands.hasPermission(BENCH_ADV_PERMISSION_CHECK))
                                 .executes(ctx -> benchAdv(ctx.getSource(), 1000))
                                 //? if >=26.4 {
                                 .then(Commands.argument("iterations", IntegerArgument.integer(100, 50_000))
@@ -237,6 +255,18 @@ public final class DatapackTurboCommand {
         TurboServerAccess.of(src.getServer()).stats().reset();
         src.sendSuccess(() -> Component.literal("[dpturbo] Stats reset."), false);
         return 1;
+    }
+
+    private static int audit(CommandSourceStack src, boolean includeAllEntityTypesNbt) {
+        TurboAuditRunner.AuditReport report = TurboAuditRunner.run(src.getServer(), src, includeAllEntityTypesNbt);
+        String msg = report.format();
+        if (report.isClean()) {
+            src.sendSuccess(() -> Component.literal(msg), false);
+            return 1;
+        } else {
+            src.sendFailure(Component.literal(msg));
+            return 0;
+        }
     }
 
     private static int benchAdv(CommandSourceStack src, int iterations) {

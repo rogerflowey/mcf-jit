@@ -47,6 +47,7 @@ import com.mojang.brigadier.arguments.FloatArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.LongArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ContextChain;
 import com.mojang.brigadier.context.ParsedCommandNode;
@@ -61,6 +62,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Extracts a partially-static {@link SpineStageView} sequence + hoisted {@link SpineGuardSpec.LineGuardPlan}
@@ -100,6 +102,14 @@ public final class SpineStageExtractor {
             Objects.requireNonNull(sampleExpandedInput, "sampleExpandedInput");
         }
     }
+
+    /**
+     * Brigadier's static default {@code s -> true} requirement singleton shared by all
+     * {@link com.mojang.brigadier.builder.ArgumentBuilder} subclasses when {@code .requires(...)}
+     * was never called. Nodes retaining this exact identity never need a runtime {@code canUse} guard.
+     */
+    private static final Predicate<?> DEFAULT_BRIGADIER_REQUIREMENT =
+            LiteralArgumentBuilder.literal("_").getRequirement();
 
     private SpineStageExtractor() {
     }
@@ -1193,6 +1203,14 @@ public final class SpineStageExtractor {
                             return null;
                         }
                         int exactVar = findExactVarSlot(leafHl.startAnchor(), leafHl.endAnchor());
+                        char numSuffix = '\0';
+                        if (exactVar < 0) {
+                            int suffixedVar = findSuffixedSnbtNumberVarSlot(leafHl.startAnchor(), leafHl.endAnchor());
+                            if (suffixedVar >= 0) {
+                                exactVar = suffixedVar;
+                                numSuffix = Character.toLowerCase(templateSegments.get(suffixedVar + 1).charAt(0));
+                            }
+                        }
                         if (exactVar >= 0 && isSampleStrictSnbtNumberOrBool(leafHl.startAnchor(), leafHl.endAnchor())) {
                             hoistWrappedNodeGuards(wa);
                             addEmptyVarsGuard(leafHl.mustBeEmptyVars());
@@ -1202,7 +1220,7 @@ public final class SpineStageExtractor {
                                     leafHl,
                                     exactVar,
                                     exactVarName,
-                                    '\0',
+                                    numSuffix,
                                     0L, 0L, 0.0, 0.0,
                                     false, false, false, false,
                                     leafHl.startAnchor(), leafHl.endAnchor()
@@ -1214,9 +1232,13 @@ public final class SpineStageExtractor {
                             || SnbtPackratGrammar.SNBT_LIST.name().equals(atomName))
                             && wholeExactVar < 0) {
                         // Has static sibling structure in the template (e.g. `{a:1, hot:$(v)}`, `[1, $(v)]`):
-                        // decompose into MacroTemplateCompound / MacroTemplateList!
-                        hoistWrappedNodeGuards(wa);
-                        return decomposePartialSnbt(sb.valueNode());
+                        // decompose into MacroTemplateCompound / MacroTemplateList when safe; otherwise fall
+                        // through to polymorphic NBT_VALUE hole (running full snbt:value + hostOps in Phase 1).
+                        NbtValueExpr partial = decomposePartialSnbt(sb.valueNode());
+                        if (partial != null) {
+                            hoistWrappedNodeGuards(wa);
+                            return partial;
+                        }
                     }
                     if (SnbtPackratGrammar.SNBT_QUOTED_STRING.name().equals(atomName)
                             && wholeExactVar < 0
@@ -1225,18 +1247,32 @@ public final class SpineStageExtractor {
                             && qHl.endAnchor() != null
                             && qHl.maxLookaheadAnchor() != null) {
                         // Quoted-string interpolation (`"hello $(name)!"` / `"$(k)"`) with static outer quotes:
-                        // localize strictly to the SNBT_QUOTED_STRING rule via LocalSpanSpec so sibling
-                        // compound keys freeze as Literals and the whole line stays Mode-1!
+                        // use zero-alloc direct affix unbox for clean 1-var spans, else localized LocalSpanSpec!
                         hoistWrappedNodeGuards(wa);
                         addEmptyVarsGuard(qHl.mustBeEmptyVars());
-                        SpineHoleSpec hole = addHole(
-                                SpineHoleSpec.HoleKind.NBT_VALUE,
-                                qHl,
-                                -1, null, '\0',
-                                0L, 0L, 0.0, 0.0,
-                                false, false, false, false,
-                                qHl.startAnchor(), qHl.endAnchor()
-                        );
+                        LocalSpanSpec qSpan = LocalSpanSpec.tryCreate(template, qHl.startAnchor(), qHl.endAnchor());
+                        char quoteChar = detectDirectSnbtQuotedStringAffix(qSpan);
+                        SpineHoleSpec hole;
+                        if (quoteChar != '\0') {
+                            hole = addHole(
+                                    SpineHoleSpec.HoleKind.SNBT_QUOTED_STRING,
+                                    qHl,
+                                    -1, null, quoteChar,
+                                    0L, 0L, 0.0, 0.0,
+                                    false, false, false, false,
+                                    qHl.startAnchor(), qHl.endAnchor(),
+                                    true, false
+                            );
+                        } else {
+                            hole = addHole(
+                                    SpineHoleSpec.HoleKind.NBT_VALUE,
+                                    qHl,
+                                    -1, null, '\0',
+                                    0L, 0L, 0.0, 0.0,
+                                    false, false, false, false,
+                                    qHl.startAnchor(), qHl.endAnchor()
+                            );
+                        }
                         if (!hole.supportsDirectUnbox()) {
                             zeroStringifySafe = false;
                         }
@@ -1308,6 +1344,12 @@ public final class SpineStageExtractor {
 
             // `snbt:list` -> decompose FixedListBinding into NbtValueExpr.MacroTemplateList!
             if (SnbtPackratGrammar.SNBT_LIST.name().equals(ruleName)) {
+                if (!unpacker.allowsHeterogeneousSnbtLists() && !isStaticallyHomogeneousList(wa)) {
+                    // On MC < 1.21.5 (1.21.1/1.21.4), Vanilla rejects heterogeneous SNBT lists atomically
+                    // before line 1 executes. Skip partial decomposition when dynamic element tag types
+                    // are not statically fixed & identical so Phase-1 snbt:value enforces hostOps.buildList.
+                    return null;
+                }
                 hoistWrappedNodeGuards(wa);
                 List<NbtValueExpr> elements = new ArrayList<>();
                 for (ScopeBinding b : wa.bindings()) {
@@ -1339,6 +1381,103 @@ public final class SpineStageExtractor {
             }
 
             return null;
+        }
+
+        /**
+         * Returns {@code true} iff every element of an {@code snbt:list} {@link WrappedActionNode}
+         * is guaranteed at compile time to produce the exact same Vanilla NBT tag type ID (1..12)
+         * on all runtime inputs (or the list has &lt;= 1 element, which is always homogeneous).
+         */
+        private boolean isStaticallyHomogeneousList(WrappedActionNode listWa) {
+            int count = 0;
+            int expectedType = 0;
+            for (ScopeBinding b : listWa.bindings()) {
+                if (b instanceof MarkerBinding mb && mb.constantValue() instanceof List<?> rawElems) {
+                    for (Object o : rawElems) {
+                        if (!(o instanceof NbtValue nv)) return false;
+                        int tid = com.mcfjit.frontend.packrat.grammar.SnbtHostOps.nbtTagTypeId(nv);
+                        if (tid <= 0) return false;
+                        count++;
+                        if (expectedType == 0) expectedType = tid;
+                        else if (expectedType != tid) return false;
+                    }
+                } else if (b instanceof FixedListBinding flb) {
+                    Object[] templateArr = flb.frozenTemplateArray();
+                    int[] dynIndices = flb.dynamicSlotIndices();
+                    List<SpineNode> dynNodes = flb.dynamicElementNodes();
+                    int dPos = 0;
+                    for (int i = 0; i < templateArr.length; i++) {
+                        int tid;
+                        if (dPos < dynIndices.length && dynIndices[dPos] == i) {
+                            tid = fixedStaticSnbtTagType(dynNodes.get(dPos++));
+                        } else if (templateArr[i] instanceof NbtValue nv) {
+                            tid = com.mcfjit.frontend.packrat.grammar.SnbtHostOps.nbtTagTypeId(nv);
+                        } else {
+                            return false;
+                        }
+                        count++;
+                        if (count == 1) {
+                            expectedType = tid;
+                        } else {
+                            if (expectedType <= 0 || tid <= 0 || expectedType != tid) {
+                                return false;
+                            }
+                        }
+                    }
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private int fixedStaticSnbtTagType(SpineNode node) {
+            if (node instanceof FrozenConst fc && fc.value() instanceof NbtValue nv) {
+                return com.mcfjit.frontend.packrat.grammar.SnbtHostOps.nbtTagTypeId(nv);
+            }
+            if (!(node instanceof WrappedActionNode wa)) {
+                return -1;
+            }
+            String ruleName = wa.ruleName().name();
+            if (SnbtPackratGrammar.SNBT_COMPOUND.name().equals(ruleName)) return 10;
+            if (SnbtPackratGrammar.SNBT_LIST.name().equals(ruleName)) return 9;
+            if (!SnbtPackratGrammar.SNBT_VALUE.name().equals(ruleName)) return -1;
+            int wholeExactVar = (wa.startAnchor() != null && wa.endAnchor() != null)
+                    ? findExactVarSlot(wa.startAnchor(), wa.endAnchor())
+                    : -1;
+            for (ScopeBinding b : wa.bindings()) {
+                if (!(b instanceof SingleBinding sb)) continue;
+                String atomName = sb.atom().name();
+                if (SnbtPackratGrammar.SNBT_QUOTED_STRING.name().equals(atomName) && wholeExactVar < 0) {
+                    return 8;
+                }
+                if (SnbtPackratGrammar.SNBT_COMPOUND.name().equals(atomName) && wholeExactVar < 0) {
+                    return 10;
+                }
+                if (SnbtPackratGrammar.SNBT_LIST.name().equals(atomName) && wholeExactVar < 0) {
+                    return 9;
+                }
+                if (SnbtPackratGrammar.SNBT_LEAF.name().equals(atomName)
+                        && sb.valueNode() instanceof HoleLeaf leafHl
+                        && leafHl.startAnchor() != null && leafHl.endAnchor() != null) {
+                    // Only suffixed NBT_NUMBER (`$(v)b`, `$(v)s`, `$(v)l`, `$(v)f`, `$(v)d`) fixes the tag type;
+                    // unsuffixed `$(v)` can be int, double, byte (bool), float, etc.
+                    int suffixedVar = findSuffixedSnbtNumberVarSlot(leafHl.startAnchor(), leafHl.endAnchor());
+                    if (suffixedVar >= 0) {
+                        char sfx = Character.toLowerCase(templateSegments.get(suffixedVar + 1).charAt(0));
+                        return switch (sfx) {
+                            case 'b' -> 1;
+                            case 's' -> 2;
+                            case 'l' -> 4;
+                            case 'f' -> 5;
+                            case 'd' -> 6;
+                            default -> -1;
+                        };
+                    }
+                }
+                return -1;
+            }
+            return -1;
         }
 
         private Map.Entry<String, NbtValueExpr> decomposeCompoundEntry(SpineNode entryNode) {
@@ -1641,6 +1780,38 @@ public final class SpineStageExtractor {
                 }
             }
             return null;
+        }
+
+        private static char detectDirectSnbtQuotedStringAffix(LocalSpanSpec span) {
+            if (span == null || span.varCount() != 1) {
+                return '\0';
+            }
+            String[] pieces = span.staticPiecesRaw();
+            String p0 = pieces[0];
+            String p1 = pieces[1];
+            if (p0.isEmpty() || p1.isEmpty()) {
+                return '\0';
+            }
+            char q = p0.charAt(0);
+            if ((q != '"' && q != '\'') || p1.charAt(p1.length() - 1) != q) {
+                return '\0';
+            }
+            String inner0 = p0.substring(1);
+            String inner1 = p1.substring(0, p1.length() - 1);
+            if (!isSafeDirectSnbtQuotedInner(inner0) || !isSafeDirectSnbtQuotedInner(inner1)) {
+                return '\0';
+            }
+            return q;
+        }
+
+        private static boolean isSafeDirectSnbtQuotedInner(String s) {
+            for (int i = 0, n = s.length(); i < n; i++) {
+                char c = s.charAt(i);
+                if (c == '"' || c == '\'' || c == '\\' || c < 0x20) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private static char detectDirectQuotedNbtKeyAffix(LocalSpanSpec span) {
@@ -2284,7 +2455,9 @@ public final class SpineStageExtractor {
         }
 
         private void addPermissionGuard(CommandNode<?> node) {
-            if (node != null && seenPermNodes.add(node)) {
+            if (node != null
+                    && node.getRequirement() != DEFAULT_BRIGADIER_REQUIREMENT
+                    && seenPermNodes.add(node)) {
                 guards.add(new SpineGuardSpec.NodePermissionGuard(node));
             }
         }
@@ -2379,6 +2552,44 @@ public final class SpineStageExtractor {
                 return -1;
             }
             return v;
+        }
+
+        /**
+         * Returns variable index {@code v} iff {@code startAnchor} is the exact end of {@code seg[v]},
+         * {@code endAnchor} sits 1 character into {@code seg[v + 1]} right after an SNBT numeric type
+         * suffix ({@code b/B/s/S/l/L/f/F/d/D}), and the character immediately following that suffix is
+         * EOF or a structural SNBT delimiter (not an unquoted char and not {@code '('}).
+         */
+        private int findSuffixedSnbtNumberVarSlot(PosAnchor startAnchor, PosAnchor endAnchor) {
+            if (startAnchor == null || endAnchor == null
+                    || startAnchor.isEofPlusOne() || endAnchor.isEofPlusOne()) {
+                return -1;
+            }
+            int v = startAnchor.segIdx();
+            if (v < 0 || v >= templateVars.size()) {
+                return -1;
+            }
+            if (endAnchor.segIdx() != v + 1 || endAnchor.localOffset() != 1) {
+                return -1;
+            }
+            if (startAnchor.localOffset() != templateSegments.get(v).length()) {
+                return -1;
+            }
+            String nextSeg = templateSegments.get(v + 1);
+            if (nextSeg.isEmpty()) {
+                return -1;
+            }
+            char suf = nextSeg.charAt(0);
+            if (suf != 'b' && suf != 'B' && suf != 's' && suf != 'S'
+                    && suf != 'l' && suf != 'L' && suf != 'f' && suf != 'F'
+                    && suf != 'd' && suf != 'D') {
+                return -1;
+            }
+            if (nextSeg.length() == 1) {
+                return (v + 1 == templateSegments.size() - 1) ? v : -1;
+            }
+            char after = nextSeg.charAt(1);
+            return (!SnbtPackratGrammar.isUnquotedChar(after) && after != '(') ? v : -1;
         }
 
         /**

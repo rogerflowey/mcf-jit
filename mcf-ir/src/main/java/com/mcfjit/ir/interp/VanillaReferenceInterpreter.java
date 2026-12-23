@@ -30,7 +30,7 @@ public final class VanillaReferenceInterpreter {
     }
 
     @FunctionalInterface
-    private interface ResultCallback {
+    public interface ResultCallback {
         void onResult(boolean success, int result);
     }
 
@@ -60,25 +60,33 @@ public final class VanillaReferenceInterpreter {
         MockWorld level;
         AnchorKind anchor;
         ResultCallback callback;
+        boolean insideReturnRun;
         final Map<Integer, Object> locals;
 
         MutableCtx(MockEntity executor, double x, double y, double z, float yaw, float pitch,
                    MockWorld level, AnchorKind anchor, ResultCallback callback, Map<Integer, Object> locals) {
+            this(executor, x, y, z, yaw, pitch, level, anchor, callback, false, locals);
+        }
+
+        MutableCtx(MockEntity executor, double x, double y, double z, float yaw, float pitch,
+                   MockWorld level, AnchorKind anchor, ResultCallback callback, boolean insideReturnRun,
+                   Map<Integer, Object> locals) {
             this.executor = executor;
             this.x = x; this.y = y; this.z = z;
             this.yaw = yaw; this.pitch = pitch;
             this.level = level;
             this.anchor = anchor;
             this.callback = callback;
+            this.insideReturnRun = insideReturnRun;
             this.locals = locals;
         }
 
         MutableCtx copyWithNewLocals(ResultCallback cb) {
-            return new MutableCtx(executor, x, y, z, yaw, pitch, level, anchor, cb, new HashMap<>());
+            return new MutableCtx(executor, x, y, z, yaw, pitch, level, anchor, cb, false, new HashMap<>());
         }
 
         MutableCtx copySharingLocals(ResultCallback cb) {
-            return new MutableCtx(executor, x, y, z, yaw, pitch, level, anchor, cb, this.locals);
+            return new MutableCtx(executor, x, y, z, yaw, pitch, level, anchor, cb, this.insideReturnRun, this.locals);
         }
     }
 
@@ -131,6 +139,24 @@ public final class VanillaReferenceInterpreter {
         MockWorld startLevel = (dimension == null || dimension.isEmpty() || dimension.equals(world.dimensionId()))
                 ? world : world.inDimension(dimension);
         return execute(fnId, startLevel, executor, x, y, z, yaw, pitch, anchor, macroArgs, config);
+    }
+
+    public ExecResult executeInlineRegion(
+            Region body,
+            MockWorld world,
+            MockEntity executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            AnchorKind anchor,
+            Map<String, Object> macroArgs,
+            ExecConfig config,
+            ResultCallback callback
+    ) {
+        ExecFrame frame = new ExecFrame(config.maxCommandChainLength(), config.maxCommandForkCount());
+        MutableCtx rootCtx = new MutableCtx(executor, x, y, z, yaw, pitch, world, anchor, callback, new HashMap<>());
+        execRegion(body, world, rootCtx, macroArgs == null ? Map.of() : macroArgs, frame);
+        int forksConsumed = Math.max(0, config.maxCommandForkCount() - frame.remainingForks);
+        return new ExecResult(frame.hasReturned, frame.returnSuccess, frame.returnValue, frame.commandsExecuted, forksConsumed);
     }
 
     private static void clearFrameReturn(ExecFrame frame) {
@@ -238,9 +264,9 @@ public final class VanillaReferenceInterpreter {
                 execRegion(g.thenBody(), world, ctx, macroArgs, frame);
             } else if (!g.elseBody().isEmpty()) {
                 execRegion(g.elseBody(), world, ctx, macroArgs, frame);
-            } else {
-                if (ctx.callback != null) ctx.callback.onResult(false, 0);
             }
+            // Non-terminal `execute if/unless ... run ...` returning false produces an empty fork in
+            // MC 1.20.3+ BuildContexts.execute and does NOT fire outer store callbacks (only FallthroughTask in return run).
         } else if (op instanceof IrOp.Switch sw) {
             if (!consumeQuota(frame)) return;
             int val = toInt(evalExpr(sw.scrutinee(), world, ctx, macroArgs));
@@ -262,8 +288,6 @@ public final class VanillaReferenceInterpreter {
                 execRegion(chosen, world, ctx, macroArgs, frame);
             } else if (!sw.defaultBody().isEmpty()) {
                 execRegion(sw.defaultBody(), world, ctx, macroArgs, frame);
-            } else if (ctx.callback != null) {
-                ctx.callback.onResult(false, 0);
             }
         } else if (op instanceof IrOp.Loop l) {
             int iter = 0;
@@ -299,6 +323,7 @@ public final class VanillaReferenceInterpreter {
                     succ[0] = s;
                     val[0] = v;
                 });
+                runCtx.insideReturnRun = true;
                 execRegion(r.runBody(), world, runCtx, macroArgs, frame);
                 frame.hasReturned = true;
                 frame.returnSuccess = captured[0] && succ[0];
@@ -322,7 +347,7 @@ public final class VanillaReferenceInterpreter {
                     ? world.resolveEntityRelation(ctx.executor, f.relation(), true)
                     : world.selectEntities(f.selector(), ctx.executor, ctx.x, ctx.y, ctx.z, true);
             if (entities.isEmpty()) {
-                if (ctx.callback != null) ctx.callback.onResult(false, 0);
+                // MC 1.20.3+ BuildContexts.execute: 0-entity fork drops all sources without invoking store callbacks.
                 return;
             }
             MockEntity savedExec = ctx.executor;
@@ -365,11 +390,7 @@ public final class VanillaReferenceInterpreter {
                 invokeFunction(d.target(), world, ctx, Map.of(), frame);
                 clearFrameReturn(frame);
             } else if (target instanceof Callee.Tag tag) {
-                for (ResourceId t : pack.tagTargets(tag.tagId())) {
-                    if (frame.remainingQuota <= 0) break;
-                    invokeFunction(t, world, ctx, Map.of(), frame);
-                    clearFrameReturn(frame);
-                }
+                invokeTagTargets(pack.tagTargets(tag.tagId()), world, ctx, Map.of(), frame);
             } else if (target instanceof Callee.TagMacro tm) {
                 Map<String, Object> callArgs = resolveMacroCallArgs(
                         tm.boundArgNames(), call.args(),
@@ -377,11 +398,7 @@ public final class VanillaReferenceInterpreter {
                         tm.argEntityTarget(), tm.argEntityPath(),
                         tm.argBlockPos(), tm.argBlockPath(),
                         world, ctx, macroArgs);
-                for (ResourceId t : pack.tagTargets(tm.tagId())) {
-                    if (frame.remainingQuota <= 0) break;
-                    invokeFunction(t, world, ctx, callArgs, frame);
-                    clearFrameReturn(frame);
-                }
+                invokeTagTargets(pack.tagTargets(tm.tagId()), world, ctx, callArgs, frame);
             } else if (target instanceof Callee.ParamMacro pm) {
                 Map<String, Object> callArgs = resolveMacroCallArgs(
                         pm.boundArgNames(), call.args(),
@@ -419,11 +436,7 @@ public final class VanillaReferenceInterpreter {
                                     world, ctx, macroArgs)
                             : Map.of();
                     if (rt.isTag()) {
-                        for (ResourceId t : pack.tagTargets(targetId)) {
-                            if (frame.remainingQuota <= 0) break;
-                            invokeFunction(t, world, ctx, callArgs, frame);
-                            clearFrameReturn(frame);
-                        }
+                        invokeTagTargets(pack.tagTargets(targetId), world, ctx, callArgs, frame);
                     } else {
                         invokeFunction(targetId, world, ctx, callArgs, frame);
                         clearFrameReturn(frame);
@@ -439,10 +452,82 @@ public final class VanillaReferenceInterpreter {
         }
     }
 
+    private void invokeTagTargets(
+            List<ResourceId> targets,
+            MockWorld world,
+            MutableCtx ctx,
+            Map<String, Object> callArgs,
+            ExecFrame frame
+    ) {
+        if (ctx.insideReturnRun) {
+            // Vanilla FunctionCommand.queueFunctionsAsReturn: first returning tag member
+            // immediately discards remaining members and returns its value!
+            boolean[] returned = {false};
+            MutableCtx retCtx = ctx.copySharingLocals((succ, val) -> {
+                returned[0] = true;
+                if (ctx.callback != null) ctx.callback.onResult(succ, val);
+            });
+            retCtx.insideReturnRun = false;
+            for (ResourceId t : targets) {
+                if (frame.remainingQuota <= 0 || returned[0]) break;
+                invokeFunction(t, world, retCtx, callArgs, frame);
+                clearFrameReturn(frame);
+            }
+        } else if (targets.size() <= 1 || ctx.callback == null) {
+            for (ResourceId t : targets) {
+                if (frame.remainingQuota <= 0) break;
+                invokeFunction(t, world, ctx, callArgs, frame);
+                clearFrameReturn(frame);
+            }
+        } else {
+            // Vanilla FunctionCommand$1Accumulator semantics (P1-31):
+            // defer callback until all tag targets complete, summing return values and OR-ing success.
+            boolean[] anyRet = {false};
+            boolean[] anySucc = {false};
+            int[] sumVal = {0};
+            MutableCtx accCtx = ctx.copySharingLocals((succ, val) -> {
+                anyRet[0] = true;
+                anySucc[0] |= succ;
+                sumVal[0] += val;
+            });
+            for (ResourceId t : targets) {
+                if (frame.remainingQuota <= 0) break;
+                invokeFunction(t, world, accCtx, callArgs, frame);
+                clearFrameReturn(frame);
+            }
+            if (anyRet[0]) {
+                ctx.callback.onResult(anySucc[0], sumVal[0]);
+            }
+        }
+    }
+
     private void execWriteState(IrOp.WriteState ws, MockWorld world, MutableCtx ctx, Map<String, Object> macroArgs) {
         world = ctx.level;
-        Object val = evalExpr(ws.value(), world, ctx, macroArgs);
         StateLoc target = ws.target();
+        if (target instanceof StateLoc.Score s) {
+            List<String> holders = resolveScoreHolders(s.slot().holder(), world, ctx, macroArgs);
+            if (holders.isEmpty() || !world.isObjectiveWritable(s.slot().objective())) {
+                if (ctx.callback != null) ctx.callback.onResult(false, 0);
+                return;
+            }
+            if (ws.ensurePresentSrc() != null) {
+                ScoreSlot src = ws.ensurePresentSrc();
+                if (!world.isObjectiveMissing(src.objective())) {
+                    for (String h : resolveScoreHolders(src.holder(), world, ctx, macroArgs)) {
+                        if (!world.hasScore(h, src.objective())) {
+                            world.setScore(h, src.objective(), 0);
+                        }
+                    }
+                }
+            }
+            int iv = toInt(evalExpr(ws.value(), world, ctx, macroArgs));
+            for (String h : holders) {
+                world.setScore(h, s.slot().objective(), iv);
+            }
+            if (ctx.callback != null) ctx.callback.onResult(true, iv);
+            return;
+        }
+        Object val = evalExpr(ws.value(), world, ctx, macroArgs);
         if (target instanceof StateLoc.Local l) {
             ctx.locals.put(l.id(), val);
         } else if (target instanceof StateLoc.Ctx c) {
@@ -455,17 +540,6 @@ public final class VanillaReferenceInterpreter {
                 case PITCH -> ctx.pitch = (float) toDouble(val);
                 case DIM -> ctx.level = (MockWorld) val;
                 case ANCHOR, FLAGS -> ctx.anchor = AnchorKind.fromFlagBit(toInt(val));
-            }
-        } else if (target instanceof StateLoc.Score s) {
-            int iv = toInt(val);
-            List<String> holders = resolveScoreHolders(s.slot().holder(), world, ctx, macroArgs);
-            if (holders.isEmpty()) {
-                if (ctx.callback != null) ctx.callback.onResult(false, 0);
-            } else {
-                for (String h : holders) {
-                    world.setScore(h, s.slot().objective(), iv);
-                }
-                if (ctx.callback != null) ctx.callback.onResult(true, iv);
             }
         } else if (target instanceof StateLoc.Storage st) {
             NbtValue nv = toNbtValue(val);
@@ -642,11 +716,47 @@ public final class VanillaReferenceInterpreter {
                 if (ctx.callback != null) ctx.callback.onResult(!hs.isEmpty(), hs.isEmpty() ? 0 : 1);
                 yield null;
             }
+            case "score.ensure_present" -> {
+                ScoreSlot slot = (ScoreSlot) ((Expr.Const) args.get(0)).value();
+                if (args.size() >= 2 && args.get(1) instanceof Expr.Const cd && cd.value() instanceof ScoreSlot dstGuard) {
+                    if (!world.isObjectiveWritable(dstGuard.objective())
+                            || resolveScoreHolders(dstGuard.holder(), world, ctx, macroArgs).isEmpty()) {
+                        yield null;
+                    }
+                }
+                if (!world.isObjectiveMissing(slot.objective())) {
+                    for (String h : resolveScoreHolders(slot.holder(), world, ctx, macroArgs)) {
+                        if (!world.hasScore(h, slot.objective())) {
+                            world.setScore(h, slot.objective(), 0);
+                        }
+                    }
+                }
+                yield null;
+            }
             case "score.div", "score.mod" -> {
                 ScoreSlot slot = (ScoreSlot) ((Expr.Const) args.get(0)).value();
-                int r = toInt(evalExpr(args.get(1), world, ctx, macroArgs));
                 List<String> hs = resolveScoreHolders(slot.holder(), world, ctx, macroArgs);
-                if (r == 0 || hs.isEmpty()) {
+                if (hs.isEmpty() || !world.isObjectiveWritable(slot.objective())) {
+                    if (ctx.callback != null) ctx.callback.onResult(false, 0);
+                    yield null;
+                }
+                if (args.size() >= 2 && args.get(1) instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sc) {
+                    ScoreSlot srcSlot = sc.slot();
+                    if (!srcSlot.equals(slot) && !world.isObjectiveMissing(srcSlot.objective())) {
+                        for (String h : resolveScoreHolders(srcSlot.holder(), world, ctx, macroArgs)) {
+                            if (!world.hasScore(h, srcSlot.objective())) {
+                                world.setScore(h, srcSlot.objective(), 0);
+                            }
+                        }
+                    }
+                }
+                int r = toInt(evalExpr(args.get(1), world, ctx, macroArgs));
+                if (r == 0) {
+                    for (String h : hs) {
+                        if (!world.hasScore(h, slot.objective())) {
+                            world.setScore(h, slot.objective(), 0);
+                        }
+                    }
                     if (ctx.callback != null) ctx.callback.onResult(false, 0);
                 } else {
                     int last = 0;
@@ -1303,8 +1413,63 @@ public final class VanillaReferenceInterpreter {
             return;
         }
         String obj = dst.objective();
+        boolean isReadOrMeta = (kind == ScoreArithKind.GET || kind == ScoreArithKind.ENABLE || kind == ScoreArithKind.RESET);
+        if (isReadOrMeta ? world.isObjectiveMissing(obj) : !world.isObjectiveWritable(obj)) {
+            if (ctx.callback != null) ctx.callback.onResult(false, 0);
+            return;
+        }
         boolean anySuccess = false;
         int lastVal = 0;
+        if (!isReadOrMeta && kind != ScoreArithKind.SET
+                && rhs instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sr) {
+            String srcObj = sr.slot().objective();
+            if (world.isObjectiveMissing(srcObj)
+                    || (kind == ScoreArithKind.SWAP && !world.isObjectiveWritable(srcObj))) {
+                if (ctx.callback != null) ctx.callback.onResult(false, 0);
+                return;
+            }
+            List<String> srcHolders = resolveScoreHolders(sr.slot().holder(), world, ctx, macroArgs);
+            if (srcHolders.isEmpty()) {
+                if (ctx.callback != null) ctx.callback.onResult(false, 0);
+                return;
+            }
+            for (String h : dstHolders) {
+                if (!world.hasScore(h, obj)) world.setScore(h, obj, 0);
+                for (String sh : srcHolders) {
+                    if (!world.hasScore(sh, srcObj)) world.setScore(sh, srcObj, 0);
+                    int l = world.getScore(h, obj);
+                    int r = world.getScore(sh, srcObj);
+                    switch (kind) {
+                        case ASSIGN -> { world.setScore(h, obj, r); anySuccess = true; lastVal = r; }
+                        case ADD -> { int v = l + r; world.setScore(h, obj, v); anySuccess = true; lastVal = v; }
+                        case SUB -> { int v = l - r; world.setScore(h, obj, v); anySuccess = true; lastVal = v; }
+                        case MUL -> { int v = l * r; world.setScore(h, obj, v); anySuccess = true; lastVal = v; }
+                        case DIV -> {
+                            if (r != 0) {
+                                int v = Math.floorDiv(l, r);
+                                world.setScore(h, obj, v); anySuccess = true; lastVal = v;
+                            }
+                        }
+                        case MOD -> {
+                            if (r != 0) {
+                                int v = Math.floorMod(l, r);
+                                world.setScore(h, obj, v); anySuccess = true; lastVal = v;
+                            }
+                        }
+                        case MIN -> { int v = Math.min(l, r); world.setScore(h, obj, v); anySuccess = true; lastVal = v; }
+                        case MAX -> { int v = Math.max(l, r); world.setScore(h, obj, v); anySuccess = true; lastVal = v; }
+                        case SWAP -> {
+                            world.setScore(h, obj, r);
+                            world.setScore(sh, srcObj, l);
+                            anySuccess = true; lastVal = r;
+                        }
+                        default -> {}
+                    }
+                }
+            }
+            if (ctx.callback != null) ctx.callback.onResult(anySuccess, anySuccess ? lastVal : 0);
+            return;
+        }
         for (String h : dstHolders) {
             switch (kind) {
                 case GET -> {
@@ -1810,7 +1975,7 @@ public final class VanillaReferenceInterpreter {
 
     private List<String> resolveScoreHolders(ScoreHolder holder, MockWorld world, MutableCtx ctx, Map<String, Object> macroArgs) {
         return switch (holder) {
-            case ScoreHolder.Named n -> List.of(n.name());
+            case ScoreHolder.Named n -> n.isWildcard() ? world.getTrackedScoreHolders() : List.of(n.name());
             case ScoreHolder.SelfEntity ignored -> ctx.executor != null ? List.of(ctx.executor.name()) : List.of();
             case ScoreHolder.Selected sel -> world.selectEntities(sel.selector(), ctx.executor, ctx.x, ctx.y, ctx.z, true)
                     .stream().map(MockEntity::name).toList();

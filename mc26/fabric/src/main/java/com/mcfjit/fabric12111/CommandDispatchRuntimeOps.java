@@ -1173,6 +1173,8 @@ public final class CommandDispatchRuntimeOps {
         ServerLevel execLevel = level;
 
         if (targetObj instanceof Callee.Tag tagCallee) {
+            boolean shortCircuitReturn = state.returnRunTagCall;
+            state.returnRunTagCall = false;
             List<ResourceId> targets = mgr.resolveTagTargetIdsPublic(tagCallee.tagId());
             boolean anyRet = false;
             boolean anySucc = false;
@@ -1185,6 +1187,9 @@ public final class CommandDispatchRuntimeOps {
                 queueSingleFunctionOnHeap(mgr, targets.get(i), null, state, execLevel, exec,
                         x, y, z, yaw, pitch, ctxFlags);
                 if (state.hasReturned) {
+                    if (shortCircuitReturn) {
+                        return;
+                    }
                     anyRet = true;
                     anySucc |= state.returnSuccess;
                     sumVal += state.returnValue;
@@ -1580,6 +1585,8 @@ public final class CommandDispatchRuntimeOps {
             ResolvedFunctionTarget rt,
             @Nullable CompoundTag argTag
     ) {
+        boolean shortCircuitReturn = state.returnRunTagCall;
+        state.returnRunTagCall = false;
         ServerJitManager mgr = ServerJitManager.resolveFromState(state, execLevel);
         if (mgr == null) {
             state.lastSuccess = false;
@@ -1595,9 +1602,14 @@ public final class CommandDispatchRuntimeOps {
         state.returnValue = 0;
         try {
             if (rt.isTag()) {
-                mgr.invokeTagWithMacroArgs(rt.id(), state, execLevel, exec,
-                        state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
-                        state.matAnchor, argTag);
+                state.returnRunTagCall = shortCircuitReturn;
+                try {
+                    mgr.invokeTagWithMacroArgs(rt.id(), state, execLevel, exec,
+                            state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
+                            state.matAnchor, argTag);
+                } finally {
+                    state.returnRunTagCall = false;
+                }
                 mgr.recordMacroTemplateFastDispatch();
             } else {
                 ExecOutcome outcome = mgr.tryInvokeDynamicFunction(rt.rawId(), state, execLevel, exec,
@@ -1831,6 +1843,8 @@ public final class CommandDispatchRuntimeOps {
             Object[] callerArgs,
             Object callerParamNamesObj
     ) {
+        boolean shortCircuitReturn = state.returnRunTagCall;
+        state.returnRunTagCall = false;
         SemanticToCfgLowerer.DynamicTargetCallDesc desc = (SemanticToCfgLowerer.DynamicTargetCallDesc) descObj;
         List<String> callerParams = callerParamNamesObj instanceof List<?> l ? (List<String>) l : List.of();
         ServerLevel execLevel = resolveMaterializedLevel(state, level);
@@ -1918,9 +1932,14 @@ public final class CommandDispatchRuntimeOps {
         state.returnValue = 0;
         if (rt.isTag()) {
             ResourceId targetId = caches.parsedResourceIds.computeIfAbsent(rt.resourceId(), ResourceId::parse);
-            mgr.invokeTagWithMacroArgs(targetId, state, execLevel, exec,
-                    state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
-                    state.matAnchor, argTag);
+            state.returnRunTagCall = shortCircuitReturn;
+            try {
+                mgr.invokeTagWithMacroArgs(targetId, state, execLevel, exec,
+                        state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
+                        state.matAnchor, argTag);
+            } finally {
+                state.returnRunTagCall = false;
+            }
             mgr.recordMacroTemplateFastDispatch();
         } else {
             ExecOutcome outcome = mgr.tryInvokeDynamicFunction(rt.resourceId(), state, execLevel, exec,

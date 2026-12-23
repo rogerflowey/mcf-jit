@@ -1,0 +1,36 @@
+function eval:init_common
+kill @e[tag=eval_ent]
+scoreboard players set #nbt_acc eval_s 0
+summon minecraft:villager -4.80 64.0 -1.20 {NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager -3.60 64.0 -1.20 {NoAI:1b,Invulnerable:0b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager -2.40 64.0 -1.20 {NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager -1.20 64.0 -1.20 {NoAI:1b,Invulnerable:0b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager 0.00 64.0 -1.20 {NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager 1.20 64.0 -1.20 {NoAI:1b,Invulnerable:0b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager 2.40 64.0 -1.20 {NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager 3.60 64.0 -1.20 {NoAI:1b,Invulnerable:0b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager -4.80 64.0 0.00 {NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager -3.60 64.0 0.00 {NoAI:1b,Invulnerable:0b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager -2.40 64.0 0.00 {NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager -1.20 64.0 0.00 {NoAI:1b,Invulnerable:0b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager 0.00 64.0 0.00 {NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager 1.20 64.0 0.00 {NoAI:1b,Invulnerable:0b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager 2.40 64.0 0.00 {NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager 3.60 64.0 0.00 {NoAI:1b,Invulnerable:0b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager -4.80 64.0 1.20 {NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager -3.60 64.0 1.20 {NoAI:1b,Invulnerable:0b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager -2.40 64.0 1.20 {NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager -1.20 64.0 1.20 {NoAI:1b,Invulnerable:0b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager 0.00 64.0 1.20 {NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager 1.20 64.0 1.20 {NoAI:1b,Invulnerable:0b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager 2.40 64.0 1.20 {NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:villager 3.60 64.0 1.20 {NoAI:1b,Invulnerable:0b,PersistenceRequired:1b,Tags:["eval_ent","eval_vil"]}
+summon minecraft:armor_stand -4.80 64.0 4.5 {NoGravity:1b,Invulnerable:1b,Invisible:1b,Tags:["eval_ent","eval_as"]}
+summon minecraft:armor_stand -3.60 64.0 4.5 {NoGravity:1b,Invulnerable:1b,Invisible:1b,Tags:["eval_ent","eval_as"]}
+summon minecraft:armor_stand -2.40 64.0 4.5 {NoGravity:1b,Invulnerable:1b,Invisible:1b,Tags:["eval_ent","eval_as"]}
+summon minecraft:armor_stand -1.20 64.0 4.5 {NoGravity:1b,Invulnerable:1b,Invisible:1b,Tags:["eval_ent","eval_as"]}
+summon minecraft:armor_stand 0.00 64.0 4.5 {NoGravity:1b,Invulnerable:1b,Invisible:1b,Tags:["eval_ent","eval_as"]}
+summon minecraft:armor_stand 1.20 64.0 4.5 {NoGravity:1b,Invulnerable:1b,Invisible:1b,Tags:["eval_ent","eval_as"]}
+summon minecraft:armor_stand 2.40 64.0 4.5 {NoGravity:1b,Invulnerable:1b,Invisible:1b,Tags:["eval_ent","eval_as"]}
+summon minecraft:armor_stand 3.60 64.0 4.5 {NoGravity:1b,Invulnerable:1b,Invisible:1b,Tags:["eval_ent","eval_as"]}
+scoreboard players set #ck_ent_nbt eval_ck 0

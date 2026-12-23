@@ -267,6 +267,9 @@ public final class ContextLivenessAnalysis {
                 } else {
                     after |= coarseToFineMask(ws.target().writeEffect().ctxReadMask());
                 }
+                if (ws.ensurePresentSrc() != null) {
+                    after |= coarseToFineMask(new StateLoc.Score(ws.ensurePresentSrc()).writeEffect().ctxReadMask());
+                }
                 yield after | exprFineCtxRead(ws.value(), pack);
             }
             case IrOp.If g -> {

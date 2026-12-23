@@ -313,7 +313,7 @@ class CodexCodegenP0RegressionTest {
             MockWorld w1 = new MockWorld();
             MockEntity p1 = w1.spawnEntity("minecraft:player", "P", 0, 64, 0);
             engine.execute(ResourceId.parse("demo:store_t"), new JitExecState(), w1, p1, 0, 64, 0, 0, 0);
-            assertEquals(8, w1.getScore("#out", "s"), "execute store result on #demo:t must capture 8");
+            assertEquals(15, w1.getScore("#out", "s"), "execute store result on #demo:t must sum 7 + 8 = 15 (P1-31 Accumulator)");
 
             MockWorld w2 = new MockWorld();
             MockEntity p2 = w2.spawnEntity("minecraft:player", "P", 0, 64, 0);
@@ -321,7 +321,8 @@ class CodexCodegenP0RegressionTest {
             engine.execute(ResourceId.parse("demo:ret_t"), st2, w2, p2, 0, 64, 0, 0, 0);
             assertTrue(st2.hasReturned);
             assertTrue(st2.returnSuccess);
-            assertEquals(8, st2.returnValue, "return run on #demo:t must propagate 8");
+            assertEquals(7, st2.returnValue,
+                    "MC 1.20.3+ FunctionCommand.queueFunctionsAsReturn: return run on #demo:t short-circuits on first member returning 7");
 
             MockWorld w3 = new MockWorld();
             MockEntity p3 = w3.spawnEntity("minecraft:player", "P", 0, 64, 0);

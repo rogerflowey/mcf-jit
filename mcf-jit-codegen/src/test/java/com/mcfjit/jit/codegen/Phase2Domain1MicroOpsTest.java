@@ -120,6 +120,8 @@ class Phase2Domain1MicroOpsTest {
         public static long getNamedScorePacked(MockWorld l, String h, String o) { return MockRuntimeOps.getNamedScorePacked(l, h, o); }
         public static void setNamedScore(MockWorld l, String h, String o, int v) { MockRuntimeOps.setNamedScore(l, h, o, v); }
         public static boolean setNamedScoreChecked(MockWorld l, String h, String o, int v) { return MockRuntimeOps.setNamedScoreChecked(l, h, o, v); }
+        public static void ensureNamedScorePresent(MockWorld l, String h, String o) { MockRuntimeOps.ensureNamedScorePresent(l, h, o); }
+        public static void ensureEntityScorePresent(MockWorld l, MockEntity e, String o) { MockRuntimeOps.ensureEntityScorePresent(l, e, o); }
         public static boolean isObjectiveWritable(MockWorld l, String o) { return MockRuntimeOps.isObjectiveWritable(l, o); }
     }
 

@@ -437,6 +437,13 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
             compiledCount.incrementAndGet();
         } catch (VirtualMachineError vme) {
             throw vme;
+        } catch (AssertionError ae) {
+            ServerJitManager errMgr = mgr != null ? mgr : ownerManager;
+            if (errMgr != null) {
+                errMgr.recordVerifyFailure("predicate:" + condition.getClass().getSimpleName(), ae);
+            }
+            markUnsupported(slot);
+            if (HiddenClassLoader.isGlobalVerifyFailFast()) throw ae;
         } catch (Throwable t) {
             markUnsupported(slot);
         }

@@ -67,12 +67,18 @@ final class McPackratArgumentBindings {
     private static final Atom<Object> MC_NBT_TAG = Atom.of("mc26:nbt_tag");
     private static final Atom<Object> MC_NBT_TAG_VANILLA = Atom.of("mc26:nbt_tag_vanilla");
     private static final Atom<Object> MC_NBT_PATH = Atom.of("mc26:nbt_path");
+    private static final Atom<Object> MC_NBT_PATH_VANILLA = Atom.of("mc26:nbt_path_vanilla");
     private static final Atom<Object> MC_VEC3_CENTER = Atom.of("mc26:vec3_center");
     private static final Atom<Object> MC_VEC3_RAW = Atom.of("mc26:vec3_raw");
     private static final Atom<Object> MC_BLOCK_POS = Atom.of("mc26:block_pos");
     private static final Atom<Object> MC_VEC2_CENTER = Atom.of("mc26:vec2_center");
     private static final Atom<Object> MC_VEC2_RAW = Atom.of("mc26:vec2_raw");
     private static final Atom<Object> MC_COLUMN_POS = Atom.of("mc26:column_pos");
+    //? if >=26.4 {
+    private static final Atom<Object> MC_VEC2_CENTER_VANILLA = Atom.of("mc26:vec2_center_vanilla");
+    private static final Atom<Object> MC_VEC2_RAW_VANILLA = Atom.of("mc26:vec2_raw_vanilla");
+    private static final Atom<Object> MC_COLUMN_POS_VANILLA = Atom.of("mc26:column_pos_vanilla");
+    //? }
     private static final Atom<Object> MC_ROTATION = Atom.of("mc26:rotation");
     private static final Atom<Object> MC_INT_RANGE = Atom.of("mc26:int_range");
     private static final Atom<Object> MC_DOUBLE_RANGE = Atom.of("mc26:double_range");
@@ -161,14 +167,23 @@ final class McPackratArgumentBindings {
 
             if (effective instanceof NbtPathArgument) {
                 return getOrPut(dict, MC_NBT_PATH, () -> {
+                    NamedRule<CommandTrackedInput<S>, Object> vanillaFallback = getOrPut(
+                            dict, MC_NBT_PATH_VANILLA, () -> new OpaqueArgumentRule<>(argType));
                     NbtPathPackratGrammar.NbtPathRules<CommandTrackedInput<S>> nbtPath =
                             NbtPathPackratGrammar.install(dict, snbtHostOps);
                     return Rule.fromTermWithSlice(
-                            Term.sequence(Term.named(nbtPath.pathRule()), argDelimiter()),
+                            Term.alternative(
+                                    Term.sequence(Term.named(nbtPath.pathRule()), argDelimiter()),
+                                    Term.named(vanillaFallback)
+                            ),
                             (scope, raw) -> {
                                 NbtPathPackratGrammar.ParsedNbtPath parsed =
-                                        scope.getOrThrow(NbtPathPackratGrammar.NBT_PATH);
-                                return NbtRuntimeOps.parsedPathToMcNbtPath(parsed, raw);
+                                        scope.get(NbtPathPackratGrammar.NBT_PATH);
+                                if (parsed != null) {
+                                    return NbtRuntimeOps.parsedPathToMcNbtPath(parsed, raw);
+                                }
+                                Object fallback = scope.get(MC_NBT_PATH_VANILLA);
+                                return (fallback instanceof NbtPathArgument.NbtPath) ? fallback : null;
                             }
                     );
                 });
@@ -243,35 +258,81 @@ final class McPackratArgumentBindings {
                 Atom<Object> atom = centerCorrect ? MC_VEC2_CENTER : MC_VEC2_RAW;
                 return getOrPut(dict, atom, () -> {
                     CoordsPackratGrammar.CoordsRules<CommandTrackedInput<S>> coords = CoordsPackratGrammar.install(dict);
+                    //? if >=26.4 {
+                    Atom<Object> fallbackAtom = centerCorrect ? MC_VEC2_CENTER_VANILLA : MC_VEC2_RAW_VANILLA;
+                    NamedRule<CommandTrackedInput<S>, Object> vanillaFallback = getOrPut(
+                            dict, fallbackAtom, () -> new OpaqueArgumentRule<>(argType));
                     return Rule.fromTerm(
-                            Term.sequence(Term.named(coords.vec2Rule()), argDelimiter()),
+                            Term.alternative(
+                                    Term.sequence(Term.named(coords.vec2Rule()), argDelimiter()),
+                                    Term.named(vanillaFallback)
+                            ),
                             scope -> {
-                                CoordsPackratGrammar.ParsedVec2 v = scope.getOrThrow(CoordsPackratGrammar.VEC2);
-                                return unpacker.makeVec2Coordinates(
-                                        v.resolvedX(centerCorrect), v.x().relative(),
-                                        v.resolvedZ(centerCorrect), v.z().relative()
-                                );
+                                CoordsPackratGrammar.ParsedVec2 v = scope.get(CoordsPackratGrammar.VEC2);
+                                if (v != null) {
+                                    return unpacker.makeVec2Coordinates(
+                                            v.resolvedX(centerCorrect), v.x().relative(),
+                                            v.resolvedZ(centerCorrect), v.z().relative()
+                                    );
+                                }
+                                return scope.get(fallbackAtom);
                             }
                     );
+                    //? } else {
+                    //return Rule.fromTerm(
+                    //        Term.sequence(Term.named(coords.vec2Rule()), argDelimiter()),
+                    //        scope -> {
+                    //            CoordsPackratGrammar.ParsedVec2 v = scope.getOrThrow(CoordsPackratGrammar.VEC2);
+                    //            return unpacker.makeVec2Coordinates(
+                    //                    v.resolvedX(centerCorrect), v.x().relative(),
+                    //                    v.resolvedZ(centerCorrect), v.z().relative()
+                    //            );
+                    //        }
+                    //);
+                    //? }
                 });
             }
 
             if (effective instanceof ColumnPosArgument) {
                 return getOrPut(dict, MC_COLUMN_POS, () -> {
                     CoordsPackratGrammar.CoordsRules<CommandTrackedInput<S>> coords = CoordsPackratGrammar.install(dict);
+                    //? if >=26.4 {
+                    NamedRule<CommandTrackedInput<S>, Object> vanillaFallback = getOrPut(
+                            dict, MC_COLUMN_POS_VANILLA, () -> new OpaqueArgumentRule<>(argType));
                     return Rule.fromTerm(
-                            Term.sequence(Term.named(coords.vec2Rule()), argDelimiter()),
+                            Term.alternative(
+                                    Term.sequence(Term.named(coords.vec2Rule()), argDelimiter()),
+                                    Term.named(vanillaFallback)
+                            ),
                             scope -> {
-                                CoordsPackratGrammar.ParsedVec2 v = scope.getOrThrow(CoordsPackratGrammar.VEC2);
-                                if (!v.isValidIntCoords()) {
-                                    return null;
+                                CoordsPackratGrammar.ParsedVec2 v = scope.get(CoordsPackratGrammar.VEC2);
+                                if (v != null) {
+                                    if (!v.isValidIntCoords()) {
+                                        return null;
+                                    }
+                                    return unpacker.makeVec2Coordinates(
+                                            v.x().value(), v.x().relative(),
+                                            v.z().value(), v.z().relative()
+                                    );
                                 }
-                                return unpacker.makeVec2Coordinates(
-                                        v.x().value(), v.x().relative(),
-                                        v.z().value(), v.z().relative()
-                                );
+                                return scope.get(MC_COLUMN_POS_VANILLA);
                             }
                     );
+                    //? } else {
+                    //return Rule.fromTerm(
+                    //        Term.sequence(Term.named(coords.vec2Rule()), argDelimiter()),
+                    //        scope -> {
+                    //            CoordsPackratGrammar.ParsedVec2 v = scope.getOrThrow(CoordsPackratGrammar.VEC2);
+                    //            if (!v.isValidIntCoords()) {
+                    //                return null;
+                    //            }
+                    //            return unpacker.makeVec2Coordinates(
+                    //                    v.x().value(), v.x().relative(),
+                    //                    v.z().value(), v.z().relative()
+                    //            );
+                    //        }
+                    //);
+                    //? }
                 });
             }
 

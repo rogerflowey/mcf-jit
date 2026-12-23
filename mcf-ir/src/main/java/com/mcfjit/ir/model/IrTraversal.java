@@ -127,6 +127,9 @@ public final class IrTraversal {
             case IrOp.CaptureResult cr -> visitor.accept(cr.sink());
             case IrOp.WriteState ws -> {
                 visitor.accept(ws.target());
+                if (ws.ensurePresentSrc() != null) {
+                    visitor.accept(new StateLoc.Score(ws.ensurePresentSrc()));
+                }
                 forEachStateLocInExpr(ws.value(), visitor);
             }
             case IrOp.Call c -> {
@@ -487,7 +490,7 @@ public final class IrTraversal {
             case IrOp.WriteState ws -> new IrOp.WriteState(
                     renameLoc(ws.target(), fromId, toId),
                     renameExpr(ws.value(), fromId, toId),
-                    ws.countsQuota(), ws.sourceLine());
+                    ws.countsQuota(), ws.sourceLine(), ws.ensurePresentSrc());
             case IrOp.Call c -> new IrOp.Call(
                     renameCallee(c.target(), fromId, toId),
                     c.args().stream().map(a -> renameExpr(a, fromId, toId)).toList(),
@@ -651,7 +654,7 @@ public final class IrTraversal {
             case IrOp.WriteState ws -> new IrOp.WriteState(
                     replaceEntityLocalWithSelfLoc(ws.target(), elemLocal),
                     replaceEntityLocalWithSelfExpr(ws.value(), elemLocal),
-                    ws.countsQuota(), ws.sourceLine());
+                    ws.countsQuota(), ws.sourceLine(), ws.ensurePresentSrc());
             case IrOp.Call c -> new IrOp.Call(
                     replaceEntityLocalWithSelfCallee(c.target(), elemLocal),
                     c.args().stream().map(a -> replaceEntityLocalWithSelfExpr(a, elemLocal)).toList(),

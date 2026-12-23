@@ -73,12 +73,14 @@ public class ArchV2CodegenTest {
             MockRuntimeOps.setNamedScore(level, h, o, v);
         }
         public static boolean setNamedScoreChecked(MockWorld level, String h, String o, int v) { return MockRuntimeOps.setNamedScoreChecked(level, h, o, v); }
+        public static void ensureNamedScorePresent(MockWorld level, String h, String o) { MockRuntimeOps.ensureNamedScorePresent(level, h, o); }
         public static int resetNamedScore(MockWorld level, String h, String o) { return MockRuntimeOps.resetNamedScore(level, h, o); }
         public static int enableNamedTrigger(MockWorld level, String h, String o) { return MockRuntimeOps.enableNamedTrigger(level, h, o); }
         public static boolean hasEntityScore(MockWorld level, MockEntity e, String o) { return MockRuntimeOps.hasEntityScore(level, e, o); }
         public static int getEntityScore(MockWorld level, MockEntity e, String o) { return MockRuntimeOps.getEntityScore(level, e, o); }
         public static void setEntityScore(MockWorld level, MockEntity e, String o, int v) { MockRuntimeOps.setEntityScore(level, e, o, v); }
         public static boolean setEntityScoreChecked(MockWorld level, MockEntity e, String o, int v) { return MockRuntimeOps.setEntityScoreChecked(level, e, o, v); }
+        public static void ensureEntityScorePresent(MockWorld level, MockEntity e, String o) { MockRuntimeOps.ensureEntityScorePresent(level, e, o); }
         public static int resetEntityScore(MockWorld level, MockEntity e, String o) { return MockRuntimeOps.resetEntityScore(level, e, o); }
         public static int enableEntityTrigger(MockWorld level, MockEntity e, String o) { return MockRuntimeOps.enableEntityTrigger(level, e, o); }
         public static boolean hasSelectedScore(MockWorld level, MockEntity e, double x, double y, double z, Object sel, String o) {

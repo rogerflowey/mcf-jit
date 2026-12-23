@@ -1,0 +1,7 @@
+# Master conformance entrypoint executing all semantic suites deterministically
+function conf:test_scores_and_control
+function conf:test_shadow_spill
+function conf:test_execute_5d_and_store
+function conf:test_macros_and_tier4
+function conf:test_selectors_and_teams
+function conf:test_nbt_and_predicates

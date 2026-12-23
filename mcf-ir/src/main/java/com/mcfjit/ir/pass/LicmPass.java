@@ -180,7 +180,8 @@ public final class LicmPass implements IrPass {
             if (op instanceof IrOp.WriteState ws) {
                 Expr newVal = hoistInExpr(ws.value(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx,
                         pack, effects, nextLocal, hoistedExprs, preheader, ws.sourceLine());
-                out.add(newVal == ws.value() ? ws : new IrOp.WriteState(ws.target(), newVal, ws.countsQuota(), ws.sourceLine()));
+                out.add(newVal == ws.value() ? ws
+                        : new IrOp.WriteState(ws.target(), newVal, ws.countsQuota(), ws.sourceLine(), ws.ensurePresentSrc()));
             } else if (op instanceof IrOp.If g) {
                 Expr newCond = hoistInExpr(g.cond(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx,
                         pack, effects, nextLocal, hoistedExprs, preheader, g.sourceLine());

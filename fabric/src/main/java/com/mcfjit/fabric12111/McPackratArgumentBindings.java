@@ -57,11 +57,10 @@ final class McPackratArgumentBindings {
 
     private static final Atom<Object> MC_COMPOUND_TAG = Atom.of("mc:compound_tag");
     private static final Atom<Object> MC_NBT_TAG = Atom.of("mc:nbt_tag");
-    //? if >=1.21.5 {
     private static final Atom<Object> MC_COMPOUND_TAG_VANILLA = Atom.of("mc:compound_tag_vanilla");
     private static final Atom<Object> MC_NBT_TAG_VANILLA = Atom.of("mc:nbt_tag_vanilla");
-    //? }
     private static final Atom<Object> MC_NBT_PATH = Atom.of("mc:nbt_path");
+    private static final Atom<Object> MC_NBT_PATH_VANILLA = Atom.of("mc:nbt_path_vanilla");
     private static final Atom<Object> MC_VEC3_CENTER = Atom.of("mc:vec3_center");
     private static final Atom<Object> MC_VEC3_RAW = Atom.of("mc:vec3_raw");
     private static final Atom<Object> MC_BLOCK_POS = Atom.of("mc:block_pos");
@@ -104,7 +103,6 @@ final class McPackratArgumentBindings {
         ) {
             if (argType instanceof CompoundTagArgument) {
                 return getOrPut(dict, MC_COMPOUND_TAG, () -> {
-                    //? if >=1.21.5 {
                     NamedRule<CommandTrackedInput<S>, Object> vanillaFallback = getOrPut(
                             dict, MC_COMPOUND_TAG_VANILLA, () -> new OpaqueArgumentRule<>(argType));
                     SnbtPackratGrammar.SnbtRules<CommandTrackedInput<S>> snbt =
@@ -124,24 +122,11 @@ final class McPackratArgumentBindings {
                                 return (fallback instanceof CompoundTag) ? fallback : null;
                             }
                     );
-                    //? } else {
-                    //SnbtPackratGrammar.SnbtRules<CommandTrackedInput<S>> snbt =
-                    //        SnbtPackratGrammar.install(dict, snbtHostOps);
-                    //return Rule.fromTerm(
-                    //        Term.sequence(Term.named(snbt.compoundRule()), argDelimiter()),
-                    //        scope -> {
-                    //            NbtValue.NbtCompound cmp = scope.getOrThrow(SnbtPackratGrammar.SNBT_COMPOUND);
-                    //            Tag tag = NbtRuntimeOps.irNbtToMcTag(cmp);
-                    //            return (tag instanceof CompoundTag) ? tag : null;
-                    //        }
-                    //);
-                    //? }
                 });
             }
 
             if (argType instanceof NbtTagArgument) {
                 return getOrPut(dict, MC_NBT_TAG, () -> {
-                    //? if >=1.21.5 {
                     NamedRule<CommandTrackedInput<S>, Object> vanillaFallback = getOrPut(
                             dict, MC_NBT_TAG_VANILLA, () -> new OpaqueArgumentRule<>(argType));
                     SnbtPackratGrammar.SnbtRules<CommandTrackedInput<S>> snbt =
@@ -160,30 +145,28 @@ final class McPackratArgumentBindings {
                                 return (fallback instanceof Tag) ? fallback : null;
                             }
                     );
-                    //? } else {
-                    //SnbtPackratGrammar.SnbtRules<CommandTrackedInput<S>> snbt =
-                    //        SnbtPackratGrammar.install(dict, snbtHostOps);
-                    //return Rule.fromTerm(
-                    //        Term.sequence(Term.named(snbt.valueRule()), argDelimiter()),
-                    //        scope -> {
-                    //            NbtValue val = scope.getOrThrow(SnbtPackratGrammar.SNBT_VALUE);
-                    //            return NbtRuntimeOps.irNbtToMcTag(val);
-                    //        }
-                    //);
-                    //? }
                 });
             }
 
             if (argType instanceof NbtPathArgument) {
                 return getOrPut(dict, MC_NBT_PATH, () -> {
+                    NamedRule<CommandTrackedInput<S>, Object> vanillaFallback = getOrPut(
+                            dict, MC_NBT_PATH_VANILLA, () -> new OpaqueArgumentRule<>(argType));
                     NbtPathPackratGrammar.NbtPathRules<CommandTrackedInput<S>> nbtPath =
                             NbtPathPackratGrammar.install(dict, snbtHostOps);
                     return Rule.fromTermWithSlice(
-                            Term.sequence(Term.named(nbtPath.pathRule()), argDelimiter()),
+                            Term.alternative(
+                                    Term.sequence(Term.named(nbtPath.pathRule()), argDelimiter()),
+                                    Term.named(vanillaFallback)
+                            ),
                             (scope, raw) -> {
                                 NbtPathPackratGrammar.ParsedNbtPath parsed =
-                                        scope.getOrThrow(NbtPathPackratGrammar.NBT_PATH);
-                                return NbtRuntimeOps.parsedPathToMcNbtPath(parsed, raw);
+                                        scope.get(NbtPathPackratGrammar.NBT_PATH);
+                                if (parsed != null) {
+                                    return NbtRuntimeOps.parsedPathToMcNbtPath(parsed, raw);
+                                }
+                                Object fallback = scope.get(MC_NBT_PATH_VANILLA);
+                                return (fallback instanceof NbtPathArgument.NbtPath) ? fallback : null;
                             }
                     );
                 });

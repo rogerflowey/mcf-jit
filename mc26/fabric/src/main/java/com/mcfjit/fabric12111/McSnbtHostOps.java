@@ -22,12 +22,11 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Live Minecraft 26.1.2–26.4.1 {@link SnbtHostOps} delegating compile-time SNBT leaf, quoted
- * string, and typed-array element freezing directly to the running Minecraft version's
- * {@link net.minecraft.nbt.TagParser} via {@link NbtRuntimeOps#parseAnyTag(String)}.
- * <p>
- * Runs ONLY during Packrat parse / Tier-4 compile time; resulting {@link NbtValue} instances are
- * frozen in Packrat's {@code MemoEntry} / Tier-4 {@code FrozenConst} with zero hot-path overhead.
+ * Live Minecraft 26.1.2–26.4.1 {@link SnbtHostOps} combining a zero-allocation fast path for
+ * unambiguous plain quoted strings, booleans, decimal/suffixed numbers, and simple identifiers
+ * with fail-closed delegation to the running Minecraft version's {@link net.minecraft.nbt.TagParser}
+ * via {@link NbtRuntimeOps#parseAnyTag(String)} for escapes, non-decimal literals, builtins, and
+ * version-sensitive edge cases.
  */
 final class McSnbtHostOps implements SnbtHostOps {
 
@@ -48,6 +47,10 @@ final class McSnbtHostOps implements SnbtHostOps {
         if (Character.isWhitespace(rawSlice.charAt(rawSlice.length() - 1))) {
             return null;
         }
+        NbtValue fast = tryParseSimpleLeaf(rawSlice);
+        if (fast != null) {
+            return fast;
+        }
         try {
             Tag tag = NbtRuntimeOps.parseAnyTag(rawSlice);
             return tagToIrNbt(tag);
@@ -61,9 +64,21 @@ final class McSnbtHostOps implements SnbtHostOps {
         if (rawQuotedSlice == null || rawQuotedSlice.length() < 2) {
             return null;
         }
+        int len = rawQuotedSlice.length();
         char quote = rawQuotedSlice.charAt(0);
-        if ((quote != '"' && quote != '\'') || rawQuotedSlice.charAt(rawQuotedSlice.length() - 1) != quote) {
+        if ((quote != '"' && quote != '\'') || rawQuotedSlice.charAt(len - 1) != quote) {
             return null;
+        }
+        boolean plain = true;
+        for (int i = 1; i < len - 1; i++) {
+            char c = rawQuotedSlice.charAt(i);
+            if (c == quote || c == '\\' || c < 0x20) {
+                plain = false;
+                break;
+            }
+        }
+        if (plain) {
+            return new NbtValue.NbtString(rawQuotedSlice.substring(1, len - 1));
         }
         try {
             Tag tag = NbtRuntimeOps.parseAnyTag(rawQuotedSlice);
@@ -72,6 +87,145 @@ final class McSnbtHostOps implements SnbtHostOps {
             }
             return null;
         } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    static NbtValue tryParseSimpleLeaf(String s) {
+        if ("true".equals(s)) {
+            return new NbtValue.NbtByte((byte) 1);
+        }
+        if ("false".equals(s)) {
+            return new NbtValue.NbtByte((byte) 0);
+        }
+        int len = s.length();
+        char c0 = s.charAt(0);
+        if ((c0 >= '0' && c0 <= '9') || c0 == '-') {
+            return tryParseSimpleNumber(s, len);
+        }
+        if ((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_') {
+            if (s.equalsIgnoreCase("true") || s.equalsIgnoreCase("false")
+                    || s.equalsIgnoreCase("nan") || s.equalsIgnoreCase("inf")
+                    || s.equalsIgnoreCase("infinity")) {
+                return null;
+            }
+            for (int i = 1; i < len; i++) {
+                char c = s.charAt(i);
+                if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')
+                        || (c >= 'a' && c <= 'z') || c == '_')) {
+                    return null;
+                }
+            }
+            return new NbtValue.NbtString(s);
+        }
+        return null;
+    }
+
+    private static NbtValue tryParseSimpleNumber(String s, int len) {
+        if (len > 32) {
+            return null;
+        }
+        char last = s.charAt(len - 1);
+        char suffix = 0;
+        int numEnd = len;
+        if (last == 'b' || last == 'B' || last == 's' || last == 'S'
+                || last == 'l' || last == 'L' || last == 'f' || last == 'F'
+                || last == 'd' || last == 'D') {
+            suffix = Character.toLowerCase(last);
+            numEnd = len - 1;
+            if (numEnd == 0) {
+                return null;
+            }
+        }
+        int i = 0;
+        boolean neg = s.charAt(0) == '-';
+        if (neg) {
+            i = 1;
+            if (i >= numEnd) {
+                return null;
+            }
+        }
+        char firstDigit = s.charAt(i);
+        if (firstDigit < '0' || firstDigit > '9') {
+            return null;
+        }
+        if (firstDigit == '0') {
+            i++;
+            if (i == numEnd) {
+                if (neg) {
+                    return null;
+                }
+            } else if (s.charAt(i) != '.') {
+                return null;
+            }
+        } else {
+            i++;
+            while (i < numEnd) {
+                char c = s.charAt(i);
+                if (c >= '0' && c <= '9') {
+                    i++;
+                } else {
+                    break;
+                }
+            }
+        }
+        boolean hasDot = false;
+        if (i < numEnd) {
+            if (s.charAt(i) != '.') {
+                return null;
+            }
+            hasDot = true;
+            i++;
+            if (i >= numEnd) {
+                return null;
+            }
+            while (i < numEnd) {
+                char c = s.charAt(i);
+                if (c < '0' || c > '9') {
+                    return null;
+                }
+                i++;
+            }
+        }
+        if (suffix == 'b' || suffix == 's' || suffix == 'l') {
+            if (hasDot) {
+                return null;
+            }
+            try {
+                long lv = Long.parseLong(s, 0, numEnd, 10);
+                return switch (suffix) {
+                    case 'b' -> (lv >= Byte.MIN_VALUE && lv <= Byte.MAX_VALUE) ? new NbtValue.NbtByte((byte) lv) : null;
+                    case 's' -> (lv >= Short.MIN_VALUE && lv <= Short.MAX_VALUE) ? new NbtValue.NbtShort((short) lv) : null;
+                    case 'l' -> new NbtValue.NbtLong(lv);
+                    default -> null;
+                };
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        if (suffix == 'f') {
+            try {
+                float f = Float.parseFloat(s.substring(0, numEnd));
+                if (!Float.isFinite(f)) return null;
+                return new NbtValue.NbtFloat(f == 0.0f ? 0.0f : f);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        if (suffix == 'd' || hasDot) {
+            try {
+                double d = Double.parseDouble(suffix == 0 ? s : s.substring(0, numEnd));
+                if (!Double.isFinite(d)) return null;
+                return new NbtValue.NbtDouble(d == 0.0 ? 0.0 : d);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        try {
+            long lv = Long.parseLong(s, 0, numEnd, 10);
+            return (lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE)
+                    ? new NbtValue.NbtInt((int) lv) : null;
+        } catch (NumberFormatException ignored) {
             return null;
         }
     }

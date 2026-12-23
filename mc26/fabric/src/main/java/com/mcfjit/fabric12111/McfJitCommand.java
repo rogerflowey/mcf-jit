@@ -25,19 +25,22 @@ public final class McfJitCommand {
                         .then(Commands.literal("enable").executes(ctx -> setEnabled(ctx.getSource(), true)))
                         .then(Commands.literal("disable").executes(ctx -> setEnabled(ctx.getSource(), false)))
                         .then(Commands.literal("stats").executes(ctx -> stats(ctx.getSource())))
+                        .then(Commands.literal("audit").executes(ctx -> audit(ctx.getSource())))
         );
     }
 
     private static int status(CommandSourceStack src) {
         ServerJitManager mgr = ServerJitManager.getOrCreate(src.getServer());
         String msg = String.format(
-                "[mcf-jit] enabled=%s | loadedSources=%d | compiled=%d | pendingAsync=%d | failures=%d | reloads=%d | deopts=%d | " +
+                "[mcf-jit] enabled=%s | verify=%s | loadedSources=%d | compiled=%d | pendingAsync=%d | failures=%d | verifyFailures=%d | reloads=%d | deopts=%d | " +
                         "entries=%d (jit=%d, tier0=%d) | opaqueFallbacks=%d | macroFastDispatches=%d | compileMs=%.2f",
                 mgr.isEnabled(),
+                ServerJitManager.isVerifyEnabled(),
                 mgr.rawSourceCount(),
                 mgr.compiledCount(),
                 mgr.pendingAsyncCompiles(),
                 mgr.compileFailures(),
+                mgr.verifyFailureCount(),
                 mgr.reloadCount(),
                 mgr.assumptionInvalidationCount(),
                 mgr.totalEntryInvocations(),
@@ -65,6 +68,18 @@ public final class McfJitCommand {
         String out = formatStatsReport(mgr, top);
         src.sendSuccess(() -> Component.literal(out), false);
         return top.size();
+    }
+
+    private static int audit(CommandSourceStack src) {
+        McfJitAuditRunner.AuditReport report = McfJitAuditRunner.run(src.getServer(), src);
+        String msg = report.format();
+        if (report.isClean()) {
+            src.sendSuccess(() -> Component.literal(msg), false);
+            return 1;
+        } else {
+            src.sendFailure(Component.literal(msg));
+            return 0;
+        }
     }
 
     static String formatStatsReport(ServerJitManager mgr, List<ServerJitManager.CompiledSlotSummary> top) {

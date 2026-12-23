@@ -65,3 +65,14 @@ tasks.processResources {
         )
     }
 }
+
+val conformanceJvmArgsProp = findProperty("conformanceJvmArgs")?.toString()
+if (!conformanceJvmArgsProp.isNullOrBlank()) {
+    loom {
+        runs {
+            named("server") {
+                vmArgs(conformanceJvmArgsProp.split(" ").filter { it.isNotBlank() })
+            }
+        }
+    }
+}

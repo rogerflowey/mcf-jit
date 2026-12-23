@@ -15,6 +15,7 @@
     "AccessorMacroEntry",
     "AccessorMacroFunction",
     "AccessorMacroPlainTextEntry",
+    "AccessorPlayerList",
     "AccessorScoreHolderSelectorResult",
     "AccessorWorldCoordinate",
     "AccessorWorldCoordinates",

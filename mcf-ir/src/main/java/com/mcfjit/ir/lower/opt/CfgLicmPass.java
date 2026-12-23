@@ -123,7 +123,8 @@ public final class CfgLicmPass {
                             }
                             String dname = ii.desc().name();
                             if (dname.equals("score.div") || dname.equals("score.mod")
-                                    || dname.equals("score.reset") || dname.equals("score.swap")) {
+                                    || dname.equals("score.reset") || dname.equals("score.swap")
+                                    || dname.equals("score.ensure_present")) {
                                 for (Expr a : ii.args()) {
                                     if (a instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
                                         int pIdx = fn.promotedIndexOf(ss);

@@ -191,7 +191,8 @@ class VisualAudioAndRealWorldCmdsTest {
         assertEquals(10, w2.getScore("Boat1", "rw"));
         assertEquals(2, w2.getScore("#pass_cnt", "rw"));
         assertTrue(w2.entityById(owner.id()).hasTag("owned_check"));
-        assertEquals(0, w2.getScore("#no_atk", "rw"));
+        // MC 1.20.3+ BuildContexts.execute: empty `on attacker` fork drops all sources and does NOT fire outer `execute store`
+        assertEquals(99, w2.getScore("#no_atk", "rw"));
         assertEquals(1, w2.getScore("#has_pumpkin", "rw"));
         assertEquals(1, w2.getScore("#no_sword", "rw"));
         assertEquals(2, w2.getScore("#chest_arrows", "rw"));

@@ -775,7 +775,13 @@ public final class FunctionInlinePass implements IrPass {
                         acc.firstReturnOp = r;
                     }
                     if (r.isRunWrapper()) {
-                        // runBody must itself contain NO Return, NO stray LoopControl, and leave Ctx balanced!
+                        // runBody must itself contain NO Return, NO stray LoopControl, leave Ctx balanced,
+                        // AND contain no tag/dynamic function call (inlining strips Return(isRunWrapper=true),
+                        // which would lose Vanilla queueFunctionsAsReturn short-circuiting on #tag members!).
+                        if (containsTagOrDynamicFunctionCall(r.runBody())) {
+                            acc.unsafe = true;
+                            return new RegionCtxOutcome(true, dirty, cleanSaved);
+                        }
                         SafetyAcc runAcc = new SafetyAcc();
                         RegionCtxOutcome runOut = checkRegionSafety(
                                 r.runBody(), true, 0,
@@ -885,6 +891,25 @@ public final class FunctionInlinePass implements IrPass {
 
     private static StateLoc.CtxSlot normalizeCtxSlot(StateLoc.CtxSlot slot) {
         return slot == StateLoc.CtxSlot.FLAGS ? StateLoc.CtxSlot.ANCHOR : slot;
+    }
+
+    private static boolean containsTagOrDynamicFunctionCall(Region region) {
+        boolean[] found = {false};
+        IrTraversal.forEachOp(region, op -> {
+            if (found[0]) return;
+            if (op instanceof IrOp.Call c) {
+                Callee t = c.target();
+                if (t instanceof Callee.Tag || t instanceof Callee.TagMacro || t instanceof Callee.DynamicTarget) {
+                    found[0] = true;
+                }
+            } else if (op instanceof IrOp.Intrinsic intr) {
+                if (intr.desc().equals(OpRegistry.FN_INVOKE_RESOLVED)
+                        || intr.desc().equals(OpRegistry.FN_INVOKE_RESOLVED_WITH_DATA)) {
+                    found[0] = true;
+                }
+            }
+        });
+        return found[0];
     }
 
     private static EnumSet<StateLoc.CtxSlot> unionCtx(
@@ -1026,7 +1051,7 @@ public final class FunctionInlinePass implements IrPass {
                 StateLoc nt = remapLoc(ws.target(), localOffset);
                 Expr nv = remapExpr(ws.value(), localOffset, constIdMap);
                 yield (nt == ws.target() && nv == ws.value())
-                        ? ws : new IrOp.WriteState(nt, nv, ws.countsQuota(), ws.sourceLine());
+                        ? ws : new IrOp.WriteState(nt, nv, ws.countsQuota(), ws.sourceLine(), ws.ensurePresentSrc());
             }
             case IrOp.Call c -> {
                 Callee nt = remapCallee(c.target(), localOffset);

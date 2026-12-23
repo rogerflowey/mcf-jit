@@ -901,24 +901,41 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     }
 
     @Override
+    public boolean allowsHeterogeneousSnbtLists() {
+        //? if >=1.21.5 {
+        return true;
+        //? } else {
+        //return false;
+        //? }
+    }
+
+    @Nullable
+    private static ResourceId tryToResourceId(@Nullable net.minecraft.resources.Identifier id) {
+        if (id == null || id.getNamespace().isEmpty() || id.getPath().isEmpty()) {
+            return null;
+        }
+        return McIds.toResourceId(id);
+    }
+
+    @Override
     public ResourceId unpackResourceId(Object argValue) {
         if (argValue == null) return null;
         if (argValue instanceof ResourceId rid) return rid;
         if (argValue instanceof net.minecraft.resources.Identifier id) {
-            return McIds.toResourceId(id);
+            return tryToResourceId(id);
         }
         if (argValue instanceof ResourceKey<?> rk) {
-            return McIds.toResourceId(McIds.keyId(rk));
+            return tryToResourceId(McIds.keyId(rk));
         }
         if (argValue instanceof Holder.Reference<?> ref) {
-            return McIds.toResourceId(McIds.keyId(ref.key()));
+            return tryToResourceId(McIds.keyId(ref.key()));
         }
         if (argValue instanceof Holder<?> h) {
-            return h.unwrapKey().map(rk -> McIds.toResourceId(McIds.keyId(rk))).orElse(null);
+            return h.unwrapKey().map(rk -> tryToResourceId(McIds.keyId(rk))).orElse(null);
         }
         if (argValue instanceof String s && !s.isBlank() && !s.startsWith("#")) {
             var parsed = McIds.tryParse(s.trim());
-            return parsed != null ? McIds.toResourceId(parsed) : null;
+            return tryToResourceId(parsed);
         }
         return null;
     }
@@ -935,23 +952,35 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         if (argValue instanceof ResourceOrTagKeyArgument.Result<?> rtk) {
             Either<? extends ResourceKey<?>, ? extends TagKey<?>> either = rtk.unwrap();
             return either.map(
-                    rk -> new ResourceRef(McIds.toResourceId(McIds.keyId(rk)), false),
-                    tk -> new ResourceRef(McIds.toResourceId(tk.location()), true)
+                    rk -> {
+                        ResourceId rid = tryToResourceId(McIds.keyId(rk));
+                        return rid != null ? new ResourceRef(rid, false) : null;
+                    },
+                    tk -> {
+                        ResourceId rid = tryToResourceId(tk.location());
+                        return rid != null ? new ResourceRef(rid, true) : null;
+                    }
             );
         }
         if (argValue instanceof ResourceOrTagArgument.Result<?> rt) {
             Either<? extends Holder.Reference<?>, ? extends HolderSet.Named<?>> either = rt.unwrap();
             return either.map(
-                    ref -> new ResourceRef(McIds.toResourceId(McIds.keyId(ref.key())), false),
-                    named -> new ResourceRef(McIds.toResourceId(named.key().location()), true)
+                    ref -> {
+                        ResourceId rid = tryToResourceId(McIds.keyId(ref.key()));
+                        return rid != null ? new ResourceRef(rid, false) : null;
+                    },
+                    named -> {
+                        ResourceId rid = tryToResourceId(named.key().location());
+                        return rid != null ? new ResourceRef(rid, true) : null;
+                    }
             );
         }
         if (argValue instanceof FunctionArgument.Result fnRes) {
             String slice = (rawSlice != null && !rawSlice.isEmpty()) ? rawSlice : rawSliceOf(fnRes);
             if (slice != null && !slice.isEmpty()) {
                 boolean isTag = slice.startsWith("#");
-                var id = McIds.tryParse(isTag ? slice.substring(1) : slice);
-                return id != null ? new ResourceRef(McIds.toResourceId(id), isTag) : null;
+                ResourceId rid = tryToResourceId(McIds.tryParse(isTag ? slice.substring(1) : slice));
+                return rid != null ? new ResourceRef(rid, isTag) : null;
             }
             // Fallback inspection of Vanilla FunctionArgument$1 (tag) / FunctionArgument$2 (function)
             return unpackFunctionArgReflective(fnRes);
@@ -979,7 +1008,7 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
                 try {
                     f.setAccessible(true);
                     net.minecraft.resources.Identifier id = (net.minecraft.resources.Identifier) f.get(fnRes);
-                    if (id != null) {
+                    if (id != null && !id.getPath().isEmpty()) {
                         return new ResourceRef(McIds.toResourceId(id), isTag);
                     }
                 } catch (ReflectiveOperationException ignored) {
@@ -1060,7 +1089,7 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         if (argValue == null) return null;
         if (argValue instanceof PredicatePayload pp) return pp;
         if (argValue instanceof Holder<?> h) {
-            ResourceId namedId = h.unwrapKey().map(rk -> McIds.toResourceId(McIds.keyId(rk))).orElse(null);
+            ResourceId namedId = h.unwrapKey().map(rk -> tryToResourceId(McIds.keyId(rk))).orElse(null);
             if (h.isBound() && h.value() instanceof LootItemCondition cond) {
                 JsonElement json = encodeCondition(cond);
                 return PredicatePayload.of(namedId, json, cond);
@@ -1072,10 +1101,12 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
             return PredicatePayload.inline(json, cond);
         }
         if (argValue instanceof ResourceKey<?> rk) {
-            return PredicatePayload.named(McIds.toResourceId(McIds.keyId(rk)));
+            ResourceId rid = tryToResourceId(McIds.keyId(rk));
+            return rid != null ? PredicatePayload.named(rid) : null;
         }
         if (argValue instanceof net.minecraft.resources.Identifier id) {
-            return PredicatePayload.named(McIds.toResourceId(id));
+            ResourceId rid = tryToResourceId(id);
+            return rid != null ? PredicatePayload.named(rid) : null;
         }
         return null;
     }

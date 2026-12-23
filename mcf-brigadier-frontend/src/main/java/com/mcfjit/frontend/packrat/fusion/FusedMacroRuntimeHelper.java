@@ -933,6 +933,36 @@ public final class FusedMacroRuntimeHelper {
         return combined.isEmpty() ? null : combined;
     }
 
+    /**
+     * Zero-parse Mode-1 affix extractor for quoted SNBT string interpolations (e.g. {@code "$(k)"},
+     * {@code "hi $(name)!"}): validates that the value contains no quotes, backslash escapes, or
+     * control chars and wraps directly as {@link NbtValue.NbtString} (never invoking {@code TagParser}).
+     */
+    public static NbtValue extractSnbtQuotedStringSpanUnboxed(
+            Object raw, String innerPrefix, String innerSuffix, McArgUnpacker unpacker
+    ) {
+        if (raw == null) {
+            return null;
+        }
+        String s = unwrapString(raw, unpacker);
+        if (s == null) {
+            if (!isFiniteUnboxedOrTagNumber(raw, unpacker)) {
+                return null;
+            }
+            s = stringify(raw, unpacker);
+            if (s == null) {
+                return null;
+            }
+        }
+        for (int i = 0, n = s.length(); i < n; i++) {
+            char c = s.charAt(i);
+            if (c == '"' || c == '\'' || c == '\\' || c < 0x20) {
+                return null;
+            }
+        }
+        return new NbtValue.NbtString(concatAffixes(innerPrefix, s, innerSuffix));
+    }
+
     private static String concatAffixes(String prefix, String mid, String suffix) {
         if (prefix.isEmpty()) {
             return suffix.isEmpty() ? mid : mid.concat(suffix);
@@ -1271,6 +1301,103 @@ public final class FusedMacroRuntimeHelper {
         return parseStrictSnbtNumberOrBool(s);
     }
 
+    /**
+     * Mode-1 zero-stringify extractor for SNBT numeric literals with a static 1-char type suffix
+     * ({@code $(v)d}, {@code $(v)f}, {@code $(v)b}, {@code $(v)s}, {@code $(v)L}), avoiding
+     * {@code DecimalFormat} stringification and {@code TagParser} allocation on hot SNBT macros.
+     */
+    public static NbtValue extractSuffixedNbtNumberHole(Object raw, char suffix, McArgUnpacker unpacker) {
+        if (raw == null) {
+            return null;
+        }
+        Number n = unwrapNumber(raw, unpacker);
+        if (n != null) {
+            if (n instanceof Byte || n instanceof Short || n instanceof Integer || n instanceof Long) {
+                long lv = n.longValue();
+                return switch (suffix) {
+                    case 'b' -> (lv >= Byte.MIN_VALUE && lv <= Byte.MAX_VALUE) ? new NbtValue.NbtByte((byte) lv) : null;
+                    case 's' -> (lv >= Short.MIN_VALUE && lv <= Short.MAX_VALUE) ? new NbtValue.NbtShort((short) lv) : null;
+                    case 'l' -> new NbtValue.NbtLong(lv);
+                    case 'f' -> new NbtValue.NbtFloat((float) lv);
+                    case 'd' -> new NbtValue.NbtDouble((double) lv);
+                    default -> null;
+                };
+            }
+            if (suffix == 'f' && raw instanceof Float fObj) {
+                float f = fObj.floatValue();
+                if (Float.isFinite(f)) {
+                    float af = Math.abs(f);
+                    if (af == 0.0f || (af >= 1e-7f && af < 1e15f)) {
+                        return new NbtValue.NbtFloat(f == 0.0f ? 0.0f : f);
+                    }
+                }
+                float norm = normalizeMacroFloat(f, -Float.MAX_VALUE, Float.MAX_VALUE);
+                return Float.isNaN(norm) ? null : new NbtValue.NbtFloat(norm == 0.0f ? 0.0f : norm);
+            }
+            double d = n.doubleValue();
+            if (!Double.isFinite(d)) {
+                return null;
+            }
+            if (suffix == 'd') {
+                double norm = normalizeMacroDouble(d, -Double.MAX_VALUE, Double.MAX_VALUE);
+                return Double.isNaN(norm) ? null : new NbtValue.NbtDouble(norm == 0.0 ? 0.0 : norm);
+            }
+            if (suffix == 'f') {
+                float norm = normalizeMacroFloat(d, -Float.MAX_VALUE, Float.MAX_VALUE);
+                return Float.isNaN(norm) ? null : new NbtValue.NbtFloat(norm == 0.0f ? 0.0f : norm);
+            }
+            if (suffix == 'b' || suffix == 's' || suffix == 'l') {
+                if (d == Math.rint(d) && Math.abs(d) < 1e15) {
+                    long lv = (d == 0.0) ? 0L : (long) d;
+                    return switch (suffix) {
+                        case 'b' -> (lv >= Byte.MIN_VALUE && lv <= Byte.MAX_VALUE) ? new NbtValue.NbtByte((byte) lv) : null;
+                        case 's' -> (lv >= Short.MIN_VALUE && lv <= Short.MAX_VALUE) ? new NbtValue.NbtShort((short) lv) : null;
+                        case 'l' -> new NbtValue.NbtLong(lv);
+                        default -> null;
+                    };
+                }
+                return null;
+            }
+            return null;
+        }
+        String s = unwrapString(raw, unpacker);
+        if (s == null || s.isEmpty() || s.length() > 32) {
+            return null;
+        }
+        if (suffix == 'b' || suffix == 's' || suffix == 'l') {
+            if (!isStrictBrigadierInt(s) || hasLeadingZeroInt(s) || "-0".equals(s)) {
+                return null;
+            }
+            try {
+                long lv = Long.parseLong(s);
+                return switch (suffix) {
+                    case 'b' -> (lv >= Byte.MIN_VALUE && lv <= Byte.MAX_VALUE) ? new NbtValue.NbtByte((byte) lv) : null;
+                    case 's' -> (lv >= Short.MIN_VALUE && lv <= Short.MAX_VALUE) ? new NbtValue.NbtShort((short) lv) : null;
+                    case 'l' -> new NbtValue.NbtLong(lv);
+                    default -> null;
+                };
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        if (suffix == 'f' || suffix == 'd') {
+            if (!isStrictCleanSnbtDecimal(s)) {
+                return null;
+            }
+            try {
+                if (suffix == 'f') {
+                    float f = Float.parseFloat(s);
+                    return Float.isFinite(f) ? new NbtValue.NbtFloat(f == 0.0f ? 0.0f : f) : null;
+                }
+                double d = Double.parseDouble(s);
+                return Double.isFinite(d) ? new NbtValue.NbtDouble(d == 0.0 ? 0.0 : d) : null;
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
     @SuppressWarnings("rawtypes")
     public static Object extractNbtValueHole(
             Object raw,
@@ -1559,6 +1686,11 @@ public final class FusedMacroRuntimeHelper {
                 }
                 yield rawParsed;
             }
+            case SNBT_QUOTED_STRING -> {
+                if (rawParsed instanceof String s) yield new NbtValue.NbtString(s);
+                if (rawParsed instanceof NbtValue.NbtString ns) yield ns;
+                yield null;
+            }
             case ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT -> spanText;
             case PARSED_VALUE -> rawParsed;
         };
@@ -1737,6 +1869,11 @@ public final class FusedMacroRuntimeHelper {
                 }
                 yield defensiveCloneMutableValue(rawParsed, unpacker);
             }
+            case SNBT_QUOTED_STRING -> {
+                if (rawParsed instanceof String s) yield new NbtValue.NbtString(s);
+                if (rawParsed instanceof NbtValue.NbtString ns) yield ns;
+                yield null;
+            }
             case ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT -> {
                 PosAnchor sa = hole.startAnchor();
                 PosAnchor ea = hole.endAnchor();
@@ -1873,7 +2010,7 @@ public final class FusedMacroRuntimeHelper {
         return unpacker != null ? unpacker.unwrapStringTag(raw) : null;
     }
 
-    private static String stringify(Object raw, McArgUnpacker unpacker) {
+    public static String stringify(Object raw, McArgUnpacker unpacker) {
         if (raw == null) return null;
         if (raw instanceof String s) return s;
         if (raw instanceof NbtValue nv) {
@@ -2094,5 +2231,48 @@ public final class FusedMacroRuntimeHelper {
     private static boolean hasLeadingZeroInt(String numStr) {
         int start = (!numStr.isEmpty() && numStr.charAt(0) == '-') ? 1 : 0;
         return numStr.length() - start > 1 && numStr.charAt(start) == '0';
+    }
+
+    /**
+     * Strict decimal syntax accepted identically by MC 1.21.1 and MC 1.21.5+ SNBT2 when followed by
+     * {@code f}/{@code d}: optional {@code -}, {@code 0} or {@code [1-9][0-9]*}, optional
+     * {@code .[0-9]+} (no leading zeros like {@code 01}, no dangling/leading dot, no exponent).
+     */
+    private static boolean isStrictCleanSnbtDecimal(String s) {
+        int len = s.length();
+        if (len == 0 || len > 32) return false;
+        int i = 0;
+        if (s.charAt(0) == '-') {
+            if (len == 1) return false;
+            i = 1;
+        }
+        char first = s.charAt(i);
+        if (first < '0' || first > '9') return false;
+        if (first == '0') {
+            i++;
+            if (i == len) return true;
+            if (s.charAt(i) != '.') return false;
+        } else {
+            i++;
+            while (i < len) {
+                char c = s.charAt(i);
+                if (c >= '0' && c <= '9') {
+                    i++;
+                } else if (c == '.') {
+                    break;
+                } else {
+                    return false;
+                }
+            }
+            if (i == len) return true;
+        }
+        // s.charAt(i) == '.' — require at least one fractional digit
+        i++;
+        if (i >= len) return false;
+        for (; i < len; i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
     }
 }

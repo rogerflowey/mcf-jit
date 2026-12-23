@@ -151,7 +151,7 @@ final class CfgInstEffects {
                     }
                 }
                 yield mapped == null ? ii : new LoweredInst.IntrinsicInst(
-                        ii.desc(), mapped, ii.dstLocal(), ii.captureResult(), ii.sourceLine());
+                        ii.desc(), mapped, ii.dstLocal(), ii.captureResult(), ii.sourceLine(), ii.returnRunMode());
             }
             case LoweredInst.CondBranch cb -> {
                 Expr nc = fn.apply(cb.cond());
@@ -205,7 +205,7 @@ final class CfgInstEffects {
                 }
                 yield new LoweredInst.CallInst(
                         ci.target(), immMapped, ci.callSiteId(), newDesc, newPrepacked,
-                        ci.captureResult(), ci.bailoutBlockId(), ci.sourceLine());
+                        ci.captureResult(), ci.bailoutBlockId(), ci.sourceLine(), ci.returnRunMode());
             }
             case LoweredInst.ReturnInst ri -> {
                 if (ri.value() == null) yield ri;

@@ -250,6 +250,7 @@ public final class JsonPredicateLowerer {
         boolean usesOrigin = false;
         boolean usesThisEntity = false;
         boolean usesNonThisEntity = false;
+        boolean seenTypeKey = false;
 
         State(
                 JsonPredicateLowerer owner,
@@ -263,9 +264,28 @@ public final class JsonPredicateLowerer {
             this.rootElement = rootElement;
             this.originalRootCondition = originalRootCondition;
             this.namedRoot = namedRoot;
+            this.seenTypeKey = detectTypeKey(rootElement);
+        }
+
+        private static boolean detectTypeKey(JsonElement el) {
+            if (el == null || el.isJsonNull()) return false;
+            if (el.isJsonObject()) {
+                JsonObject o = el.getAsJsonObject();
+                if (o.has("type") && !o.has("condition")) return true;
+                if (o.has("condition")) return false;
+                return false;
+            }
+            if (el.isJsonArray()) {
+                for (JsonElement item : el.getAsJsonArray()) {
+                    if (detectTypeKey(item)) return true;
+                }
+            }
+            return false;
         }
 
         @Override public PredicateLowerer.ContextMode mode() { return opts.mode(); }
+
+        @Override public boolean exactIntSchema() { return seenTypeKey; }
 
         @Override
         public boolean isDummyObjective(String objective) {
@@ -341,8 +361,18 @@ public final class JsonPredicateLowerer {
                     if (remaining.size() == 1) {
                         remNode = remaining.get(0);
                     } else {
+                        boolean useType = seenTypeKey || detectTypeKey(wholeNode);
+                        if (!useType) {
+                            for (JsonElement r : remaining) {
+                                if (detectTypeKey(r)) {
+                                    useType = true;
+                                    break;
+                                }
+                            }
+                        }
+                        String condKey = useType ? "type" : "condition";
                         JsonObject wrapper = new JsonObject();
-                        wrapper.addProperty("condition", isAnd ? "minecraft:all_of" : "minecraft:any_of");
+                        wrapper.addProperty(condKey, isAnd ? "minecraft:all_of" : "minecraft:any_of");
                         JsonArray remArr = new JsonArray(remaining.size());
                         for (JsonElement r : remaining) remArr.add(r.deepCopy());
                         wrapper.add("terms", remArr);
@@ -416,6 +446,9 @@ public final class JsonPredicateLowerer {
                     return fallbackCondition(node);
                 }
                 JsonObject obj = node.getAsJsonObject();
+                if (obj.has("type") && !obj.has("condition")) {
+                    seenTypeKey = true;
+                }
                 String condRaw = obj.has("condition")
                         ? BuiltInConditionHandlers.asStringOrNull(obj.get("condition"))
                         : BuiltInConditionHandlers.asStringOrNull(obj.get("type"));
@@ -463,8 +496,35 @@ public final class JsonPredicateLowerer {
         }
 
         private Expr fallbackSubNode(JsonElement node) {
+            // MC 26.3+ bare string predicate reference ("ns:pred") cannot be fed to DIRECT_CODEC:
+            // emit a named-predicate ref query directly!
+            if (BuiltInConditionHandlers.isNonEmptyNonTagString(node)) {
+                try {
+                    return fallbackNamedRef(ResourceId.parse(node.getAsString()));
+                } catch (IllegalArgumentException ignored) {
+                    // Fall through to generic fail-closed residual handling.
+                }
+            }
+            // JSON array shorthand `[term1, term2, ...]` cannot be fed directly to DIRECT_CODEC:
+            // wrap into an `all_of` object using the active schema key.
+            if (node != null && node.isJsonArray()) {
+                JsonObject wrapper = new JsonObject();
+                String condKey = (seenTypeKey || detectTypeKey(node)) ? "type" : "condition";
+                wrapper.addProperty(condKey, "minecraft:all_of");
+                wrapper.add("terms", node.deepCopy());
+                node = wrapper;
+            }
             if (node != null && opts.decodeResidualCondition() != null) {
                 Object decoded = safeDecode(opts.decodeResidualCondition(), node);
+                if (decoded == null && node instanceof JsonObject jo && jo.has("condition") && !jo.has("type")) {
+                    // Retry with MC 26.3+ "type" discriminator if synthetic wrapper defaulted to "condition".
+                    JsonObject retry = jo.deepCopy();
+                    retry.add("type", retry.remove("condition"));
+                    decoded = safeDecode(opts.decodeResidualCondition(), retry);
+                    if (decoded != null) {
+                        seenTypeKey = true;
+                    }
+                }
                 if (decoded != null) {
                     return residualObjectExpr(decoded);
                 }

@@ -22,8 +22,22 @@ public final class HiddenClassLoader {
 
     private static final MethodHandles.Lookup LOOKUP = MethodHandles.lookup();
     public static final String GENERATED_PACKAGE_PREFIX = "com/mcfjit/jit/codegen/";
+    /** System property enabling full IR + Lowered CFG/SSA + ASM CheckClassAdapter verification on compile. */
+    public static final String VERIFY_SYS_PROP = "mcfjit.verify";
+    /** Optional system property causing verification failures to throw immediately instead of falling back. */
+    public static final String VERIFY_FAIL_FAST_SYS_PROP = "mcfjit.verify.failFast";
 
     private HiddenClassLoader() {}
+
+    /** Returns {@code true} iff {@code -Dmcfjit.verify=true} is active. */
+    public static boolean isGlobalVerifyEnabled() {
+        return Boolean.getBoolean(VERIFY_SYS_PROP);
+    }
+
+    /** Returns {@code true} iff {@code -Dmcfjit.verify.failFast=true} is active. */
+    public static boolean isGlobalVerifyFailFast() {
+        return Boolean.getBoolean(VERIFY_FAIL_FAST_SYS_PROP);
+    }
 
     /**
      * Compact handle to an unloadable hidden JIT class (ADR-7).

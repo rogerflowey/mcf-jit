@@ -88,6 +88,12 @@ public final class MockRuntimeOps {
         return level.setScoreChecked(holder, objective, value);
     }
 
+    public static void ensureNamedScorePresent(MockWorld level, String holder, String objective) {
+        if (!level.isObjectiveMissing(objective) && !level.hasScore(holder, objective)) {
+            level.setScore(holder, objective, 0);
+        }
+    }
+
     public static int resetNamedScore(MockWorld level, String holder, String objective) {
         level.resetScore(holder, objective);
         return 1;
@@ -419,6 +425,12 @@ public final class MockRuntimeOps {
         return level.setScoreChecked(entity.name(), objective, value);
     }
 
+    public static void ensureEntityScorePresent(MockWorld level, MockEntity entity, String objective) {
+        if (entity != null && !level.isObjectiveMissing(objective) && !level.hasScore(entity.name(), objective)) {
+            level.setScore(entity.name(), objective, 0);
+        }
+    }
+
     public static int resetEntityScore(MockWorld level, MockEntity entity, String objective) {
         if (entity != null) {
             level.resetScore(entity.name(), objective);
@@ -495,8 +507,67 @@ public final class MockRuntimeOps {
             state.lastResult = 0;
             return;
         }
+        boolean isReadOrMeta = (kind == ScoreArithKind.GET || kind == ScoreArithKind.ENABLE || kind == ScoreArithKind.RESET);
+        if (isReadOrMeta ? level.isObjectiveMissing(obj) : !level.isObjectiveWritable(obj)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
         boolean anySuccess = false;
         int lastVal = 0;
+        if (!isReadOrMeta && kind != ScoreArithKind.SET
+                && rhs instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sr) {
+            String srcObj = resolveSlotObjective(sr.slot(), macroArgs, paramNames);
+            if (srcObj == null || level.isObjectiveMissing(srcObj)
+                    || (kind == ScoreArithKind.SWAP && !level.isObjectiveWritable(srcObj))) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            List<String> srcHolders = resolveScoreHolders(sr.slot().holder(), level, exec, x, y, z, macroArgs, paramNames);
+            if (srcHolders.isEmpty()) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            for (String h : dstHolders) {
+                if (!level.hasScore(h, obj)) level.setScore(h, obj, 0);
+                for (String sh : srcHolders) {
+                    if (!level.hasScore(sh, srcObj)) level.setScore(sh, srcObj, 0);
+                    int l = level.getScore(h, obj);
+                    int r = level.getScore(sh, srcObj);
+                    switch (kind) {
+                        case ASSIGN -> { level.setScore(h, obj, r); anySuccess = true; lastVal = r; }
+                        case ADD -> { int v = l + r; level.setScore(h, obj, v); anySuccess = true; lastVal = v; }
+                        case SUB -> { int v = l - r; level.setScore(h, obj, v); anySuccess = true; lastVal = v; }
+                        case MUL -> { int v = l * r; level.setScore(h, obj, v); anySuccess = true; lastVal = v; }
+                        case DIV -> {
+                            if (r != 0) {
+                                int v = Math.floorDiv(l, r);
+                                level.setScore(h, obj, v); anySuccess = true; lastVal = v;
+                            }
+                        }
+                        case MOD -> {
+                            if (r != 0) {
+                                int v = Math.floorMod(l, r);
+                                level.setScore(h, obj, v); anySuccess = true; lastVal = v;
+                            }
+                        }
+                        case MIN -> { int v = Math.min(l, r); level.setScore(h, obj, v); anySuccess = true; lastVal = v; }
+                        case MAX -> { int v = Math.max(l, r); level.setScore(h, obj, v); anySuccess = true; lastVal = v; }
+                        case SWAP -> {
+                            level.setScore(h, obj, r);
+                            level.setScore(sh, srcObj, l);
+                            anySuccess = true; lastVal = r;
+                        }
+                        default -> {}
+                    }
+                }
+            }
+            state.lastSuccess = anySuccess;
+            state.lastResult = anySuccess ? lastVal : 0;
+            return;
+        }
         for (String h : dstHolders) {
             switch (kind) {
                 case GET -> {
@@ -1392,19 +1463,33 @@ public final class MockRuntimeOps {
         MockEntity exec = (MockEntity) state.matExecutor;
         AnchorKind anchor = AnchorKind.fromFlagBit(state.matAnchor);
         VanillaReferenceInterpreter interp = new VanillaReferenceInterpreter(hostPack);
-        VanillaReferenceInterpreter.ExecResult res = interp.execute(
-                parsed.id(), activeLevel, exec,
+        boolean[] anyCb = {false};
+        boolean[] lastCbSucc = {false};
+        int[] lastCbVal = {0};
+        VanillaReferenceInterpreter.ExecResult res = interp.executeInlineRegion(
+                parsed.body(), activeLevel, exec,
                 state.matX, state.matY, state.matZ,
                 state.matYaw, state.matPitch,
                 anchor, Map.of(),
-                new VanillaReferenceInterpreter.ExecConfig(Math.max(1, state.remainingQuota + 1), Math.max(1, state.remainingForks))
+                new VanillaReferenceInterpreter.ExecConfig(Math.max(1, state.remainingQuota + 1), Math.max(1, state.remainingForks)),
+                (succ, val) -> {
+                    anyCb[0] = true;
+                    lastCbSucc[0] = succ;
+                    lastCbVal[0] = val;
+                }
         );
-        state.lastSuccess = res.returnSuccess() || !res.hasReturned();
-        state.lastResult = res.returnValue();
         if (res.hasReturned()) {
             state.hasReturned = true;
             state.returnSuccess = res.returnSuccess();
             state.returnValue = res.returnValue();
+            state.lastSuccess = res.returnSuccess();
+            state.lastResult = res.returnValue();
+        } else if (anyCb[0]) {
+            state.lastSuccess = lastCbSucc[0];
+            state.lastResult = lastCbVal[0];
+        } else {
+            state.lastSuccess = false;
+            state.lastResult = 0;
         }
     }
 
@@ -1492,6 +1577,8 @@ public final class MockRuntimeOps {
             Object[] callerArgs,
             Object callerParamNamesObj
     ) {
+        boolean shortCircuitReturn = state.returnRunTagCall;
+        state.returnRunTagCall = false;
         if (!(state.runtimeHost instanceof TieredJitEngine engine)) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -1565,9 +1652,10 @@ public final class MockRuntimeOps {
             return;
         }
         boolean anyRet = false;
-        boolean lastRetSucc = false;
-        int lastRetVal = 0;
+        boolean anyRetSucc = false;
+        int sumRetVal = 0;
         for (int i = 0; i < targets.size(); i++) {
+            if (state.remainingQuota <= 0) break;
             ResourceId tid = targets.get(i);
             IrFunction targetFn = engine.currentPack().function(tid);
             if (targetFn == null) continue;
@@ -1589,16 +1677,21 @@ public final class MockRuntimeOps {
                         state.matYaw, state.matPitch, state.matAnchor, targetArgs);
             }
             if (state.hasReturned) {
+                if (rt.isTag() && shortCircuitReturn) {
+                    state.lastSuccess = state.returnSuccess;
+                    state.lastResult = state.returnValue;
+                    return;
+                }
                 anyRet = true;
-                lastRetSucc = state.returnSuccess;
-                lastRetVal = state.returnValue;
+                anyRetSucc |= state.returnSuccess;
+                sumRetVal += state.returnValue;
             }
         }
         state.hasReturned = anyRet;
-        state.returnSuccess = anyRet && lastRetSucc;
-        state.returnValue = anyRet ? lastRetVal : 0;
-        state.lastSuccess = anyRet && lastRetSucc;
-        state.lastResult = anyRet ? lastRetVal : 0;
+        state.returnSuccess = anyRet && anyRetSucc;
+        state.returnValue = anyRet ? sumRetVal : 0;
+        state.lastSuccess = anyRet && anyRetSucc;
+        state.lastResult = anyRet ? sumRetVal : 0;
     }
 
     private static CompiledPath resolveCompiledPath(CompiledPath path, Object[] macroArgs, List<String> paramNames) {
@@ -1714,7 +1807,7 @@ public final class MockRuntimeOps {
             ScoreHolder holder, MockWorld level, MockEntity exec,
             double x, double y, double z, Object[] macroArgs, List<String> paramNames
     ) {
-        if (holder instanceof ScoreHolder.Named n) return List.of(n.name());
+        if (holder instanceof ScoreHolder.Named n) return n.isWildcard() ? level.getTrackedScoreHolders() : List.of(n.name());
         if (holder instanceof ScoreHolder.SelfEntity) return exec == null ? List.of() : List.of(exec.name());
         if (holder instanceof ScoreHolder.Selected sel) {
             return level.selectEntities(sel.selector(), exec, x, y, z, true)
@@ -2397,10 +2490,15 @@ public final class MockRuntimeOps {
             }
         }
 
+        boolean shortCircuitReturn = state.returnRunTagCall;
+        state.returnRunTagCall = false;
         MockWorld activeLevel = (state != null && state.matLevel instanceof MockWorld mw) ? mw : level;
         AnchorKind anchor = AnchorKind.fromFlagBit(state.matAnchor);
         VanillaReferenceInterpreter interp = new VanillaReferenceInterpreter(engine.currentPack());
         List<ResourceId> targets = engine.currentPack().tagTargets(desc.target());
+        boolean anyReturned = false;
+        boolean anySuccess = false;
+        int sumVal = 0;
         for (int i = 0; i < targets.size(); i++) {
             if (state.remainingQuota <= 0) break;
             VanillaReferenceInterpreter.ExecResult res = interp.execute(
@@ -2413,10 +2511,21 @@ public final class MockRuntimeOps {
             state.remainingQuota -= res.commandsExecuted();
             state.remainingForks -= res.forksConsumed();
             if (res.hasReturned()) {
-                state.hasReturned = true;
-                state.returnSuccess = res.returnSuccess();
-                state.returnValue = res.returnValue();
+                if (shortCircuitReturn) {
+                    state.hasReturned = true;
+                    state.returnSuccess = res.returnSuccess();
+                    state.returnValue = res.returnValue();
+                    return;
+                }
+                anyReturned = true;
+                anySuccess |= res.returnSuccess();
+                sumVal += res.returnValue();
             }
+        }
+        if (anyReturned) {
+            state.hasReturned = true;
+            state.returnSuccess = anySuccess;
+            state.returnValue = sumVal;
         }
     }
 
@@ -2514,9 +2623,12 @@ public final class MockRuntimeOps {
             return;
         }
 
+        boolean shortCircuitReturn = state.returnRunTagCall;
+        state.returnRunTagCall = false;
+        boolean isTagTarget = targetObj instanceof Callee.Tag || targetObj instanceof Callee.TagMacro;
         boolean anyReturned = false;
-        boolean lastRetSucc = false;
-        int lastRetVal = 0;
+        boolean anyRetSucc = false;
+        int sumRetVal = 0;
         for (int i = 0; i < targets.size(); i++) {
             if (state.remainingQuota <= 0) break;
             ResourceId tid = targets.get(i);
@@ -2530,13 +2642,18 @@ public final class MockRuntimeOps {
             state.remainingForks -= res.forksConsumed();
             if (res.hasReturned()) {
                 anyReturned = true;
-                lastRetSucc = res.returnSuccess();
-                lastRetVal = res.returnValue();
+                if (isTagTarget && shortCircuitReturn) {
+                    anyRetSucc = res.returnSuccess();
+                    sumRetVal = res.returnValue();
+                    break;
+                }
+                anyRetSucc |= res.returnSuccess();
+                sumRetVal += res.returnValue();
             }
         }
         state.hasReturned = anyReturned;
-        state.returnSuccess = lastRetSucc;
-        state.returnValue = lastRetVal;
+        state.returnSuccess = anyRetSucc;
+        state.returnValue = sumRetVal;
     }
 
     /**
@@ -3093,6 +3210,8 @@ public final class MockRuntimeOps {
             Object macroCompoundObj,
             boolean hasMacroArgs
     ) {
+        boolean shortCircuitReturn = state.returnRunTagCall;
+        state.returnRunTagCall = false;
         if (!(state.runtimeHost instanceof TieredJitEngine engine)
                 || !(resolvedFnObj instanceof MockResolvedFunctionTarget rt)) {
             state.lastSuccess = false;
@@ -3125,15 +3244,14 @@ public final class MockRuntimeOps {
         boolean savedRetSucc = state.returnSuccess;
         int savedRetVal = state.returnValue;
         boolean anyRet = false;
-        boolean lastRetSucc = false;
-        int lastRetVal = 0;
-        boolean executedAny = false;
+        boolean anyRetSucc = false;
+        int sumRetVal = 0;
         try {
             for (int i = 0; i < targets.size(); i++) {
+                if (state.remainingQuota <= 0) break;
                 ResourceId tid = targets.get(i);
                 IrFunction targetFn = engine.currentPack().function(tid);
                 if (targetFn == null) continue;
-                executedAny = true;
                 state.hasReturned = false;
                 state.returnSuccess = false;
                 state.returnValue = 0;
@@ -3153,8 +3271,13 @@ public final class MockRuntimeOps {
                 }
                 if (state.hasReturned) {
                     anyRet = true;
-                    lastRetSucc = state.returnSuccess;
-                    lastRetVal = state.returnValue;
+                    if (rt.isTag() && shortCircuitReturn) {
+                        anyRetSucc = state.returnSuccess;
+                        sumRetVal = state.returnValue;
+                        break;
+                    }
+                    anyRetSucc |= state.returnSuccess;
+                    sumRetVal += state.returnValue;
                 }
             }
         } finally {
@@ -3162,8 +3285,8 @@ public final class MockRuntimeOps {
             state.returnSuccess = savedRetSucc;
             state.returnValue = savedRetVal;
         }
-        state.lastSuccess = anyRet ? lastRetSucc : executedAny;
-        state.lastResult = anyRet ? lastRetVal : 0;
+        state.lastSuccess = anyRet && anyRetSucc;
+        state.lastResult = anyRet ? sumRetVal : 0;
     }
 
     public static void invokeResolvedFunctionWithData(
@@ -3200,6 +3323,7 @@ public final class MockRuntimeOps {
             }
         }
         if (!(found instanceof NbtValue.NbtCompound cmp)) {
+            state.returnRunTagCall = false;
             state.lastSuccess = false;
             state.lastResult = 0;
             return;

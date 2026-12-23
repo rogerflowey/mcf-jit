@@ -249,8 +249,9 @@ final class BuiltInConditionHandlers {
             if (residualCount == scoresObj.size()) {
                 return ctx.fallbackCondition(obj);
             }
+            String condKey = (obj.has("type") && !obj.has("condition")) ? "type" : "condition";
             JsonObject residual = new JsonObject();
-            residual.addProperty("condition", "minecraft:entity_scores");
+            residual.addProperty(condKey, "minecraft:entity_scores");
             residual.addProperty("entity", "this");
             residual.add("scores", residualScores);
             acc = Expr.and(acc, ctx.fallbackCondition(residual));
@@ -992,8 +993,13 @@ final class BuiltInConditionHandlers {
 
     private static Expr lowerIntRange(Expr valueExpr, JsonElement rangeEl, LoweringContext ctx) {
         if (rangeEl == null || rangeEl.isJsonNull()) return null;
+        boolean exactInt = ctx.exactIntSchema();
         Number exactNum = asNumberOrNull(rangeEl);
         if (exactNum != null) {
+            if (exactInt) {
+                Integer exact = asIntOrNull(rangeEl);
+                return exact == null ? null : Expr.eq(valueExpr, Expr.Const.ofInt(exact));
+            }
             double d = exactNum.doubleValue();
             if (!Double.isFinite(d)) return null;
             return Expr.eq(valueExpr, Expr.Const.ofInt(Math.round((float) d)));
@@ -1008,8 +1014,8 @@ final class BuiltInConditionHandlers {
         if (minEl == null && maxEl == null) {
             return Expr.TRUE;
         }
-        Integer cMin = minEl == null ? null : extractConstantInt(minEl);
-        Integer cMax = maxEl == null ? null : extractConstantInt(maxEl);
+        Integer cMin = minEl == null ? null : extractConstantInt(minEl, exactInt);
+        Integer cMax = maxEl == null ? null : extractConstantInt(maxEl, exactInt);
         if ((minEl == null || cMin != null) && (maxEl == null || cMax != null)) {
             if (cMin != null && cMin.equals(cMax)) {
                 return Expr.eq(valueExpr, Expr.Const.ofInt(cMin));
@@ -1032,8 +1038,13 @@ final class BuiltInConditionHandlers {
 
     private static Expr lowerIntNumberProvider(JsonElement el, LoweringContext ctx) {
         if (el == null || el.isJsonNull()) return null;
+        boolean exactInt = ctx.exactIntSchema();
         Number n = asNumberOrNull(el);
         if (n != null) {
+            if (exactInt) {
+                Integer exact = asIntOrNull(el);
+                return exact == null ? null : Expr.Const.ofInt(exact);
+            }
             double d = n.doubleValue();
             return Double.isFinite(d) ? Expr.Const.ofInt(Math.round((float) d)) : null;
         }
@@ -1045,6 +1056,10 @@ final class BuiltInConditionHandlers {
         return switch (type) {
             case "minecraft:constant" -> {
                 if (!LoweringContext.hasOnlyAllowedKeys(m, Set.of("type", "value"))) yield null;
+                if (exactInt) {
+                    Integer exact = asIntOrNull(m.get("value"));
+                    yield exact == null ? null : Expr.Const.ofInt(exact);
+                }
                 Double d = asDoubleOrNull(m.get("value"));
                 yield d == null ? null : Expr.Const.ofInt(Math.round(d.floatValue()));
             }
@@ -1090,6 +1105,11 @@ final class BuiltInConditionHandlers {
     private static Expr lowerScoreboardValueInt(JsonObject m, LoweringContext ctx) {
         Expr rawScore = lowerScoreboardRawLoad(m, ctx);
         if (rawScore == null) return null;
+        if (ctx.exactIntSchema()) {
+            // MC 26.3+ ints.ScoreboardValue returns exact 32-bit int without float scale rounding.
+            if (m.has("scale")) return null;
+            return rawScore;
+        }
         float scale = 1.0f;
         if (m.has("scale")) {
             Double sd = asDoubleOrNull(m.get("scale"));
@@ -1148,9 +1168,12 @@ final class BuiltInConditionHandlers {
         return new Expr.Load(new StateLoc.Score(slot), ValueType.INT);
     }
 
-    private static Integer extractConstantInt(JsonElement el) {
+    private static Integer extractConstantInt(JsonElement el, boolean exactInt) {
         Number n = asNumberOrNull(el);
         if (n != null) {
+            if (exactInt) {
+                return asIntOrNull(el);
+            }
             double d = n.doubleValue();
             return Double.isFinite(d) ? Math.round((float) d) : null;
         }
@@ -1159,6 +1182,9 @@ final class BuiltInConditionHandlers {
             String type = asStringOrNull(m.get("type"));
             if (type != null && "minecraft:constant".equals(LoweringContext.normalizeId(type))
                     && LoweringContext.hasOnlyAllowedKeys(m, Set.of("type", "value"))) {
+                if (exactInt) {
+                    return asIntOrNull(m.get("value"));
+                }
                 Double d = asDoubleOrNull(m.get("value"));
                 return d == null ? null : Math.round(d.floatValue());
             }

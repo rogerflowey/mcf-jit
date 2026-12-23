@@ -58,6 +58,10 @@ public final class OpRegistry {
             StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
             false, false, false, false);
 
+    private static final EffectSummary EXECUTOR_READ_EFFECT = new EffectSummary(
+            StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+            false, false, false, false);
+
     // ---- 1. Explicit Synchronization Fence (Replaces EntityFieldBatchWrite!) ----
 
     /**
@@ -280,7 +284,11 @@ public final class OpRegistry {
                 ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
                 if (slot == null) return EffectSummary.OPAQUE_BARRIER;
                 StateLoc loc = new StateLoc.Score(slot);
-                return loc.readEffect(pack).merge(loc.writeEffect(pack)).merge(DIM_READ_EFFECT);
+                EffectSummary eff = loc.readEffect(pack).merge(loc.writeEffect(pack)).merge(DIM_READ_EFFECT);
+                if (args.size() >= 2 && args.get(1) instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sc) {
+                    eff = eff.merge(sc.readEffect(pack)).merge(sc.writeEffect(pack));
+                }
+                return eff;
             })
             .build());
 
@@ -295,7 +303,11 @@ public final class OpRegistry {
                 ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
                 if (slot == null) return EffectSummary.OPAQUE_BARRIER;
                 StateLoc loc = new StateLoc.Score(slot);
-                return loc.readEffect(pack).merge(loc.writeEffect(pack)).merge(DIM_READ_EFFECT);
+                EffectSummary eff = loc.readEffect(pack).merge(loc.writeEffect(pack)).merge(DIM_READ_EFFECT);
+                if (args.size() >= 2 && args.get(1) instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sc) {
+                    eff = eff.merge(sc.readEffect(pack)).merge(sc.writeEffect(pack));
+                }
+                return eff;
             })
             .build());
 
@@ -314,6 +326,31 @@ public final class OpRegistry {
                 StateLoc lb = new StateLoc.Score(b);
                 return la.readEffect(pack).merge(la.writeEffect(pack))
                         .merge(lb.readEffect(pack)).merge(lb.writeEffect(pack)).merge(DIM_READ_EFFECT);
+            })
+            .build());
+
+    /**
+     * Ensures a static score entry exists (materializing {@code 0} if absent, no-op if already present).
+     * Matches Vanilla {@code ScoreboardCommand.performOperation}'s {@code getOrCreatePlayerScore} on
+     * source operands without consuming command quota or producing a command result.
+     */
+    public static final OpDesc SCORE_ENSURE_PRESENT = register(OpDesc.builder("score.ensure_present", "scoreEnsurePresent")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.CONST_OBJ)
+            .metadataArgCount(1)
+            .needsState(false).needsLevel(true).needsExecutor(true)
+            .countsQuota(false).producesResult(false)
+            .effectFn((args, pack) -> {
+                ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
+                if (slot == null) return EffectSummary.OPAQUE_BARRIER;
+                StateLoc loc = new StateLoc.Score(slot);
+                EffectSummary eff = loc.readEffect(pack).merge(loc.writeEffect(pack)).merge(DIM_READ_EFFECT);
+                ScoreSlot dstGuard = constArg(args, 1, ScoreSlot.class);
+                if (dstGuard != null && dstGuard.holder() instanceof ScoreHolder.SelfEntity) {
+                    eff = eff.merge(EXECUTOR_READ_EFFECT);
+                }
+                return eff;
             })
             .build());
 
@@ -338,7 +375,11 @@ public final class OpRegistry {
                                 : dstLoc.readEffect(pack).merge(dstLoc.writeEffect(pack)));
                 if (rhsExpr != null) {
                     eff = eff.merge(EffectAnalyzer.analyzeExprStatic(rhsExpr, pack));
-                    if (kind == ScoreArithKind.SWAP && rhsExpr instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sr) {
+                    if (kind != ScoreArithKind.GET && kind != ScoreArithKind.ENABLE
+                            && kind != ScoreArithKind.RESET && kind != ScoreArithKind.SET
+                            && rhsExpr instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sr) {
+                        // Vanilla ScoreboardCommand.performOperation calls getOrCreatePlayerScore(src, srcObj, false)
+                        // for EVERY binary operation (not just SWAP), materializing absent source scores to 0!
                         eff = eff.merge(sr.writeEffect(pack));
                     }
                 }

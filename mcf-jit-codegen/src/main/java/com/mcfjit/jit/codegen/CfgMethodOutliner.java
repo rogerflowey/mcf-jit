@@ -1396,7 +1396,8 @@ final class CfgMethodOutliner {
             for (Expr a : ii.args()) collectExprReads(a, u, r);
             String name = desc.name();
             if (name.equals("score.get") || name.equals("score.reset") || name.equals("score.enable")
-                    || name.equals("score.div") || name.equals("score.mod") || name.equals("score.swap")) {
+                    || name.equals("score.div") || name.equals("score.mod") || name.equals("score.swap")
+                    || name.equals("score.ensure_present")) {
                 r.set(u.ctxDim);
                 ScoreSlot slot = (ScoreSlot) ((Expr.Const) ii.args().get(0)).value();
                 int pIdx = u.lf.promotedIndexOf(slot);
@@ -1704,7 +1705,20 @@ final class CfgMethodOutliner {
     }
 
     private static boolean canSplitBlock(BasicBlock blk) {
-        return atomicInstGroups(blk.instructions()).size() >= 2;
+        List<LoweredInst> insts = blk.instructions();
+        List<int[]> groups = atomicInstGroups(insts);
+        if (groups.size() < 2) {
+            return false;
+        }
+        // Splitting [singleGroup, Jump(target)] produces [singleGroup, Jump(cont)] + [Jump(target)],
+        // making zero bytecode reduction and spinning the outer split loop indefinitely!
+        if (groups.size() == 2) {
+            int[] tail = groups.get(1);
+            if (tail[1] - tail[0] == 1 && insts.get(tail[0]) instanceof LoweredInst.Jump) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static ChunkedCfg splitBlocksInHalf(ChunkedCfg chunked, List<Integer> blockIds) {

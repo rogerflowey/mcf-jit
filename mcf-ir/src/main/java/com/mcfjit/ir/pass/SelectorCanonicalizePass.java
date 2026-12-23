@@ -149,8 +149,15 @@ public final class SelectorCanonicalizePass implements IrPass {
                     : Region.EMPTY;
             out.add(new IrOp.Return(r.value(), r.isFail(), r.isRunWrapper(), runR, r.sourceLine()));
         } else if (op instanceof IrOp.If g) {
+            boolean wasNonTerminal = !g.thenBody().isEmpty() || !g.elseBody().isEmpty();
             Region thenR = transformRegion(g.thenBody(), executorKnownPresent, insideCapture, strictQuota, pack);
             Region elseR = transformRegion(g.elseBody(), executorKnownPresent, insideCapture, strictQuota, pack);
+            if (insideCapture && wasNonTerminal && thenR.isEmpty() && elseR.isEmpty()) {
+                // Never collapse a non-terminal IrOp.If into a terminal execute-if guard (EMPTY/EMPTY)
+                // inside CaptureResult / Return.runBody!
+                thenR = g.thenBody();
+                elseR = g.elseBody();
+            }
             Expr cond = g.cond();
             boolean negated = false;
             if (cond instanceof Expr.Unary u && u.op() == Expr.UnaryOp.NOT) {

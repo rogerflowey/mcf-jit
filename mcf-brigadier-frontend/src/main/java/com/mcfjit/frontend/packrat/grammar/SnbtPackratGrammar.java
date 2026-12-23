@@ -66,6 +66,11 @@ public final class SnbtPackratGrammar {
     private SnbtPackratGrammar() {
     }
 
+    /** Returns {@code true} iff {@code c} is an SNBT unquoted leaf character ({@code [0-9A-Za-z_.+-]}). */
+    public static boolean isUnquotedChar(char c) {
+        return GrammarSupport.isUnquotedChar(c);
+    }
+
     /** Handles to the installed SNBT rules in a {@link Dictionary}. */
     public record SnbtRules<S extends TrackedInput>(
             NamedRule<S, NbtValue> valueRule,

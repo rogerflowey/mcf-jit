@@ -161,6 +161,7 @@ public final class Tier4FusedMacroFunction<S> {
         @SuppressWarnings("unchecked")
         volatile CompiledShape<S>[] shapes = EMPTY_SHAPES;
         volatile CompiledShape<S> preferred;
+        CompiledShape<S> lastFallbackHit;
         volatile boolean megamorphic;
         volatile boolean fallbackReleased;
         volatile boolean evicted;
@@ -353,6 +354,9 @@ public final class Tier4FusedMacroFunction<S> {
             if (pref.invoker().tryExecute(
                     source, permKey, rawMacroArgs, guardState,
                     execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+                if (scope.lastFallbackHit != null) {
+                    scope.lastFallbackHit = null;
+                }
                 tier4Hits.increment();
                 return true;
             }
@@ -400,7 +404,7 @@ public final class Tier4FusedMacroFunction<S> {
             if (cand.invoker().tryExecute(
                     source, permKey, rawMacroArgs, cand.needsGuardState() ? guardState : null,
                     execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
-                scope.preferred = cand;
+                promotePreferredWithHysteresis(scope, pref, cand);
                 tier4Hits.increment();
                 return true;
             }
@@ -415,6 +419,9 @@ public final class Tier4FusedMacroFunction<S> {
             if (pref.invoker().tryExecute(
                     source, permKey, rawMacroArgs, pref.needsGuardState() ? guardState : null,
                     execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+                if (scope.lastFallbackHit != null) {
+                    scope.lastFallbackHit = null;
+                }
                 tier4Hits.increment();
                 return true;
             }
@@ -432,13 +439,25 @@ public final class Tier4FusedMacroFunction<S> {
             if (cand.invoker().tryExecute(
                     source, permKey, rawMacroArgs, cand.needsGuardState() ? guardState : null,
                     execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
-                scope.preferred = cand;
+                promotePreferredWithHysteresis(scope, pref, cand);
                 tier4Hits.increment();
                 return true;
             }
             tier4Deopts.increment();
         }
         return false;
+    }
+
+    /** 2-strike hysteresis preventing preferred-shape ping-pong on interleaved polymorphic calls. */
+    private static <S> void promotePreferredWithHysteresis(
+            ScopeState<S> scope, CompiledShape<S> pref, CompiledShape<S> cand
+    ) {
+        if (pref == null || scope.lastFallbackHit == cand) {
+            scope.preferred = cand;
+            scope.lastFallbackHit = null;
+        } else {
+            scope.lastFallbackHit = cand;
+        }
     }
 
     /** Fast lock-free check whether {@code source}'s permission scope is still learning shapes. */

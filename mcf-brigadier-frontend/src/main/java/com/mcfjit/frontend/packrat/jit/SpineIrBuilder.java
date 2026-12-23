@@ -1328,8 +1328,9 @@ public final class SpineIrBuilder {
             return true;
         }
 
-        // Require either at least 1 frozen element or a small list (otherwise HoleLeaf is simpler & smaller)
-        if (frozenElemCount == 0 && n > 4) {
+        // Allow up to 16 all-dynamic entries (e.g. SNBT compounds with all-dynamic direct-unbox fields
+        // like `{Pos:[...],Motion:[...],Rotation:[...],Health:...,Tags:[...]}`), bounded by maxSpineNodes.
+        if (frozenElemCount == 0 && n > 16) {
             ms.aborted = true;
             return false;
         }

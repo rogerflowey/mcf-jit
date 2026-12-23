@@ -456,6 +456,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     private final LongAdder jitEntryInvocations = new LongAdder();
     private final LongAdder tier0VanillaInvocations = new LongAdder();
     private final AtomicLong opaqueFallbackCount = new AtomicLong(0);
+    private final AtomicLong verifyFailureCount = new AtomicLong(0);
     private final LongAdder macroTemplateFastDispatches = new LongAdder();
     private final LongAdder packratTier4Hits = new LongAdder();
     private final AtomicLong objectiveSnapshotCount = new AtomicLong(0);
@@ -501,14 +502,30 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
 
     private record CachedObjectiveSnapshot(long epoch, Object scoreboard, int objectiveCount, Map<String, ObjectiveKind> kinds) {}
 
+    public static boolean isVerifyEnabled() {
+        return HiddenClassLoader.isGlobalVerifyEnabled();
+    }
+
+    public long verifyFailureCount() {
+        return verifyFailureCount.get();
+    }
+
+    void recordVerifyFailure(String scope, Throwable cause) {
+        verifyFailureCount.incrementAndGet();
+        LOGGER.error("[mcf-jit VERIFY] Verification failure in {}: {}", scope, cause.toString(), cause);
+    }
+
     private ServerJitManager(@Nullable MinecraftServer server) {
         this.server = server;
         this.activeGeneration = createEmptyGeneration(1L, server);
         this.predicateFastPathProvider = new McfJitPredicateFastPathProvider(this);
 
+        boolean verify = isVerifyEnabled();
         RuntimeConfig cfg = RuntimeConfig.builder(ABI)
                 .tier1Threshold(T1_THRESHOLD)
                 .asyncCompileOpThreshold(DEFAULT_ASYNC_COMPILE_OP_THRESHOLD)
+                .verifyIrOnCompile(verify)
+                .verifyBytecodeOnCompile(verify)
                 .constPoolLinker(entry -> {
                     if (isClosed()) return entry;
                     Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
@@ -542,6 +559,10 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
 
             @Override
             public void onCompileFailed(ResourceId fnId, long generationId, boolean async, Throwable cause) {
+                if (cause instanceof com.mcfjit.ir.verify.IrVerifier.IrVerificationException || cause instanceof AssertionError) {
+                    recordVerifyFailure(fnId.toString(), cause);
+                    return;
+                }
                 LOGGER.warn("Failed to JIT-compile {} ({}), using Vanilla fallback", fnId, cause.toString());
             }
 
@@ -1093,7 +1114,11 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                     || Thread.currentThread().isInterrupted()) {
                 return null;
             }
-            IrPack optPack = com.mcfjit.ir.pass.IrPassPipeline.structuralOnly().run(rawPack);
+            boolean verify = isVerifyEnabled();
+            IrPack optPack = verify
+                    ? com.mcfjit.ir.pass.IrPassPipeline.structuralOnly()
+                            .runWithStats(rawPack, irFn.id(), new com.mcfjit.ir.analysis.AnalysisManager(), true).pack()
+                    : com.mcfjit.ir.pass.IrPassPipeline.structuralOnly().run(rawPack);
             IrFunction optFn = optPack.function(irFn.id());
             if (optFn == null) {
                 return null;
@@ -1105,9 +1130,21 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             com.mcfjit.ir.analysis.ContextLivenessAnalysis liveness = new com.mcfjit.ir.analysis.ContextLivenessAnalysis(optPack, effects);
             com.mcfjit.ir.lower.SemanticToCfgLowerer lowerer = new com.mcfjit.ir.lower.SemanticToCfgLowerer(true, true, true);
             McfBytecodeCompiler compiler = new McfBytecodeCompiler(ABI, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES);
-            return compiler.compileFusedMacro(optFn, optPack, lowerer, effects, liveness, runtime, prologueSpec);
+            McfBytecodeCompiler.CompiledFusedArtifact art =
+                    compiler.compileFusedMacro(optFn, optPack, lowerer, effects, liveness, runtime, prologueSpec);
+            if (verify && art != null) {
+                if (art.lowered() != null) {
+                    com.mcfjit.ir.verify.IrVerifier.assertValid(art.lowered());
+                }
+                HiddenClassLoader.verifyBytecode(art.bytecode(), ServerJitManager.class.getClassLoader());
+            }
+            return art;
         } catch (VirtualMachineError vme) {
             throw vme;
+        } catch (com.mcfjit.ir.verify.IrVerifier.IrVerificationException | AssertionError ve) {
+            recordVerifyFailure("tier4:" + irFn.id(), ve);
+            if (HiddenClassLoader.isGlobalVerifyFailFast()) throw ve;
+            return null;
         } catch (Throwable t) {
             LOGGER.debug("Tier-4 single-class compilation declined for {}: {}", irFn.id(), t.toString());
             return null;
@@ -1207,7 +1244,11 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         }
         try {
             IrPack rawPack = buildTier4ClosurePack(gen, irFn, objKinds);
-            IrPack optPack = com.mcfjit.ir.pass.IrPassPipeline.structuralOnly().run(rawPack);
+            boolean verify = isVerifyEnabled();
+            IrPack optPack = verify
+                    ? com.mcfjit.ir.pass.IrPassPipeline.structuralOnly()
+                            .runWithStats(rawPack, irFn.id(), new com.mcfjit.ir.analysis.AnalysisManager(), true).pack()
+                    : com.mcfjit.ir.pass.IrPassPipeline.structuralOnly().run(rawPack);
             IrFunction optFn = optPack.function(irFn.id());
             if (optFn == null) {
                 return null;
@@ -1219,6 +1260,12 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                     new com.mcfjit.jit.codegen.McfBytecodeCompiler(ABI, com.mcfjit.jit.codegen.McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES);
             com.mcfjit.jit.codegen.McfBytecodeCompiler.CompiledArtifact art = compiler.compileFunction(
                     optFn, optPack, lowerer, effects, liveness, runtime);
+            if (verify) {
+                if (art.lowered() != null) {
+                    com.mcfjit.ir.verify.IrVerifier.assertValid(art.lowered());
+                }
+                HiddenClassLoader.verifyBytecode(art.bytecode(), ServerJitManager.class.getClassLoader());
+            }
             ConstPool linkedPool = linkTier4ConstPool(gen, t4Gen, art.constPool());
             if (linkedPool == null) {
                 return null;
@@ -1229,6 +1276,10 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             return loaded.entryHandle();
         } catch (VirtualMachineError vme) {
             throw vme;
+        } catch (com.mcfjit.ir.verify.IrVerifier.IrVerificationException | AssertionError ve) {
+            recordVerifyFailure("tier4-p2:" + irFn.id(), ve);
+            if (HiddenClassLoader.isGlobalVerifyFailFast()) throw ve;
+            return null;
         } catch (Throwable t) {
             LOGGER.debug("Tier-4 Phase-2 compilation declined for {}: {}", irFn.id(), t.toString());
             return null;
@@ -2405,6 +2456,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             int ctxFlags,
             @Nullable CompoundTag macroArgs
     ) {
+        boolean shortCircuitReturn = state.returnRunTagCall;
+        state.returnRunTagCall = false;
         List<ResourceId> targets = resolveTagTargetIds(activeGeneration, tagId);
         ServerFunctionLibrary lib = this.activeGeneration.library();
         if (lib != null) {
@@ -2445,6 +2498,11 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 }
             }
             if (state.hasReturned) {
+                if (shortCircuitReturn) {
+                    state.lastSuccess = state.returnSuccess;
+                    state.lastResult = state.returnValue;
+                    return;
+                }
                 anyRet = true;
                 anySucc |= state.returnSuccess;
                 sumVal += state.returnValue;

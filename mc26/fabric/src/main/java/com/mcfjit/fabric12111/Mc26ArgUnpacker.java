@@ -961,29 +961,34 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
         return new BlockMatcher(ResourceId.of(id.getNamespace(), id.getPath()), false, props);
     }
 
+    @Nullable
+    private static ResourceId tryToResourceId(@Nullable Identifier id) {
+        if (id == null || id.getNamespace().isEmpty() || id.getPath().isEmpty()) {
+            return null;
+        }
+        return ResourceId.of(id.getNamespace(), id.getPath());
+    }
+
     @Override
     public ResourceId unpackResourceId(Object argValue) {
         if (argValue == null) return null;
         if (argValue instanceof ResourceId rid) return rid;
         if (argValue instanceof Identifier id) {
-            return ResourceId.of(id.getNamespace(), id.getPath());
+            return tryToResourceId(id);
         }
         if (argValue instanceof ResourceKey<?> rk) {
-            Identifier id = rk.identifier();
-            return ResourceId.of(id.getNamespace(), id.getPath());
+            return tryToResourceId(rk.identifier());
         }
         if (argValue instanceof Holder.Reference<?> hr) {
-            Identifier id = hr.key().identifier();
-            return ResourceId.of(id.getNamespace(), id.getPath());
+            return tryToResourceId(hr.key().identifier());
         }
         if (argValue instanceof Holder<?> h) {
             return h.unwrapKey()
-                    .map(rk -> ResourceId.of(rk.identifier().getNamespace(), rk.identifier().getPath()))
+                    .map(rk -> tryToResourceId(rk.identifier()))
                     .orElse(null);
         }
         if (argValue instanceof String s && !s.isBlank() && !s.startsWith("#")) {
-            Identifier parsed = Identifier.tryParse(s.trim());
-            return parsed != null ? ResourceId.of(parsed.getNamespace(), parsed.getPath()) : null;
+            return tryToResourceId(Identifier.tryParse(s.trim()));
         }
         return null;
     }
@@ -1000,9 +1005,9 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
         if (argValue instanceof FunctionArgument.Result fnRes) {
             if (rawSlice != null && !rawSlice.isEmpty()) {
                 boolean isTag = rawSlice.startsWith("#");
-                Identifier id = Identifier.tryParse(isTag ? rawSlice.substring(1) : rawSlice);
-                if (id != null) {
-                    return new ResourceRef(ResourceId.of(id.getNamespace(), id.getPath()), isTag);
+                ResourceId rid = tryToResourceId(Identifier.tryParse(isTag ? rawSlice.substring(1) : rawSlice));
+                if (rid != null) {
+                    return new ResourceRef(rid, isTag);
                 }
             }
             return unpackFunctionArgumentResult(fnRes);
@@ -1016,8 +1021,8 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
         //}
         //? }
         if (argValue instanceof TagKey<?> tk) {
-            Identifier id = tk.location();
-            return new ResourceRef(ResourceId.of(id.getNamespace(), id.getPath()), true);
+            ResourceId rid = tryToResourceId(tk.location());
+            return rid != null ? new ResourceRef(rid, true) : null;
         }
         return McArgUnpacker.super.unpackResourceOrTag(argValue);
     }
@@ -1049,7 +1054,7 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
                 if (Identifier.class.isAssignableFrom(f.getType())) {
                     f.setAccessible(true);
                     Identifier id = (Identifier) f.get(res);
-                    if (id != null) {
+                    if (id != null && !id.getPath().isEmpty()) {
                         return new ResourceRef(ResourceId.of(id.getNamespace(), id.getPath()), isTag);
                     }
                 }
@@ -1123,7 +1128,7 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
         //? }
         if (unwrapped instanceof Holder<?> holder) {
             ResourceId namedId = holder.unwrapKey()
-                    .map(rk -> ResourceId.of(rk.identifier().getNamespace(), rk.identifier().getPath()))
+                    .map(rk -> tryToResourceId(rk.identifier()))
                     .orElse(null);
             if (holder.isBound() && holder.value() instanceof LootItemCondition cond) {
                 JsonElement json = encodeConditionToJsonElement(cond);
@@ -1136,11 +1141,12 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
             return PredicatePayload.inline(json, cond);
         }
         if (unwrapped instanceof ResourceKey<?> rk) {
-            Identifier id = rk.identifier();
-            return PredicatePayload.named(ResourceId.of(id.getNamespace(), id.getPath()));
+            ResourceId rid = tryToResourceId(rk.identifier());
+            return rid != null ? PredicatePayload.named(rid) : null;
         }
         if (unwrapped instanceof Identifier id) {
-            return PredicatePayload.named(ResourceId.of(id.getNamespace(), id.getPath()));
+            ResourceId rid = tryToResourceId(id);
+            return rid != null ? PredicatePayload.named(rid) : null;
         }
         return null;
     }
@@ -1222,21 +1228,37 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
 
     @Override
     public Object makeVec2Coordinates(double x, boolean relX, double z, boolean relZ) {
+        //? if >=26.4 {
         return new WorldCoordinates(
                 new WorldCoordinate(relX, x),
-                new WorldCoordinate(true, 0.0),
+                WorldCoordinates.UNUSED,
                 new WorldCoordinate(relZ, z)
         );
+        //? } else {
+        //return new WorldCoordinates(
+        //        new WorldCoordinate(relX, x),
+        //        new WorldCoordinate(true, 0.0),
+        //        new WorldCoordinate(relZ, z)
+        //);
+        //? }
     }
 
     @Override
     public Object makeRotation(float yaw, boolean relYaw, float pitch, boolean relPitch) {
         // Vanilla RotationArgument stores (x = pitch, y = yaw, z = UNUSED)!
+        //? if >=26.4 {
         return new WorldCoordinates(
                 new WorldCoordinate(relPitch, pitch),
                 new WorldCoordinate(relYaw, yaw),
-                new WorldCoordinate(true, 0.0)
+                WorldCoordinates.UNUSED
         );
+        //? } else {
+        //return new WorldCoordinates(
+        //        new WorldCoordinate(relPitch, pitch),
+        //        new WorldCoordinate(relYaw, yaw),
+        //        new WorldCoordinate(true, 0.0)
+        //);
+        //? }
     }
 
     @Override

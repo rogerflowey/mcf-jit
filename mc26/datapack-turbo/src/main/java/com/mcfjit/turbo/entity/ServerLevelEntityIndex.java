@@ -824,6 +824,11 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     }
 
     @Override
+    public Set<String> indexedTagNames() {
+        return Collections.unmodifiableSet(byTag.keySet());
+    }
+
+    @Override
     public int indexedTagCount() {
         return byTag.size();
     }

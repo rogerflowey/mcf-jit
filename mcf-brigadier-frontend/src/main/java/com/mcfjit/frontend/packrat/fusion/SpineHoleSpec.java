@@ -44,6 +44,8 @@ public final class SpineHoleSpec {
         NBT_PATH_KEY,
         /** Validated quoted NBT path key segment ({@code "prefix$(v)suffix"} / {@code 'prefix$(v)suffix'}). */
         QUOTED_NBT_PATH_KEY,
+        /** Validated quoted SNBT string interpolation ({@code "prefix$(v)suffix"} / {@code 'prefix$(v)suffix'}). */
+        SNBT_QUOTED_STRING,
         /**
          * Universal type-erased Brigadier/modded argument value parsed in Phase 1 directly into
          * its exact Brigadier Java object (or {@link com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule#NULL_PARSED_VALUE})
@@ -187,7 +189,8 @@ public final class SpineHoleSpec {
                 || newKind == HoleKind.RESOURCE_PATH
                 || newKind == HoleKind.RESOURCE_NAMESPACE
                 || newKind == HoleKind.NBT_PATH_KEY
-                || newKind == HoleKind.QUOTED_NBT_PATH_KEY) && directFastPath;
+                || newKind == HoleKind.QUOTED_NBT_PATH_KEY
+                || newKind == HoleKind.SNBT_QUOTED_STRING) && directFastPath;
         boolean keepUuid = (newKind == HoleKind.ENTITY_TARGET_TEXT) && directAllowUuid;
         return new SpineHoleSpec(
                 holeIndex, newKind, sourceNode, exactVarIndex, exactVarName, staticPrefixChar,
@@ -222,7 +225,7 @@ public final class SpineHoleSpec {
         }
         return switch (kind) {
             case RESOURCE_PATH, RESOURCE_NAMESPACE, NBT_PATH_KEY -> true;
-            case QUOTED_NBT_PATH_KEY -> staticPrefixChar == '"' || staticPrefixChar == '\'';
+            case QUOTED_NBT_PATH_KEY, SNBT_QUOTED_STRING -> staticPrefixChar == '"' || staticPrefixChar == '\'';
             default -> false;
         };
     }
@@ -252,7 +255,7 @@ public final class SpineHoleSpec {
             case INT, LONG -> MacroParamSchema.MacroParamType.INT;
             case DOUBLE, COORD_AXIS -> MacroParamSchema.MacroParamType.DOUBLE;
             case FLOAT, ROT_AXIS -> MacroParamSchema.MacroParamType.FLOAT;
-            case NBT_VALUE, NBT_NUMBER, NBT_COMPOUND -> MacroParamSchema.MacroParamType.NBT;
+            case NBT_VALUE, NBT_NUMBER, NBT_COMPOUND, SNBT_QUOTED_STRING -> MacroParamSchema.MacroParamType.NBT;
             case BOOL, SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
                  ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT,
                  RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY, QUOTED_NBT_PATH_KEY -> MacroParamSchema.MacroParamType.STRING;

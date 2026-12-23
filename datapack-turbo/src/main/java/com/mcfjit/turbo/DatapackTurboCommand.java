@@ -63,6 +63,9 @@ public final class DatapackTurboCommand {
                                 .then(Commands.literal("off").executes(ctx -> setNbt(ctx.getSource(), false))))
                         .then(Commands.literal("stats").executes(ctx -> stats(ctx.getSource())))
                         .then(Commands.literal("reset_stats").executes(ctx -> resetStats(ctx.getSource())))
+                        .then(Commands.literal("audit")
+                                .executes(ctx -> audit(ctx.getSource(), true))
+                                .then(Commands.literal("quick").executes(ctx -> audit(ctx.getSource(), false))))
                         .then(Commands.literal("bench_adv")
                                 //? if >=1.21.11 {
                                 .requires(src -> isBenchAdvEnabled() && Commands.hasPermission(Commands.LEVEL_OWNERS).test(src))
@@ -234,6 +237,18 @@ public final class DatapackTurboCommand {
         TurboServerAccess.of(src.getServer()).stats().reset();
         src.sendSuccess(() -> Component.literal("[dpturbo] Stats reset."), false);
         return 1;
+    }
+
+    private static int audit(CommandSourceStack src, boolean includeAllEntityTypesNbt) {
+        TurboAuditRunner.AuditReport report = TurboAuditRunner.run(src.getServer(), src, includeAllEntityTypesNbt);
+        String msg = report.format();
+        if (report.isClean()) {
+            src.sendSuccess(() -> Component.literal(msg), false);
+            return 1;
+        } else {
+            src.sendFailure(Component.literal(msg));
+            return 0;
+        }
     }
 
     private static int benchAdv(CommandSourceStack src, int iterations) {

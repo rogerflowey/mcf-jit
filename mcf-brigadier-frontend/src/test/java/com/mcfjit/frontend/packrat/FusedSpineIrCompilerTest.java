@@ -3662,6 +3662,244 @@ class FusedSpineIrCompilerTest {
         assertEquals(99, cap.lastHoles[0]);
     }
 
+    @Test
+    void snbtQuotedStringAndSuffixedNumbersUseZeroCacheDirectUnboxAndCleanlyDeopt() throws Exception {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        TestSource src = new TestSource("admin", new ArrayList<>());
+
+        // 1. All SNBT direct-unbox forms: quoted string, prefixed quoted string, unsuffixed number, and b/s/l/f/d suffixed numbers
+        String tpl = "data merge storage test:st {root:{k:\"$(key)\",p:\"hi $(key)!\",v:$(val),d:$(dbl)d,f:$(flt)f,b:$(byt)b,s:$(sht)s,l:$(lng)L}}";
+        List<String> params = List.of("key", "val", "dbl", "flt", "byt", "sht", "lng");
+        ExtractedSpine<TestSource> ex = extractSampleSpine(engine, tpl, Map.of(
+                "key", "k1", "val", "3", "dbl", "0.25", "flt", "1.5", "byt", "7", "sht", "300", "lng", "9999999999"
+        ), src, 0);
+
+        assertTrue(ex.guardPlan().supportsZeroStringifyFastPath(), "SNBT quoted + suffixed numbers MUST stay Mode-1!");
+        List<SpineHoleSpec> holes = ex.guardPlan().holes();
+        assertEquals(8, holes.size(), "holes=" + holes + " guards=" + ex.guardPlan().guards());
+        assertFalse(ex.guardPlan().needsGuardState(),
+                "Direct-unbox SNBT template MUST require ZERO guardState! guards=" + ex.guardPlan().guards() + " holes=" + holes);
+        assertEquals(SpineHoleSpec.HoleKind.SNBT_QUOTED_STRING, holes.get(0).kind());
+        assertTrue(holes.get(0).usesDirectAffixUnbox());
+        assertFalse(holes.get(0).needsLocalCacheSlot());
+        assertEquals(SpineHoleSpec.HoleKind.SNBT_QUOTED_STRING, holes.get(1).kind());
+        assertTrue(holes.get(1).usesDirectAffixUnbox());
+        assertEquals(SpineHoleSpec.HoleKind.NBT_NUMBER, holes.get(2).kind());
+        assertEquals('\0', holes.get(2).staticPrefixChar());
+        assertEquals(SpineHoleSpec.HoleKind.NBT_NUMBER, holes.get(3).kind());
+        assertEquals('d', holes.get(3).staticPrefixChar());
+        assertEquals('f', holes.get(4).staticPrefixChar());
+        assertEquals('b', holes.get(5).staticPrefixChar());
+        assertEquals('s', holes.get(6).staticPrefixChar());
+        assertEquals('l', holes.get(7).staticPrefixChar());
+        for (SpineHoleSpec h : holes) {
+            assertFalse(h.needsLocalCacheSlot(), "Hole " + h + " must NOT use LocalHoleCache");
+        }
+
+        CompiledGuardArtifact<TestSource> guard = FusedMacroGuardCompiler.compileGuard(
+                LineSpec.mappedToParams(ex.template(), ex.guardPlan(), params), fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(guard.bytecode(), "Direct SNBT Quoted + Suffixed Number Guard");
+        Map<String, Integer> calls = countHelperInvocations(guard.bytecode());
+        assertEquals(0, calls.getOrDefault("extractLocalSpanHole", 0), "Must NEVER emit extractLocalSpanHole: " + calls);
+        assertEquals(2, calls.getOrDefault("extractSnbtQuotedStringSpanUnboxed", 0), "Expected 2 quoted SNBT unbox calls: " + calls);
+        assertEquals(1, calls.getOrDefault("extractNbtNumberHole", 0), "Expected 1 unsuffixed NBT_NUMBER call: " + calls);
+        assertEquals(5, calls.getOrDefault("extractSuffixedNbtNumberHole", 0), "Expected 5 suffixed NBT_NUMBER calls: " + calls);
+
+        FusedMacroRuntimeHelper.resetLocalHoleCacheStats();
+        Object[] out = new Object[8];
+        // Valid cycling values (including empty string, boundary byte/short/long, -0.0, string numbers)
+        assertTrue(guard.guard().validateAndExtract(src, null,
+                new Object[]{"k1", 3, 0.25, 1.5f, 127, -32768, Long.MAX_VALUE}, out, null));
+        assertEquals(new NbtValue.NbtString("k1"), out[0]);
+        assertEquals(new NbtValue.NbtString("hi k1!"), out[1]);
+        assertEquals(new NbtValue.NbtInt(3), out[2]);
+        assertEquals(new NbtValue.NbtDouble(0.25), out[3]);
+        assertEquals(new NbtValue.NbtFloat(1.5f), out[4]);
+        assertEquals(new NbtValue.NbtByte((byte) 127), out[5]);
+        assertEquals(new NbtValue.NbtShort((short) -32768), out[6]);
+        assertEquals(new NbtValue.NbtLong(Long.MAX_VALUE), out[7]);
+
+        assertTrue(guard.guard().validateAndExtract(src, null,
+                new Object[]{"", -5, -0.0, "-2.25", "-128", "32767", "-9223372036854775808"}, out, null));
+        assertEquals(new NbtValue.NbtString(""), out[0]);
+        assertEquals(new NbtValue.NbtString("hi !"), out[1]);
+        assertEquals(Double.doubleToRawLongBits(0.0), Double.doubleToRawLongBits(((NbtValue.NbtDouble) out[3]).value()));
+        assertEquals(new NbtValue.NbtFloat(-2.25f), out[4]);
+        assertEquals(new NbtValue.NbtByte((byte) -128), out[5]);
+        assertEquals(new NbtValue.NbtShort((short) 32767), out[6]);
+        assertEquals(new NbtValue.NbtLong(Long.MIN_VALUE), out[7]);
+
+        assertEquals(0L, FusedMacroRuntimeHelper.localHoleCacheMisses());
+        assertEquals(0L, FusedMacroRuntimeHelper.localHoleCacheHits());
+
+        // Adversarial / boundary inputs MUST fail closed (deopt -> false)
+        assertFalse(guard.guard().validateAndExtract(src, null, new Object[]{"a\"b", 1, 0.5, 1f, 1, 1, 1L}, out, null));
+        assertFalse(guard.guard().validateAndExtract(src, null, new Object[]{"a\\b", 1, 0.5, 1f, 1, 1, 1L}, out, null));
+        assertFalse(guard.guard().validateAndExtract(src, null, new Object[]{"a\nb", 1, 0.5, 1f, 1, 1, 1L}, out, null));
+        assertFalse(guard.guard().validateAndExtract(src, null, new Object[]{"k1", 1, Double.NaN, 1f, 1, 1, 1L}, out, null));
+        assertFalse(guard.guard().validateAndExtract(src, null, new Object[]{"k1", 1, "01", 1f, 1, 1, 1L}, out, null));
+        assertFalse(guard.guard().validateAndExtract(src, null, new Object[]{"k1", 1, "1.5f", 1f, 1, 1, 1L}, out, null));
+        assertFalse(guard.guard().validateAndExtract(src, null, new Object[]{"k1", 1, "", 1f, 1, 1, 1L}, out, null));
+        assertFalse(guard.guard().validateAndExtract(src, null, new Object[]{"k1", 1, 0.5, 1f, 128, 1, 1L}, out, null));
+        assertFalse(guard.guard().validateAndExtract(src, null, new Object[]{"k1", 1, 0.5, 1f, 1.5, 1, 1L}, out, null));
+        assertFalse(guard.guard().validateAndExtract(src, null, new Object[]{"k1", 1, 0.5, 1f, 1, 32768, 1L}, out, null));
+
+        // 2. Non-delimited suffix (`$(v)data`) must NOT misclassify as suffixed NBT_NUMBER
+        ExtractedSpine<TestSource> wordEx = extractSampleSpine(
+                engine, "data merge storage test:st {k:$(v)data}", Map.of("v", "1"), src, 0);
+        assertEquals(SpineHoleSpec.HoleKind.NBT_VALUE, wordEx.guardPlan().holes().getFirst().kind());
+    }
+
+    @Test
+    void defaultRequirementPermissionGuardsPrunedWhileCustomRequirementsPreserved() throws Exception {
+        assertSame(
+                com.mojang.brigadier.builder.LiteralArgumentBuilder.literal("_").getRequirement(),
+                com.mojang.brigadier.builder.RequiredArgumentBuilder.argument("_",
+                        com.mojang.brigadier.arguments.IntegerArgumentType.integer()).getRequirement(),
+                "Brigadier default s->true requirement must be a shared singleton across literal & argument builders"
+        );
+
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        // Add a custom permission-guarded command to verify custom .requires(...) is NEVER pruned
+        fx.dispatcher.register(com.mojang.brigadier.builder.LiteralArgumentBuilder.<TestSource>literal("restricted")
+                .requires(s -> "admin".equals(s.name))
+                .then(com.mojang.brigadier.builder.RequiredArgumentBuilder.<TestSource, Integer>argument("v",
+                                com.mojang.brigadier.arguments.IntegerArgumentType.integer())
+                        .executes(c -> com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c, "v"))));
+
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        TestSource admin = new TestSource("admin", new ArrayList<>());
+        TestSource guest = new TestSource("guest", new ArrayList<>());
+
+        // Unconstrained command: ALL nodes use default s->true -> 0 NodePermissionGuards & 0 canUse calls!
+        ExtractedSpine<TestSource> openEx = extractSampleSpine(
+                engine, "scoreboard players add #acc obj $(val)", Map.of("val", "5"), admin, 0);
+        long openPermGuards = openEx.guardPlan().guards().stream()
+                .filter(g -> g instanceof SpineGuardSpec.NodePermissionGuard).count();
+        assertEquals(0L, openPermGuards, "Default s->true Brigadier nodes must be pruned from NodePermissionGuards");
+        CompiledGuardArtifact<TestSource> openGuard = FusedMacroGuardCompiler.compileGuard(
+                LineSpec.mappedToParams(openEx.template(), openEx.guardPlan(), List.of("val")),
+                fx.unpacker, engine.maxRedirectDepth());
+        assertEquals(0, countHelperInvocations(openGuard.bytecode()).getOrDefault("canUse", 0));
+
+        // Restricted command: root has custom .requires(...), child arg has default s->true -> exactly 1 NodePermissionGuard!
+        ExtractedSpine<TestSource> resEx = extractSampleSpine(
+                engine, "restricted $(val)", Map.of("val", "7"), admin, 0);
+        long resPermGuards = resEx.guardPlan().guards().stream()
+                .filter(g -> g instanceof SpineGuardSpec.NodePermissionGuard).count();
+        assertEquals(1L, resPermGuards, "Custom .requires(...) node MUST retain its NodePermissionGuard!");
+        CompiledGuardArtifact<TestSource> resGuard = FusedMacroGuardCompiler.compileGuard(
+                LineSpec.mappedToParams(resEx.template(), resEx.guardPlan(), List.of("val")),
+                fx.unpacker, engine.maxRedirectDepth());
+        Object[] out = new Object[1];
+        assertTrue(resGuard.guard().validateAndExtract(admin, null, new Object[]{7}, out, null));
+        assertFalse(resGuard.guard().validateAndExtract(guest, null, new Object[]{7}, out, null),
+                "Custom .requires(...) guard MUST still reject unauthorized callers!");
+    }
+
+    @Test
+    void preferredShapeTwoStrikeHysteresisPreventsPingPongAndSwitchesOnSustainedPhase() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        TestSource src = new TestSource("admin", new ArrayList<>());
+
+        String tpl = "scoreboard players $(op) #acc obj $(val)";
+        Tier4FusedMacroFunction<TestSource> fn = new Tier4FusedMacroFunction<>(
+                new ResourceId("test", "hysteresis_dyn"),
+                engine,
+                List.of(new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(
+                        StringTemplateParser.parse(tpl), tpl, 1)),
+                List.of("op", "val"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT,
+                capturingPhase2Compiler(null)
+        );
+        // Learn both shapes: remove first, then add (so add starts as preferred)
+        assertTrue(fn.instantiateAndLearnFromRawArgs(src, new Object[]{"remove", 1}).succeeded());
+        assertTrue(fn.instantiateAndLearnFromRawArgs(src, new Object[]{"remove", 2}).succeeded());
+        assertTrue(fn.instantiateAndLearnFromRawArgs(src, new Object[]{"add", 3}).succeeded());
+        assertTrue(fn.instantiateAndLearnFromRawArgs(src, new Object[]{"add", 4}).succeeded());
+        assertEquals(2, fn.stats().compiledZeroStringifyShapes());
+
+        Phase2Capture cap = new Phase2Capture();
+        // Interleaved 4x add + 1x remove for 10 cycles: 2-strike hysteresis keeps `add` preferred -> ONLY 10 deopts (not 20!)
+        for (int c = 0; c < 10; c++) {
+            for (int k = 0; k < 4; k++) {
+                assertTrue(fn.tryExecuteFused(src, new Object[]{"add", k}, cap, null, null, 0, 0, 0, 0, 0, 0));
+            }
+            assertTrue(fn.tryExecuteFused(src, new Object[]{"remove", c}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        }
+        assertEquals(50L, fn.stats().tier4Hits());
+        assertEquals(10L, fn.stats().tier4Deopts(), "Interleaved 4:1 pattern must incur 1 deopt per minority call, not 2!");
+
+        // Sustained phase switch (10 consecutive `remove`s): cycle 9 already ended on `remove` (strike 1),
+        // so the 1st sustained `remove` hits strike 2 and promotes `remove` to preferred -> +1 deopt total (11)!
+        for (int k = 0; k < 10; k++) {
+            assertTrue(fn.tryExecuteFused(src, new Object[]{"remove", k}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        }
+        assertEquals(60L, fn.stats().tier4Hits());
+        assertEquals(11L, fn.stats().tier4Deopts(), "2 consecutive misses must promote new phase to preferred!");
+    }
+
+    @Test
+    void legacyHomogeneousListHostSkipsPartialListDecompositionForPolymorphicElements() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        com.mcfjit.frontend.McArgUnpacker legacyUnpacker = (com.mcfjit.frontend.McArgUnpacker)
+                java.lang.reflect.Proxy.newProxyInstance(
+                        com.mcfjit.frontend.McArgUnpacker.class.getClassLoader(),
+                        new Class<?>[]{com.mcfjit.frontend.McArgUnpacker.class},
+                        (proxy, method, args) -> {
+                            if ("allowsHeterogeneousSnbtLists".equals(method.getName())) {
+                                return false;
+                            }
+                            return method.invoke(fx.unpacker, args);
+                        });
+
+        // Use STANDALONE_LEGACY (MC < 1.21.5 homogeneous lists!)
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher,
+                TestPackratArgumentBindings.createFixtureRegistry(fx, com.mcfjit.frontend.packrat.grammar.SnbtHostOps.STANDALONE_LEGACY),
+                legacyUnpacker);
+        TestSource src = new TestSource("runner", new ArrayList<>());
+
+        // 1. Unsuffixed `$(v)` inside `[1, $(v)]` can become Double (2.5) at runtime -> MUST NOT decompose into
+        //    MacroTemplateList on MC < 1.21.5; Phase 1 must run snbt:value + hostOps.buildList and REJECT `[1, 2.5]`!
+        String mixedTpl = "data merge storage test:st {out:[1, $(v)]}";
+        ExtractedSpine<TestSource> exMixed = extractSampleSpine(engine, mixedTpl, Map.of("v", "2"), src, 0);
+        assertNotNull(exMixed);
+        assertEquals(1, exMixed.guardPlan().holes().size());
+        assertEquals(SpineHoleSpec.HoleKind.NBT_VALUE, exMixed.guardPlan().holes().get(0).kind(),
+                "On MC < 1.21.5, [1, $(v)] must keep polymorphic NBT_VALUE hole so Phase 1 enforces list homogeneity!");
+
+        // Compile guard invoker and verify `[1, 2]` succeeds while `[1, 2.5]` fails in Phase 1 (zero Phase-2 side effects)!
+        BrigadierToIrLifter.LiftedSpineIr liftedMixed = new BrigadierToIrLifter().liftExtractedSpine(
+                new ResourceId("test", "legacy_list_atomic"), exMixed, 1, legacyUnpacker,
+                BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(liftedMixed);
+        CompiledInvokerArtifact<TestSource> art = FusedMacroGuardCompiler.compileMultiLineInvoker(
+                List.of(LineSpec.mappedToParams(exMixed.template(), exMixed.guardPlan(), List.of("v"))),
+                CAPTURE_PHASE2_MH.bindTo(liftedMixed.irFunction()),
+                legacyUnpacker,
+                engine.maxRedirectDepth());
+        IncrementalParseState<CommandTrackedInput<TestSource>> reusable = IncrementalParseState.createReusable();
+        Phase2Capture cap = new Phase2Capture();
+        assertTrue(art.invoker().tryExecute(src, null, new Object[]{2}, reusable, cap, null, null, 0, 0, 0, 0, 0, 0),
+                "Homogeneous [1, 2] must pass Phase 1");
+        assertFalse(art.invoker().tryExecute(src, null, new Object[]{2.5}, reusable, cap, null, null, 0, 0, 0, 0, 0, 0),
+                "Heterogeneous [1, 2.5] MUST fail Phase 1 atomically on MC < 1.21.5!");
+
+        // 2. Statically homogeneous suffixed list `[1.0d, $(v)d]` STILL decomposes safely to NBT_NUMBER on MC < 1.21.5!
+        String homTpl = "data merge storage test:st {out:[1.0d, $(v)d]}";
+        ExtractedSpine<TestSource> exHom = extractSampleSpine(engine, homTpl, Map.of("v", "2.5"), src, 0);
+        assertNotNull(exHom);
+        assertEquals(1, exHom.guardPlan().holes().size());
+        assertEquals(SpineHoleSpec.HoleKind.NBT_NUMBER, exHom.guardPlan().holes().get(0).kind(),
+                "Statically homogeneous [1.0d, $(v)d] must still decompose to suffixed NBT_NUMBER on MC < 1.21.5!");
+    }
+
     private static Map<String, Integer> countHelperInvocations(byte[] bytecode) {
         Map<String, Integer> counts = new LinkedHashMap<>();
         String helperOwner = org.objectweb.asm.Type.getInternalName(FusedMacroRuntimeHelper.class);

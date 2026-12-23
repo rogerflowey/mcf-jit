@@ -92,6 +92,15 @@ public interface McArgUnpacker {
         return type;
     }
 
+    /**
+     * Whether the target Minecraft version allows heterogeneous SNBT lists (MC &gt;= 1.21.5).
+     * On MC &lt; 1.21.5 (e.g. 1.21.1 / 1.21.4), Vanilla rejects heterogeneous lists atomically at
+     * macro instantiation time, so Tier-4 partial list decomposition must preserve Phase-1 homogeneity.
+     */
+    default boolean allowsHeterogeneousSnbtLists() {
+        return true;
+    }
+
     // ---- 2. Typed Argument Extractors (Brigadier Parsed Object -> :mcf-ir Domain Types) ----
 
     /** Unpacks Vanilla {@code Coordinates} ({@code WorldCoordinates} / {@code LocalCoordinates}) into {@link CoordExpr}. */
