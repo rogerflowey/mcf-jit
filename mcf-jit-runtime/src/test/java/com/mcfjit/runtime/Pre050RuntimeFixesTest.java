@@ -6,6 +6,7 @@ import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import org.junit.jupiter.api.Test;
@@ -75,7 +76,7 @@ class Pre050RuntimeFixesTest {
 
         Tier0FallbackInvoker<MockWorld, MockEntity> noopFallback =
                 (fnId, isMacro, st, lvl, ex, x, y, z, yaw, pitch, flags, args) -> {};
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .pipeline(new IrPassPipeline(IrPassPipeline.Options.allEnabled().withFunctionInline(false)))
                 .tier1Threshold(1)
                 .asyncCompileOpThreshold(1000)
@@ -132,7 +133,7 @@ class Pre050RuntimeFixesTest {
                 .build();
         Tier0FallbackInvoker<MockWorld, MockEntity> noopFallback =
                 (id, isMacro, st, lvl, ex, x, y, z, yaw, pitch, flags, args) -> {};
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock()).tier1Threshold(1).build();
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec()).tier1Threshold(1).build();
 
         MethodHandle mh = MethodHandles.lookup().findStatic(
                 Pre050RuntimeFixesTest.class,
@@ -192,7 +193,7 @@ class Pre050RuntimeFixesTest {
                     lvl.setScore("#tier0_ran", "obj", 1);
                 };
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .pipeline(new IrPassPipeline(IrPassPipeline.Options.allEnabled().withFunctionInline(false)))
                 .tier1Threshold(1)
                 .asyncCompileOpThreshold(1000)

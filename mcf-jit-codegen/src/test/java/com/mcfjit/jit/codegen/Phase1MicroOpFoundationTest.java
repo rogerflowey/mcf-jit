@@ -127,9 +127,9 @@ class Phase1MicroOpFoundationTest {
     }
 
     private static final CallSiteResolver NOOP_RESOLVER = new CallSiteResolver() {
-        @Override public MutableCallSite resolveDirectCallSite(ResourceId target) { return new MutableCallSite(RuntimeAbiSpec.forMock().plainMethodType()); }
-        @Override public MutableCallSite resolveTagCallSite(ResourceId tagId) { return new MutableCallSite(RuntimeAbiSpec.forMock().plainMethodType()); }
-        @Override public MutableCallSite resolveMacroCallSite(ResourceId target) { return new MutableCallSite(RuntimeAbiSpec.forMock().macroMethodType()); }
+        @Override public MutableCallSite resolveDirectCallSite(ResourceId target) { return new MutableCallSite(MockRuntimeOps.abiSpec().plainMethodType()); }
+        @Override public MutableCallSite resolveTagCallSite(ResourceId tagId) { return new MutableCallSite(MockRuntimeOps.abiSpec().plainMethodType()); }
+        @Override public MutableCallSite resolveMacroCallSite(ResourceId target) { return new MutableCallSite(MockRuntimeOps.abiSpec().macroMethodType()); }
     };
 
     private static FusedMacroPrologueSpec makePrologueSpec(boolean writeBackLastResult, ValueType... holeTypes) {
@@ -356,7 +356,7 @@ class Phase1MicroOpFoundationTest {
         LazySpyCommandOps.CAPTURED_ARGS.clear();
         LazySpyCommandOps.CAPTURED_TEMPLATES.clear();
 
-        RuntimeAbiSpec spyAbi = RuntimeAbiSpec.forMock()
+        RuntimeAbiSpec spyAbi = MockRuntimeOps.abiSpec()
                 .withDomainOwnerClasses(Map.of(BridgeDomain.COMMAND, LazySpyCommandOps.class));
 
         ResourceId fnId = new ResourceId("p1", "mixed_unboxed_lazy_template");
@@ -543,7 +543,7 @@ class Phase1MicroOpFoundationTest {
         IrFunction optNbtFn = nbtPack.function(nbtFnId);
         EffectAnalyzer nbtEffects = new EffectAnalyzer(nbtPack);
         ContextLivenessAnalysis nbtLiveness = new ContextLivenessAnalysis(nbtPack, nbtEffects);
-        McfBytecodeCompiler.CompiledFusedArtifact nbtArt = new McfBytecodeCompiler(RuntimeAbiSpec.forMock())
+        McfBytecodeCompiler.CompiledFusedArtifact nbtArt = new McfBytecodeCompiler(MockRuntimeOps.abiSpec())
                 .compileFusedMacro(optNbtFn, nbtPack, new SemanticToCfgLowerer(true), nbtEffects, nbtLiveness,
                         NOOP_RESOLVER, makePrologueSpec(false, ValueType.INT));
         assertTrue(nbtArt.unboxedHoles(), "Mixed native + Expr.NbtTemplate MUST compile in unboxed register mode!");
@@ -585,7 +585,7 @@ class Phase1MicroOpFoundationTest {
         IrFunction optAdd = addPack.function(addId);
         EffectAnalyzer addEff = new EffectAnalyzer(addPack);
         ContextLivenessAnalysis addLive = new ContextLivenessAnalysis(addPack, addEff);
-        McfBytecodeCompiler compiler = new McfBytecodeCompiler(RuntimeAbiSpec.forMock());
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(MockRuntimeOps.abiSpec());
 
         McfBytecodeCompiler.CompiledFusedArtifact wbArt = compiler.compileFusedMacro(
                 optAdd, addPack, new SemanticToCfgLowerer(true), addEff, addLive, NOOP_RESOLVER,
@@ -676,7 +676,7 @@ class Phase1MicroOpFoundationTest {
         IrFunction optOut = outPack.function(outId);
         EffectAnalyzer outEff = new EffectAnalyzer(outPack);
         ContextLivenessAnalysis outLive = new ContextLivenessAnalysis(outPack, outEff);
-        McfBytecodeCompiler tightCompiler = new McfBytecodeCompiler(RuntimeAbiSpec.forMock(), 400);
+        McfBytecodeCompiler tightCompiler = new McfBytecodeCompiler(MockRuntimeOps.abiSpec(), 400);
         McfBytecodeCompiler.CompiledFusedArtifact outArt = tightCompiler.compileFusedMacro(
                 optOut, outPack, new SemanticToCfgLowerer(true), outEff, outLive, NOOP_RESOLVER,
                 makePrologueSpec(true, ValueType.INT));

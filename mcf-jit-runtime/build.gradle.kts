@@ -7,4 +7,7 @@ tasks.withType<JavaCompile>().configureEach {
 dependencies {
     api(project(":mcf-ir"))
     api(project(":mcf-jit-codegen"))
+
+    testImplementation(testFixtures(project(":mcf-ir")))
+    testImplementation(testFixtures(project(":mcf-jit-codegen")))
 }

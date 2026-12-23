@@ -1,8 +1,5 @@
 package com.mcfjit.jit.abi;
 
-import com.mcfjit.ir.interp.MockEntity;
-import com.mcfjit.ir.interp.MockWorld;
-import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.OpDesc;
 import org.objectweb.asm.Type;
 
@@ -81,18 +78,6 @@ public record RuntimeAbiSpec(
             map.put(d, defaultOwner);
         }
         return map;
-    }
-
-    public static RuntimeAbiSpec forMock() {
-        return new RuntimeAbiSpec(
-                Type.getInternalName(MockRuntimeOps.class),
-                Type.getInternalName(JitExecState.class),
-                Type.getInternalName(MockWorld.class),
-                Type.getInternalName(MockEntity.class),
-                Type.getInternalName(NbtValue.class),
-                MockWorld.class,
-                MockEntity.class
-        );
     }
 
     /**

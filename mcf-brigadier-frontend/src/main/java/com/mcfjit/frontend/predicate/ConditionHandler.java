@@ -4,7 +4,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mcfjit.ir.model.Expr;
 import com.mcfjit.ir.model.ResourceId;
-import com.mcfjit.ir.parser.PredicateLowerer;
+import com.mcfjit.ir.model.PredicateSpecs;
 
 import java.util.List;
 import java.util.Set;
@@ -34,7 +34,7 @@ public interface ConditionHandler {
      */
     interface LoweringContext {
 
-        PredicateLowerer.ContextMode mode();
+        PredicateSpecs.ContextMode mode();
 
         boolean isDummyObjective(String objective);
 

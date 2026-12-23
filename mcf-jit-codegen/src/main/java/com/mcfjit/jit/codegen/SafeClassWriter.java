@@ -8,19 +8,19 @@ import org.objectweb.asm.ClassWriter;
  * (e.g. {@code net.minecraft.*} descriptors in cross-version tests), while NEVER swallowing
  * {@link VirtualMachineError} ({@link OutOfMemoryError}, {@link StackOverflowError}, etc.).
  */
-final class SafeClassWriter extends ClassWriter {
+public final class SafeClassWriter extends ClassWriter {
 
     private final ClassLoader frameClassLoader;
 
-    SafeClassWriter() {
+    public SafeClassWriter() {
         this(ClassWriter.COMPUTE_FRAMES, null);
     }
 
-    SafeClassWriter(int flags) {
+    public SafeClassWriter(int flags) {
         this(flags, null);
     }
 
-    SafeClassWriter(int flags, ClassLoader frameClassLoader) {
+    public SafeClassWriter(int flags, ClassLoader frameClassLoader) {
         super(flags);
         this.frameClassLoader = frameClassLoader;
     }

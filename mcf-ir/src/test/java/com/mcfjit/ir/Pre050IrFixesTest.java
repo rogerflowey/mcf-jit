@@ -60,7 +60,7 @@ class Pre050IrFixesTest {
                 "NBT_ENTITY_ROOT MUST declare CTX_DIM_MASK");
 
         EffectSummary entTypeEff = OpRegistry.PRED_ENTITY_TYPE.computeEffect(
-                List.of(Expr.Const.ofObj(new PredicateLowerer.EntityTypeSpec(List.of("minecraft:pig"), List.of()))), null);
+                List.of(Expr.Const.ofObj(new PredicateSpecs.EntityTypeSpec(List.of("minecraft:pig"), List.of()))), null);
         assertNotEquals(0, entTypeEff.ctxReadMask() & StateLoc.CTX_DIM_MASK,
                 "PRED_ENTITY_TYPE MUST declare CTX_DIM_MASK");
         assertNotEquals(0, entTypeEff.ctxReadMask() & StateLoc.CTX_EXECUTOR_MASK);

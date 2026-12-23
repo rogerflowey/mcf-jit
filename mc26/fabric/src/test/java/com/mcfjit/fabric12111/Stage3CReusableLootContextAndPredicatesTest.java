@@ -21,7 +21,7 @@ import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.IrPack;
 import com.mcfjit.ir.model.ResourceId;
-import com.mcfjit.ir.parser.PredicateLowerer;
+import com.mcfjit.ir.model.PredicateSpecs;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
@@ -593,8 +593,8 @@ class Stage3CReusableLootContextAndPredicatesTest {
 
         Mc26ArgUnpacker unpacker = new Mc26ArgUnpacker(regOps);
         JsonPredicateLowerer.Options opts = new JsonPredicateLowerer.Options(
-                null, Map.of(), PredicateLowerer.ContextMode.COMMAND, unpacker::decodeResidualPredicate);
-        PredicateLowerer.LowerResult lr = JsonPredicateLowerer.DEFAULT.lower(encodedEl, vanillaCond, null, opts);
+                null, Map.of(), PredicateSpecs.ContextMode.COMMAND, unpacker::decodeResidualPredicate);
+        PredicateSpecs.LowerResult lr = JsonPredicateLowerer.DEFAULT.lower(encodedEl, vanillaCond, null, opts);
         assertTrue(lr.fullyNative(), "All Bucket-A predicates MUST lower 100% natively! JSON=" + encodedEl + " Expr=" + lr.expr());
         assertEquals(6, lr.nativeLeafCount());
 
@@ -670,7 +670,7 @@ class Stage3CReusableLootContextAndPredicatesTest {
         JsonElement mixedEl = JsonParser.parseString(mixedJson);
         LootItemCondition mixedVanilla = LootItemCondition.DIRECT_CODEC.parse(regOps, mixedEl).getOrThrow();
         JsonElement mixedEncoded = LootItemCondition.DIRECT_CODEC.encodeStart(regOps, mixedVanilla).getOrThrow();
-        PredicateLowerer.LowerResult mixedLr = JsonPredicateLowerer.DEFAULT.lower(mixedEncoded, mixedVanilla, null, opts);
+        PredicateSpecs.LowerResult mixedLr = JsonPredicateLowerer.DEFAULT.lower(mixedEncoded, mixedVanilla, null, opts);
         assertFalse(mixedLr.fullyNative());
         assertEquals(1, mixedLr.nativeLeafCount());
         assertEquals(1, mixedLr.fallbackLeafCount());

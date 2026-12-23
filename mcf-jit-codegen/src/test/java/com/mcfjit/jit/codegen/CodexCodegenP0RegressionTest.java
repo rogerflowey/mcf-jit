@@ -8,6 +8,7 @@ import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import org.junit.jupiter.api.Test;
 
@@ -59,7 +60,7 @@ class CodexCodegenP0RegressionTest {
                 .addFunction(cmpFn)
                 .build();
 
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             engine.compileNow(ResourceId.parse("t:ret_yaw"));
             engine.compileNow(ResourceId.parse("t:cmp_score_float"));
@@ -82,7 +83,7 @@ class CodexCodegenP0RegressionTest {
         }
 
         // 1c. Standalone PredicateBytecodeCompiler: PRED_DAY_TIME(24000) (INT) > 3.5f (FLOAT)
-        PredicateBytecodeCompiler predCompiler = new PredicateBytecodeCompiler(RuntimeAbiSpec.forMock());
+        PredicateBytecodeCompiler predCompiler = new PredicateBytecodeCompiler(MockRuntimeOps.abiSpec());
         Expr predExpr = new Expr.Binary(
                 Expr.BinaryOp.GT,
                 new Expr.Query(OpRegistry.PRED_DAY_TIME, List.of(Expr.Const.ofInt(24000))),
@@ -144,7 +145,7 @@ class CodexCodegenP0RegressionTest {
                 .build();
 
         // Force tiny splitBudgetBytes=400 so BOTH solo and multi-op switches split across multiple buckets!
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, 400, 1, true,
                 TieredJitEngine.DEFAULT_ASYNC_COMPILE_OP_THRESHOLD, true)) {
             for (ResourceId fnId : List.of(ResourceId.parse("t:solo_sw"), ResourceId.parse("t:multi_sw"))) {
@@ -203,7 +204,7 @@ class CodexCodegenP0RegressionTest {
                         new Region(ops), ConstPool.EMPTY))
                 .build();
 
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.none(), false, 800, 1, true)) {
             ResourceId fnId = ResourceId.parse("t:nested_loc");
             engine.compileNow(fnId);
@@ -239,7 +240,7 @@ class CodexCodegenP0RegressionTest {
                         new Region(ops), ConstPool.EMPTY))
                 .build();
 
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.none(), false, 800, 1, true)) {
             ResourceId fnId = ResourceId.parse("t:cond_ctx");
             engine.compileNow(fnId);
@@ -272,7 +273,7 @@ class CodexCodegenP0RegressionTest {
         MockEntity jitAlice = jitW.spawnEntity("minecraft:player", "Alice", 0, 64, 0);
         MockEntity jitTarget = jitW.spawnEntity("minecraft:armor_stand", "Target", 1, 64, 0, "target");
 
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             engine.compileNow(fnId);
             engine.execute(fnId, new JitExecState(), jitW, jitAlice, 0, 64, 0, 0, 0);
@@ -304,7 +305,7 @@ class CodexCodegenP0RegressionTest {
         // Disable TagDevirtualizePass so execution MUST go through TieredJitEngine.tagDispatch!
         IrPassPipeline.Options noDevirt = new IrPassPipeline.Options(
                 false, true, true, true, true, true, true, true, true, true);
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 new IrPassPipeline(noDevirt), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             for (String name : List.of("demo:store_t", "demo:ret_t", "demo:store_partial")) {
                 engine.compileNow(ResourceId.parse(name));
@@ -370,7 +371,7 @@ class CodexCodegenP0RegressionTest {
                         new Region(ops), ConstPool.EMPTY))
                 .build();
 
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.none(), false, 900, 1, true)) {
             ResourceId fnId = ResourceId.parse("t:nonprop");
             engine.compileNow(fnId);
@@ -402,7 +403,7 @@ class CodexCodegenP0RegressionTest {
                 .build()
                 .function(fnId);
 
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             // Right before compileNow acquires installLock, install Tier-2 specialization!
             engine.setSyncCompileTestHook(() -> {
@@ -434,7 +435,7 @@ class CodexCodegenP0RegressionTest {
         IrPack pack1 = new McFunctionParser.PackSourceBuilder().dummyObjective("s").function("t:async_race", body1.toString()).build();
         IrPack pack2 = new McFunctionParser.PackSourceBuilder().dummyObjective("s").function("t:async_race", body2.toString()).build();
 
-        try (TieredJitEngine engine = new TieredJitEngine(pack1, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack1, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 2, true, 100)) {
             MockWorld w = new MockWorld();
             MockEntity p = w.spawnEntity("minecraft:player", "P", 0, 64, 0);
@@ -476,7 +477,7 @@ class CodexCodegenP0RegressionTest {
                 .function("t:sync_reload", "scoreboard players set #ver s 2\n")
                 .build();
 
-        try (TieredJitEngine engine = new TieredJitEngine(pack1, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack1, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             engine.setSyncCompileTestHook(() -> {
                 engine.setSyncCompileTestHook(null);
@@ -496,7 +497,7 @@ class CodexCodegenP0RegressionTest {
     // ---- P1 #11: Standalone PredicateBytecodeCompiler preserves observable RNG on [rng, false] / any_of([rng, true]) ----
     @Test
     void p1_11_standalonePredicatePreservesImpureRngOnConstantShortCircuit() throws Throwable {
-        PredicateBytecodeCompiler predCompiler = new PredicateBytecodeCompiler(RuntimeAbiSpec.forMock());
+        PredicateBytecodeCompiler predCompiler = new PredicateBytecodeCompiler(MockRuntimeOps.abiSpec());
         Expr andFalse = PredicateLowerer.lowerInline(
                 "[{\"condition\":\"minecraft:random_chance\",\"chance\":0.5},{\"condition\":\"minecraft:value_check\",\"value\":1,\"range\":0}]").expr();
         Expr orTrue = PredicateLowerer.lowerInline(
@@ -535,7 +536,7 @@ class CodexCodegenP0RegressionTest {
                 .build();
 
         // Keep t:callee interpreted (tier1Threshold=100), explicitly compile ONLY t:caller
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 100, true)) {
             engine.compileNow(ResourceId.parse("t:caller"));
             assertEquals(TieredJitEngine.Tier.TIER_0_INTERPRETED, engine.tierOf(ResourceId.parse("t:callee")));
@@ -564,7 +565,7 @@ class CodexCodegenP0RegressionTest {
                 .functionTag("t:tag_0", "t:fn_0")
                 .build();
 
-        try (TieredJitEngine engine = new TieredJitEngine(p0, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(p0, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             MethodHandle retainedOldInvoker = engine.dynamicInvoker(ResourceId.parse("t:fn_0"));
             engine.resolveMacroCallSite(ResourceId.parse("t:mac_0"));
@@ -612,7 +613,7 @@ class CodexCodegenP0RegressionTest {
                 .build();
         ResourceId recId = ResourceId.parse("t:mega_rec");
 
-        try (TieredJitEngine engine = new TieredJitEngine(parsedPack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(parsedPack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             assertDoesNotThrow(() -> engine.compileNow(recId),
                     "2,000-line tail-recursive function MUST compile cleanly without MethodTooLargeException");
@@ -659,7 +660,7 @@ class CodexCodegenP0RegressionTest {
                 .addFunction(new IrFunction(loopId, FunctionKind.PLAIN, List.of(), Region.of(giantLoop), ConstPool.EMPTY))
                 .build();
 
-        try (TieredJitEngine engine = new TieredJitEngine(loopPack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(loopPack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.none(), false, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             assertDoesNotThrow(() -> engine.compileNow(loopId),
                     "2,000-op IrOp.Loop MUST split cleanly without MethodTooLargeException");

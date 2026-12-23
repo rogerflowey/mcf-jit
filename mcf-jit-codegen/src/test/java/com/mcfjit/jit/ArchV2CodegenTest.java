@@ -237,7 +237,7 @@ public class ArchV2CodegenTest {
     @Test
     void multiOwnerRuntimeAbiSpecAndBridgeContractVerifyImplementationWorkAndCatchNbtDrift() throws Throwable {
         // 2a. Single-owner MockRuntimeOps passes full reflective contract verification
-        RuntimeAbiSpec mockAbi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec mockAbi = MockRuntimeOps.abiSpec();
         assertDoesNotThrow(() -> mockAbi.verifyImplementation(MockRuntimeOps.class));
 
         // 2b. Multi-owner spec routing BridgeDomain.SCORE -> SplitScoreBridge
@@ -330,7 +330,7 @@ public class ArchV2CodegenTest {
 
     @Test
     void sharedExprBytecodeEmitterFixesFloatMinMaxIntBinaryCycleBoolBoxingResetEnableAndOpaqueStoreReturn() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
         PredicateBytecodeCompiler predCompiler = new PredicateBytecodeCompiler(abi);
 
         // 3a. FLOAT MIN / MAX in standalone PredicateBytecodeCompiler (previously fell into FADD!)
@@ -481,7 +481,7 @@ public class ArchV2CodegenTest {
 
     @Test
     void predicateCompilerSupportsDecodedResidualLeavesInClassDataAndOutlinesGiantPredicates() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
 
         // 4a. Hybrid native + compile-time decoded residual leaf using state.lootContext
         PredicateBytecodeCompiler predCompiler = new PredicateBytecodeCompiler(abi);
@@ -568,7 +568,7 @@ public class ArchV2CodegenTest {
     @Test
     void cfgMethodOutlinerSplitsGiantForEachIfSwitchCaseAndLiveLocalLoopUnderBudgetAndMatchesVanilla() {
         int budget = 1400;
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
 
         // 5a. Giant single ForEachEntity (150 ops inside a single `as @e[tag=bot]`)
         List<IrOp> forEachBody = new ArrayList<>();
@@ -786,7 +786,7 @@ public class ArchV2CodegenTest {
                 pingId, refW, refW.allEntities().get(0), 0, 64, 0, 0, 0,
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             engine.compileNow(pingId);
             engine.compileNow(pongId);
@@ -890,7 +890,7 @@ public class ArchV2CodegenTest {
         IrFunction splitLoopFn = new IrFunction(ResourceId.parse("demo:split_loop_quota"), FunctionKind.PLAIN, List.of(),
                 Region.of(new IrOp.Loop(new Region(bigLoopBody), 5, true, 1)), ConstPool.EMPTY);
         IrPack splitPack = IrPack.builder().dummyObjective("s").addFunction(splitLoopFn).build();
-        try (TieredJitEngine engine = new TieredJitEngine(splitPack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(splitPack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.none(), false, 600, 1, true)) {
             engine.compileNow(splitLoopFn.id());
             MockWorld w = new MockWorld();
@@ -906,7 +906,7 @@ public class ArchV2CodegenTest {
 
     @Test
     void splitSwitchAndSplitLoopWorkCorrectlyWithLayer2OptEnabled() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
         SemanticToCfgLowerer l2Lowerer = new SemanticToCfgLowerer(true, true, true);
         McfBytecodeCompiler tightCompiler = new McfBytecodeCompiler(abi, 600);
 
@@ -1004,7 +1004,7 @@ public class ArchV2CodegenTest {
 
     @Test
     void emitExprAsBoolHandlesMacroArgLoadScoreAndNonBranchingExprsWithoutRecursion() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
         StateLoc.Score scoreCond = new StateLoc.Score(new ScoreSlot(new ScoreHolder.Named("#flag"), "s", true));
         StateLoc.Score hitCount = new StateLoc.Score(new ScoreSlot(new ScoreHolder.Named("#hits"), "s", true));
 
@@ -1071,7 +1071,7 @@ public class ArchV2CodegenTest {
 
     @Test
     void emitCondCountOntoStackPreservesMultiMatchCountAfterGvnCseAndUnloadedAbort() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
         IrPack pack = new McFunctionParser.PackSourceBuilder()
                 .dummyObjective("s")
                 .function("demo:cse_counts", """
@@ -1172,7 +1172,7 @@ public class ArchV2CodegenTest {
 
     @Test
     void outlinedNonPropLoopOpaqueReturnAndLicmPreheaderTrapReturnCorrectly() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
         StateLoc.Score iterLoc = new StateLoc.Score(new ScoreSlot(new ScoreHolder.Named("#iter"), "s", true));
         StateLoc.Score afterLoc = new StateLoc.Score(new ScoreSlot(new ScoreHolder.Named("#after"), "s", true));
         IrOp.Intrinsic macroRetLine = new IrOp.Intrinsic(
@@ -1287,7 +1287,7 @@ public class ArchV2CodegenTest {
 
     @Test
     void cfgMethodOutlinerBranchIfCalleeReturnedPreservesLastResultAndResidualCondPreservesDim() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
 
         // 14a. BranchIfCalleeReturned takes noReturnBlockId -> MUST preserve prior lastResult=77 across regions!
         ResourceId calleeId = ResourceId.parse("demo:noop_callee");
@@ -1380,7 +1380,7 @@ public class ArchV2CodegenTest {
 
     @Test
     void cfgMethodOutlinerHandlesMoreThan16OversizedRegionsInFunctionAndPredicate() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
         int budget = 450;
 
         // 15a. 30 sequential If branches -> >20 oversized regions initially; must bisect all in parallel (not fail at refine=16!)
@@ -1444,7 +1444,7 @@ public class ArchV2CodegenTest {
 
     @Test
     void measureMethodBytecodeSizesMatchesExactClassfileAndLeafPromotedFnSkipsTryCatch() {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
 
         // 16a. Pure leaf promoted-score function & macro setting promoted score from MacroArg -> ZERO try/catch handlers!
         IrPack leafPack = new McFunctionParser.PackSourceBuilder()

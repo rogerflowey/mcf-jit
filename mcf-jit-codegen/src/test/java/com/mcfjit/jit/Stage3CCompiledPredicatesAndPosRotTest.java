@@ -65,7 +65,7 @@ class Stage3CCompiledPredicatesAndPosRotTest {
 
     @Test
     void compiledBucketAPredicatesPassBytecodeVerificationAndExecuteAccurately() throws Throwable {
-        PredicateBytecodeCompiler compiler = new PredicateBytecodeCompiler(RuntimeAbiSpec.forMock());
+        PredicateBytecodeCompiler compiler = new PredicateBytecodeCompiler(MockRuntimeOps.abiSpec());
 
         String complexJson = """
                 {
@@ -89,7 +89,7 @@ class Stage3CCompiledPredicatesAndPosRotTest {
                   ]
                 }
                 """;
-        PredicateLowerer.LowerResult lr = PredicateLowerer.lowerInline(complexJson);
+        PredicateSpecs.LowerResult lr = PredicateLowerer.lowerInline(complexJson);
         assertTrue(lr.fullyNative());
 
         PredicateBytecodeCompiler.CompiledPredicateArtifact art = compiler.compile("stage3c_bucket_a", lr.expr());
@@ -180,7 +180,7 @@ class Stage3CCompiledPredicatesAndPosRotTest {
                 ConstPool.EMPTY);
 
         IrPack pack = IrPack.builder().addFunction(fn).build();
-        McfBytecodeCompiler compiler = new McfBytecodeCompiler(RuntimeAbiSpec.forMock());
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(MockRuntimeOps.abiSpec());
         EffectAnalyzer effects = new EffectAnalyzer(pack);
         ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(pack, effects);
         McfBytecodeCompiler.CompiledArtifact art = compiler.compileFunction(

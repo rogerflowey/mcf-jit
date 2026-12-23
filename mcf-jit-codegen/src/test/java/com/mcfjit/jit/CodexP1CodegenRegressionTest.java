@@ -52,7 +52,7 @@ class CodexP1CodegenRegressionTest {
         // 1. Bridge domain mapping and full reflective ABI verification
         assertEquals(BridgeDomain.NBT, RuntimeBridgeContract.domainForOp(OpRegistry.STORAGE_DATA_COUNT));
         assertEquals(BridgeDomain.ENTITY, RuntimeBridgeContract.domainForOp(OpRegistry.ENTITY_DATA_COUNT));
-        assertDoesNotThrow(() -> RuntimeAbiSpec.forMock().verifyImplementation(MockRuntimeOps.class));
+        assertDoesNotThrow(() -> MockRuntimeOps.abiSpec().verifyImplementation(MockRuntimeOps.class));
 
         ResourceId ns = ResourceId.parse("test:data");
         CompiledPath valuesAll = CompiledPath.parse("values[]");
@@ -118,7 +118,7 @@ class CodexP1CodegenRegressionTest {
         // Direct JIT execution via TieredJitEngine (with full optimization pipeline including CfgGvnCse)
         MockWorld jitWorld = new MockWorld();
         MockEntity jitExec = setupDataCountWorld(jitWorld, ns);
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             engine.compileNow(fn.id());
             HiddenClassLoader.verifyBytecode(engine.compiledArtifact(fn.id()).bytecode());
@@ -137,12 +137,12 @@ class CodexP1CodegenRegressionTest {
 
         // Outlined compilation verification as well
         LoweredFunction lowered = new SemanticToCfgLowerer(true, true, true).lower(fn, pack);
-        McfBytecodeCompiler.CompiledArtifact outlined = new McfBytecodeCompiler(RuntimeAbiSpec.forMock(), 350)
+        McfBytecodeCompiler.CompiledArtifact outlined = new McfBytecodeCompiler(MockRuntimeOps.abiSpec(), 350)
                 .compileOutlined(lowered, null);
         HiddenClassLoader.verifyBytecode(outlined.bytecode());
         MethodHandle outlinedMh = HiddenClassLoader.defineHidden(
                 outlined.bytecode(), outlined.constPool(), outlined.entryMethodName(),
-                RuntimeAbiSpec.forMock().plainMethodType()).entryHandle();
+                MockRuntimeOps.abiSpec().plainMethodType()).entryHandle();
 
         MockWorld outWorld = new MockWorld();
         MockEntity outExec = setupDataCountWorld(outWorld, ns);
@@ -191,7 +191,7 @@ class CodexP1CodegenRegressionTest {
         // 1. Contract verification for HAS_SELECTED_SCORE / GET_SELECTED_SCORE
         assertEquals(BridgeDomain.SCORE, RuntimeBridgeContract.HAS_SELECTED_SCORE.domain());
         assertEquals(BridgeDomain.SCORE, RuntimeBridgeContract.GET_SELECTED_SCORE.domain());
-        assertDoesNotThrow(() -> RuntimeAbiSpec.forMock().verifyImplementation(MockRuntimeOps.class));
+        assertDoesNotThrow(() -> MockRuntimeOps.abiSpec().verifyImplementation(MockRuntimeOps.class));
 
         IrPack pack = new McFunctionParser.PackSourceBuilder()
                 .dummyObjective("points")
@@ -208,7 +208,7 @@ class CodexP1CodegenRegressionTest {
         ResourceId fnP = ResourceId.parse("codex:if_selected_p");
         ResourceId fnDup = ResourceId.parse("codex:if_selected_dup");
 
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             engine.compileNow(fnP);
             engine.compileNow(fnDup);
@@ -302,12 +302,12 @@ class CodexP1CodegenRegressionTest {
                 .build();
         ResourceId fnOut = ResourceId.parse("codex:outlined_selected");
         LoweredFunction lfOut = new SemanticToCfgLowerer(true, true, true).lower(outlinedPack.function(fnOut), outlinedPack);
-        McfBytecodeCompiler.CompiledArtifact outArt = new McfBytecodeCompiler(RuntimeAbiSpec.forMock(), 300)
+        McfBytecodeCompiler.CompiledArtifact outArt = new McfBytecodeCompiler(MockRuntimeOps.abiSpec(), 300)
                 .compileOutlined(lfOut, null);
         HiddenClassLoader.verifyBytecode(outArt.bytecode());
         MethodHandle outMh = HiddenClassLoader.defineHidden(
                 outArt.bytecode(), outArt.constPool(), outArt.entryMethodName(),
-                RuntimeAbiSpec.forMock().plainMethodType()).entryHandle();
+                MockRuntimeOps.abiSpec().plainMethodType()).entryHandle();
 
         MockWorld outW = new MockWorld();
         MockEntity outExec = setupSelectedScoreWorld(outW, 0, 7, 99);
@@ -345,10 +345,10 @@ class CodexP1CodegenRegressionTest {
         LoweredFunction badHasLf = new SemanticToCfgLowerer(false).lower(badMacroHasFn, badPack);
         LoweredFunction badReadLf = new SemanticToCfgLowerer(false).lower(badMacroReadFn, badPack);
         assertThrows(UnsupportedOperationException.class,
-                () -> new McfBytecodeCompiler(RuntimeAbiSpec.forMock()).compileLowered(badHasLf, null),
+                () -> new McfBytecodeCompiler(MockRuntimeOps.abiSpec()).compileLowered(badHasLf, null),
                 "MacroHolder reaching direct emitHasScoreSlot must throw UnsupportedOperationException");
         assertThrows(UnsupportedOperationException.class,
-                () -> new McfBytecodeCompiler(RuntimeAbiSpec.forMock()).compileLowered(badReadLf, null),
+                () -> new McfBytecodeCompiler(MockRuntimeOps.abiSpec()).compileLowered(badReadLf, null),
                 "MacroHolder reaching direct emitReadScoreSlot must throw UnsupportedOperationException");
     }
 
@@ -367,7 +367,7 @@ class CodexP1CodegenRegressionTest {
 
     @Test
     void aP1_09_throwingDivAndModReturnInstFlushPromotedScoresInDirectAndOutlinedCodegen() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
         StateLoc.Score pLoc = new StateLoc.Score(ScoreSlot.dummyNamed("#p", "s"));
         StateLoc.Score zeroLoc = new StateLoc.Score(ScoreSlot.dummyNamed("#zero", "s"));
 

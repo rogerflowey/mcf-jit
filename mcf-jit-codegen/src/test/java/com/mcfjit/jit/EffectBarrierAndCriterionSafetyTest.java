@@ -10,6 +10,7 @@ import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
@@ -78,7 +79,7 @@ class EffectBarrierAndCriterionSafetyTest {
                 fnId, interpWorld, interpWorld.allEntities().get(0), 0, 64, 0, 0, 0,
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "mcf_jit_harness",
+  "version": "0.0.0-dev",
+  "name": "MCF-JIT Dev Harness",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.mcfjit.fabric12111.McfJitHarnessMod"
+    ]
+  }
+}

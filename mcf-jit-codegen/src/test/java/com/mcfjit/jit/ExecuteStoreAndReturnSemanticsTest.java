@@ -13,6 +13,7 @@ import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
@@ -70,7 +71,7 @@ class ExecuteStoreAndReturnSemanticsTest {
                     fnId, interpWorld, interpWorld.allEntities().get(0), 0, 64, 0, 0, 0,
                     VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
-            TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+            TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                     IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
             jit.compileNow(fnId);
             HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
@@ -147,7 +148,7 @@ class ExecuteStoreAndReturnSemanticsTest {
                 driver, interpWorld, interpWorld.allEntities().get(0), 0, 64, 0, 0, 0,
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(driver);
         jit.compileNow(ResourceId.parse("demo:ret_val"));
@@ -209,7 +210,7 @@ class ExecuteStoreAndReturnSemanticsTest {
                 fnId, interpWorld, interpWorld.allEntities().get(0), 0, 64, 0, 0, 0,
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
@@ -248,7 +249,7 @@ class ExecuteStoreAndReturnSemanticsTest {
                 fnId, interpWorld, p, 0, 64, 0, 0, 0,
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
-        try (TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             jit.compileNow(fnId);
             HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
@@ -327,7 +328,7 @@ class ExecuteStoreAndReturnSemanticsTest {
                 .addFunction(callDynTagStoreIr)
                 .build();
 
-        try (TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             jit.compileNow(callDynFn);
             jit.compileNow(callDynTag);
@@ -395,7 +396,7 @@ class ExecuteStoreAndReturnSemanticsTest {
                     VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
             JitExecState st = new JitExecState();
-            try (TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+            try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                     IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
                 jit.compileNow(fnId);
                 HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
@@ -446,7 +447,7 @@ class ExecuteStoreAndReturnSemanticsTest {
                 fnId, interpWorld, steve, 0, 64, 0, 0, 0,
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
-        try (TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             jit.compileNow(fnId);
             HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
@@ -496,7 +497,7 @@ class ExecuteStoreAndReturnSemanticsTest {
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
         assertEquals(1, interpWorld.getScore("#ran", "s"));
 
-        try (TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true, 100_000, false, true)) {
             jit.compileNow(fnId);
             jit.execute(fnId, new JitExecState(), jitWorld, jitWorld.allEntities().get(0), 0, 64, 0, 0, 0);
@@ -572,7 +573,7 @@ class ExecuteStoreAndReturnSemanticsTest {
                     VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
             JitExecState st = new JitExecState();
-            try (TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+            try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                     IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true, 100_000, false, true)) {
                 jit.compileNow(fnId);
                 jit.execute(fnId, st, jitWorld, jitWorld.allEntities().get(0), 0, 64, 0, 0, 0);
@@ -621,7 +622,7 @@ class ExecuteStoreAndReturnSemanticsTest {
                 fnId, interpWorld, null, 0, 64, 0, 0, 0,
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
-        try (TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true, 100_000, false, true)) {
             jit.compileNow(fnId);
             jit.execute(fnId, new JitExecState(), jitWorld, null, 0, 64, 0, 0, 0);
@@ -663,7 +664,7 @@ class ExecuteStoreAndReturnSemanticsTest {
                     fnId, interpWorld, p, 0, 64, 0, 0, 0,
                     VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
-            try (TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+            try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                     IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true, 100_000, false, true)) {
                 jit.compileNow(fnId);
                 jit.execute(fnId, new JitExecState(), jitWorld, jitWorld.allEntities().get(0), 0, 64, 0, 0, 0);
@@ -735,7 +736,7 @@ class ExecuteStoreAndReturnSemanticsTest {
                     VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
             JitExecState st = new JitExecState();
-            try (TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+            try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                     IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true, 100_000, false, true)) {
                 jit.compileNow(fnId);
                 jit.executeMacro(fnId, st, jitWorld, jitWorld.allEntities().get(0), 0, 64, 0, 0, 0, new Object[]{"t"});
@@ -796,7 +797,7 @@ class ExecuteStoreAndReturnSemanticsTest {
         MockWorld jitWorld = new MockWorld();
         MockEntity p = jitWorld.spawnEntity("minecraft:player", "P", 0, 64, 0);
         JitExecState st = new JitExecState();
-        try (TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true, 100_000, false, true)) {
             jit.compileNow(fnId);
             jit.execute(fnId, st, jitWorld, p, 0, 64, 0, 0, 0);

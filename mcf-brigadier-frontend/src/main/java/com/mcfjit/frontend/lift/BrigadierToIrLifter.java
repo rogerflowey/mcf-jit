@@ -45,7 +45,7 @@ import com.mcfjit.ir.model.StateLoc;
 import com.mcfjit.ir.model.StorageOpKind;
 import com.mcfjit.ir.model.StoreMode;
 import com.mcfjit.ir.model.ValueType;
-import com.mcfjit.ir.parser.PredicateLowerer;
+import com.mcfjit.ir.model.PredicateSpecs;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ContextChain;
 import com.mojang.brigadier.context.ParsedCommandNode;
@@ -1421,7 +1421,7 @@ public final class BrigadierToIrLifter {
                 JsonPredicateLowerer.Options pOpts = new JsonPredicateLowerer.Options(
                         ctx.opts().predicateResolver(),
                         ctx.opts().objectiveKinds(),
-                        PredicateLowerer.ContextMode.COMMAND,
+                        PredicateSpecs.ContextMode.COMMAND,
                         ctx.unpacker()::decodeResidualPredicate
                 );
                 if (payload.encodedJson() != null) {

@@ -11,6 +11,7 @@ import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import org.junit.jupiter.api.Test;
 
@@ -37,7 +38,7 @@ final class CompilerCodegenP0P1RegressionTest {
                 "tp @s ^2 ^0 ^0",
                 Map.of());
         IrPack pack = IrPack.builder().addFunction(fn).build();
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             engine.compileNow(fn.id());
             MockWorld w = new MockWorld();
@@ -67,7 +68,7 @@ final class CompilerCodegenP0P1RegressionTest {
                 ConstPool.EMPTY);
         IrPack pack = IrPack.builder().dummyObjective("s").addFunction(callee).addFunction(caller).build();
 
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             engine.compileNow(callerId);
             engine.compileNow(calleeId);
@@ -121,7 +122,7 @@ final class CompilerCodegenP0P1RegressionTest {
                 .addFunction(fnMacroRet).addFunction(fnNoRet).addFunction(fnRet42)
                 .addFunction(fnRunNoRet).addFunction(fnRunRet42).build();
 
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             engine.compileNow(fnMacroRet.id());
             engine.compileNow(fnNoRet.id());
@@ -173,7 +174,7 @@ final class CompilerCodegenP0P1RegressionTest {
                 ConstPool.EMPTY);
         IrPack pack1 = IrPack.builder().dummyObjective("s").addFunction(fnA).build();
 
-        try (TieredJitEngine engine = new TieredJitEngine(pack1, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack1, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, false, 0)) {
             int threads = 4;
             int iters = 15;
@@ -251,7 +252,7 @@ final class CompilerCodegenP0P1RegressionTest {
 
         IrPack pack = IrPack.builder().dummyObjective("s").addFunction(fn).build();
         // Use tiny splitBudgetBytes=350 so oversized loop splitting is aggressively attempted!
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, 350, 1, true)) {
             engine.compileNow(fn.id());
             MockWorld w = new MockWorld();
@@ -304,7 +305,7 @@ final class CompilerCodegenP0P1RegressionTest {
 
         // Test with both normal compilation AND forced tiny budget (CfgMethodOutliner)
         for (int budget : new int[]{McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 120}) {
-            try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+            try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                     IrPassPipeline.allEnabled(), false, budget, 1, true, 0, true)) {
                 engine.compileNow(burnerId);
                 engine.compileNow(callerId);
@@ -376,7 +377,7 @@ final class CompilerCodegenP0P1RegressionTest {
         IrPack pack = IrPack.builder().dummyObjective("s").addFunction(fn).build();
 
         // Small split budget forces compileSplitSwitch to emit bucket helpers!
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, 400, 1, true)) {
             engine.compileNow(fn.id());
             MockWorld w = new MockWorld();
@@ -408,8 +409,8 @@ final class CompilerCodegenP0P1RegressionTest {
         EffectAnalyzer ea = new EffectAnalyzer(pack);
         ContextLivenessAnalysis cl = new ContextLivenessAnalysis(pack, ea);
         SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(false);
-        McfBytecodeCompiler compiler = new McfBytecodeCompiler(RuntimeAbiSpec.forMock());
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(MockRuntimeOps.abiSpec());
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.none(), false, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             McfBytecodeCompiler.CompiledArtifact art = compiler.compileFunction(caller, pack, lowerer, ea, cl, engine);
             HiddenClassLoader.verifyBytecode(art.bytecode());

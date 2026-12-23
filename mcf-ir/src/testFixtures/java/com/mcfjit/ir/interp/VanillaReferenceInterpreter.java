@@ -1275,7 +1275,7 @@ public final class VanillaReferenceInterpreter {
                 double bx = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
                 double by = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
                 double bz = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
-                var spec = (com.mcfjit.ir.parser.PredicateLowerer.BlockSetSpec) ((Expr.Const) args.get(4)).value();
+                var spec = (PredicateSpecs.BlockSetSpec) ((Expr.Const) args.get(4)).value();
                 yield lvl != null && lvl.matchesBlockSet(bx, by, bz, spec);
             }
             case "pred.light_level" -> {
@@ -1301,7 +1301,7 @@ public final class VanillaReferenceInterpreter {
                 yield lvl != null && lvl.isSmokey(bx, by, bz, exp);
             }
             case "pred.entity_type" -> {
-                var spec = (com.mcfjit.ir.parser.PredicateLowerer.EntityTypeSpec) ((Expr.Const) args.get(0)).value();
+                var spec = (PredicateSpecs.EntityTypeSpec) ((Expr.Const) args.get(0)).value();
                 yield world.matchesEntityTypeSpec(ctx.executor, spec);
             }
             case "pred.entity_flags" -> {
@@ -1314,7 +1314,7 @@ public final class VanillaReferenceInterpreter {
                 yield MockWorld.matchesEntityNbt(ctx.executor, snbt);
             }
             case "pred.entity_distance" -> {
-                var spec = (com.mcfjit.ir.parser.PredicateLowerer.DistanceSpec) ((Expr.Const) args.get(0)).value();
+                var spec = (PredicateSpecs.DistanceSpec) ((Expr.Const) args.get(0)).value();
                 yield ctx.executor != null && spec.matches(ctx.x, ctx.y, ctx.z, ctx.executor.x(), ctx.executor.y(), ctx.executor.z());
             }
             case "pred.player_gamemode" -> {
@@ -1335,7 +1335,7 @@ public final class VanillaReferenceInterpreter {
                 double bx = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
                 double by = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
                 double bz = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
-                var spec = (com.mcfjit.ir.parser.PredicateLowerer.FluidSetSpec) ((Expr.Const) args.get(4)).value();
+                var spec = (PredicateSpecs.FluidSetSpec) ((Expr.Const) args.get(4)).value();
                 yield lvl != null && lvl.matchesFluidSet(bx, by, bz, spec);
             }
             case "pred.entity_team" -> {

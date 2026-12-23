@@ -1,6 +1,7 @@
-package com.mcfjit.frontend.packrat.fusion;
+package com.mcfjit.jit.macro;
 
 import com.mcfjit.frontend.McArgUnpacker;
+import com.mcfjit.frontend.packrat.fusion.*;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
 import com.mcfjit.frontend.packrat.PackratEngineConfig;

@@ -12,7 +12,7 @@ import com.mcfjit.ir.model.ObjectiveKind;
 import com.mcfjit.ir.model.OpDesc;
 import com.mcfjit.ir.model.OpRegistry;
 import com.mcfjit.ir.model.ResourceId;
-import com.mcfjit.ir.parser.PredicateLowerer;
+import com.mcfjit.ir.model.PredicateSpecs;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -59,7 +59,7 @@ final class JsonPredicateLowererTest {
                   ]
                 }
                 """;
-        PredicateLowerer.LowerResult res = lowerer.lower(JsonParser.parseString(json));
+        PredicateSpecs.LowerResult res = lowerer.lower(JsonParser.parseString(json));
         assertTrue(res.fullyNative(), "Expected 100% native lowering, got fallbackLeafCount=" + res.fallbackLeafCount());
         assertTrue(res.nativeLeafCount() >= 10);
         assertTrue(res.usesOrigin());
@@ -132,7 +132,7 @@ final class JsonPredicateLowererTest {
         for (String json : withUnknownKey) {
             FakeLootCondition orig = new FakeLootCondition("orig:" + json);
             AtomicInteger decodeCalls = new AtomicInteger();
-            Options opts = new Options(null, Map.of(), PredicateLowerer.ContextMode.COMMAND, el -> {
+            Options opts = new Options(null, Map.of(), PredicateSpecs.ContextMode.COMMAND, el -> {
                 decodeCalls.incrementAndGet();
                 return new FakeLootCondition("decoded");
             });
@@ -162,7 +162,7 @@ final class JsonPredicateLowererTest {
                 """;
         List<JsonElement> decodedInputs = new ArrayList<>();
         FakeLootCondition decodedResidual = new FakeLootCondition("decoded_equipment_leaf");
-        Options opts = new Options(null, Map.of(), PredicateLowerer.ContextMode.COMMAND, el -> {
+        Options opts = new Options(null, Map.of(), PredicateSpecs.ContextMode.COMMAND, el -> {
             decodedInputs.add(el);
             return decodedResidual;
         });
@@ -196,7 +196,7 @@ final class JsonPredicateLowererTest {
                 ResourceId.of("ns", "b"), ResolvedPredicate.of(JsonParser.parseString("{\"condition\":\"minecraft:reference\",\"name\":\"ns:a\"}"))
         );
         var cycRes = lowerer.lowerNamed(ResourceId.of("ns", "a"),
-                new Options(cyclic::get, Map.of(), PredicateLowerer.ContextMode.COMMAND, null));
+                new Options(cyclic::get, Map.of(), PredicateSpecs.ContextMode.COMMAND, null));
         assertTrue(cycRes.fullyNative());
         assertEquals(Expr.FALSE, cycRes.expr());
 
@@ -227,7 +227,7 @@ final class JsonPredicateLowererTest {
                 ResourceId.of("ns", "leaf"), ResolvedPredicate.of(leaf)
         );
         var dagRes = tightLowerer.lowerNamed(ResourceId.of("ns", "d0"),
-                new Options(dag::get, Map.of(), PredicateLowerer.ContextMode.COMMAND, null));
+                new Options(dag::get, Map.of(), PredicateSpecs.ContextMode.COMMAND, null));
         assertFalse(dagRes.fullyNative(), "Oversized diamond DAG must trip node budget and fall back cleanly");
     }
 
@@ -246,7 +246,7 @@ final class JsonPredicateLowererTest {
         // Criterion objective propagates isDummy=false into ScoreSlot!
         String scoreJson = "{\"condition\":\"minecraft:entity_scores\",\"entity\":\"this\",\"scores\":{\"deaths\":1}}";
         var sr = lowerer.lower(JsonParser.parseString(scoreJson), null,
-                new Options(null, Map.of("deaths", ObjectiveKind.CRITERION), PredicateLowerer.ContextMode.COMMAND, null));
+                new Options(null, Map.of("deaths", ObjectiveKind.CRITERION), PredicateSpecs.ContextMode.COMMAND, null));
         assertTrue(sr.fullyNative());
         assertTrue(sr.expr().toString().contains("isDummy=false"));
     }
@@ -258,7 +258,7 @@ final class JsonPredicateLowererTest {
         FakeLootCondition origEnt = new FakeLootCondition("orig_ent");
         AtomicInteger calls = new AtomicInteger();
         var entRes = lowerer.lower(JsonParser.parseString(allUnsupEnt), origEnt,
-                new Options(null, Map.of(), PredicateLowerer.ContextMode.COMMAND, el -> {
+                new Options(null, Map.of(), PredicateSpecs.ContextMode.COMMAND, el -> {
                     calls.incrementAndGet();
                     return new FakeLootCondition("should_not_decode");
                 }));
@@ -269,7 +269,7 @@ final class JsonPredicateLowererTest {
         String allUnsupLoc = "{\"condition\":\"minecraft:location_check\",\"predicate\":{\"structures\":\"minecraft:village\"}}";
         FakeLootCondition origLoc = new FakeLootCondition("orig_loc");
         var locRes = lowerer.lower(JsonParser.parseString(allUnsupLoc), origLoc,
-                new Options(null, Map.of(), PredicateLowerer.ContextMode.COMMAND, el -> {
+                new Options(null, Map.of(), PredicateSpecs.ContextMode.COMMAND, el -> {
                     calls.incrementAndGet();
                     return new FakeLootCondition("should_not_decode");
                 }));
@@ -279,7 +279,7 @@ final class JsonPredicateLowererTest {
         // 3. Throwing residual decoder falls back cleanly to PREDICATE_EVAL_INLINE without crashing!
         String partial = "{\"condition\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"flags\":{\"is_sneaking\":true},\"equipment\":{}}}";
         var safeRes = lowerer.lower(JsonParser.parseString(partial), null,
-                new Options(null, Map.of(), PredicateLowerer.ContextMode.COMMAND, el -> {
+                new Options(null, Map.of(), PredicateSpecs.ContextMode.COMMAND, el -> {
                     throw new IllegalStateException("codec decode failure");
                 }));
         assertEquals(1, safeRes.nativeLeafCount());
@@ -329,7 +329,7 @@ final class JsonPredicateLowererTest {
         Options opts = new Options(
                 id -> null,
                 Map.of(),
-                PredicateLowerer.ContextMode.COMMAND,
+                PredicateSpecs.ContextMode.COMMAND,
                 el -> {
                     decodedNodes.add(el.deepCopy());
                     // Simulate MC 26.3+ DIRECT_CODEC: only accepts JsonObject with "type" (never "condition" / String / JsonArray)

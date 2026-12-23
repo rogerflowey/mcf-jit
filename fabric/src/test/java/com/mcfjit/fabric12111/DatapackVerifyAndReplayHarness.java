@@ -3,7 +3,7 @@ package com.mcfjit.fabric12111;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import com.mcfjit.fabric12111.mixin.AccessorPlayerList;
+import com.mcfjit.turbo.mixin.AccessorPlayerList;
 import com.mcfjit.turbo.TurboAuditRunner;
 import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.TurboServerAccess;
@@ -717,11 +717,11 @@ final class DatapackVerifyAndReplayHarness {
     @SuppressWarnings("unchecked")
     private static void registerInPlayerList(PlayerList playerList, ServerPlayer player) {
         if (playerList instanceof AccessorPlayerList acc) {
-            List<ServerPlayer> players = acc.mcfjit$getPlayers();
+            List<ServerPlayer> players = acc.dpturbo$getPlayers();
             if (players != null && !players.contains(player)) {
                 players.add(player);
             }
-            Map<UUID, ServerPlayer> byUuid = acc.mcfjit$getPlayersByUUID();
+            Map<UUID, ServerPlayer> byUuid = acc.dpturbo$getPlayersByUUID();
             if (byUuid != null) {
                 byUuid.put(player.getUUID(), player);
             }

@@ -6,6 +6,7 @@ import com.mcfjit.ir.interp.VanillaReferenceInterpreter;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
@@ -49,7 +50,7 @@ class Wave2ACodegenFix3Test {
 
         // Force small splitBudgetBytes so compileSplitFunction runs pre-split Mem2RegAndDsePass!
         try (TieredJitEngine jit = new TieredJitEngine(
-                pack, RuntimeAbiSpec.forMock(), IrPassPipeline.structuralOnly(), true,
+                pack, MockRuntimeOps.abiSpec(), IrPassPipeline.structuralOnly(), true,
                 600, 1, true, TieredJitEngine.DEFAULT_ASYNC_COMPILE_OP_THRESHOLD, true)) {
             jit.compileNow(fnId);
             HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
@@ -98,7 +99,7 @@ class Wave2ACodegenFix3Test {
         );
         IrPack pack = IrPack.builder().dummyObjective("s").addFunction(fn).build();
 
-        try (TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.structuralOnly(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             jit.compileNow(fnId);
             assertEquals(1, jit.compiledArtifact(fnId).lowered().promotedSlots().size(),

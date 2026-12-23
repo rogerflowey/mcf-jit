@@ -10,6 +10,7 @@ import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
@@ -81,7 +82,7 @@ class ScoreSwitchTest {
                 .build();
 
         ResourceId fnId = ResourceId.parse("demo:dispatch256");
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         MethodHandle mh = jit.compileNow(fnId).entryHandle();
         McfBytecodeCompiler.CompiledArtifact art = jit.compiledArtifact(fnId);
@@ -178,7 +179,7 @@ class ScoreSwitchTest {
         ResourceId sparseId = ResourceId.parse("demo:sparse");
         ResourceId tpId = ResourceId.parse("demo:tp_switch");
 
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(sparseId);
         jit.compileNow(tpId);
@@ -221,7 +222,7 @@ class ScoreSwitchTest {
                 .build();
 
         ResourceId fnId = ResourceId.parse("demo:cascade");
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
@@ -258,7 +259,7 @@ class ScoreSwitchTest {
                 .build();
 
         ResourceId fnId = ResourceId.parse("demo:gun_select");
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());

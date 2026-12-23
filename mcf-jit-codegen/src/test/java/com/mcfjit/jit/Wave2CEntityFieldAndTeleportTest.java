@@ -17,6 +17,7 @@ import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
@@ -106,7 +107,7 @@ final class Wave2CEntityFieldAndTeleportTest {
         assertTrue(hasEntityFieldWritingFromLocal(lowVec3),
                 "CfgGvnCsePass must CSE duplicate Expr.Vec3 into StateLoc.Local");
 
-        try (TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             for (ResourceId id : List.of(scalarId, compId, vec3Id)) {
                 jit.compileNow(id);
@@ -313,7 +314,7 @@ final class Wave2CEntityFieldAndTeleportTest {
         }
         assertTrue(callReadsLocal, "CfgLicmPass must rewrite CallInst arg to Expr.Load(StateLoc.Local)");
 
-        try (TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.structuralOnly(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             jit.compileNow(calleeId);
             jit.compileNow(efOnlyId);
@@ -386,7 +387,7 @@ final class Wave2CEntityFieldAndTeleportTest {
 
         ResourceId fnId = ResourceId.parse("w2c:outlined_ef");
         // Force aggressive CFG outlining with tiny splitBudgetBytes!
-        try (TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, 320, 1, true)) {
             jit.compileNow(fnId);
             McfBytecodeCompiler.CompiledArtifact art = jit.compiledArtifact(fnId);
@@ -451,7 +452,7 @@ final class Wave2CEntityFieldAndTeleportTest {
             }
         }
 
-        try (TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             for (ResourceId id : List.of(scalarSetId, storageSetId, multiMergeId)) {
                 jit.compileNow(id);
@@ -567,7 +568,7 @@ final class Wave2CEntityFieldAndTeleportTest {
                 .build();
 
         ResourceId fnId = ResourceId.parse("w2c:macro_tp");
-        try (TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             jit.compileNow(fnId);
             HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());

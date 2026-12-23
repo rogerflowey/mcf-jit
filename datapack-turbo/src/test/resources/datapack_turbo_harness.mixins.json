@@ -1,0 +1,13 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.mcfjit.turbo.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "AccessorPlayerList",
+    "MixinPlayerAdvancementsBench"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

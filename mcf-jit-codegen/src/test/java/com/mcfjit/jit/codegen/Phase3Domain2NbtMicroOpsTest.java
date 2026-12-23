@@ -65,9 +65,9 @@ class Phase3Domain2NbtMicroOpsTest {
                     + "Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;DDDFFI)Z";
 
     private static final CallSiteResolver NOOP_RESOLVER = new CallSiteResolver() {
-        @Override public MutableCallSite resolveDirectCallSite(ResourceId target) { return new MutableCallSite(RuntimeAbiSpec.forMock().plainMethodType()); }
-        @Override public MutableCallSite resolveTagCallSite(ResourceId tagId) { return new MutableCallSite(RuntimeAbiSpec.forMock().plainMethodType()); }
-        @Override public MutableCallSite resolveMacroCallSite(ResourceId target) { return new MutableCallSite(RuntimeAbiSpec.forMock().macroMethodType()); }
+        @Override public MutableCallSite resolveDirectCallSite(ResourceId target) { return new MutableCallSite(MockRuntimeOps.abiSpec().plainMethodType()); }
+        @Override public MutableCallSite resolveTagCallSite(ResourceId tagId) { return new MutableCallSite(MockRuntimeOps.abiSpec().plainMethodType()); }
+        @Override public MutableCallSite resolveMacroCallSite(ResourceId target) { return new MutableCallSite(MockRuntimeOps.abiSpec().macroMethodType()); }
     };
 
     /** Counting spy for {@link BridgeDomain#NBT} delegating to {@link MockRuntimeOps}. */
@@ -200,13 +200,13 @@ class Phase3Domain2NbtMicroOpsTest {
         for (BridgeDomain d : BridgeDomain.values()) {
             domains.put(d, MockRuntimeOps.class);
         }
-        assertDoesNotThrow(() -> RuntimeBridgeContract.verifyImplementation(RuntimeAbiSpec.forMock(), domains));
+        assertDoesNotThrow(() -> RuntimeBridgeContract.verifyImplementation(MockRuntimeOps.abiSpec(), domains));
     }
 
     @Test
     void nbtPrefixCseDeduplicatesAcrossThreeConsecutiveReadsAndRefusesReuseAcrossWrite() {
         CountingNbtOps.reset();
-        RuntimeAbiSpec spyAbi = RuntimeAbiSpec.forMock()
+        RuntimeAbiSpec spyAbi = MockRuntimeOps.abiSpec()
                 .withDomainOwnerClasses(Map.of(BridgeDomain.NBT, CountingNbtOps.class));
 
         ResourceId dbId = new ResourceId("ns", "db");
@@ -316,7 +316,7 @@ class Phase3Domain2NbtMicroOpsTest {
         // C7 regression: multi-hop Local copies (`root2 = root1`, `players2 = get_key(root2, "players")`)
         // MUST deduplicate in a SINGLE CfgGvnCsePass invocation!
         CountingNbtOps.reset();
-        RuntimeAbiSpec spyAbi = RuntimeAbiSpec.forMock()
+        RuntimeAbiSpec spyAbi = MockRuntimeOps.abiSpec()
                 .withDomainOwnerClasses(Map.of(BridgeDomain.NBT, CountingNbtOps.class));
         ResourceId dbId = new ResourceId("ns", "db");
         Expr.Const dbConst = Expr.Const.ofObj(dbId);

@@ -1,6 +1,7 @@
 package com.mcfjit.ir.parser;
 
 import com.mcfjit.ir.model.*;
+import com.mcfjit.ir.model.PredicateSpecs.*;
 
 import java.util.*;
 import java.util.function.Function;
@@ -29,148 +30,36 @@ import java.util.function.Function;
  */
 public final class PredicateLowerer {
 
-    /** Maximum recursive {@code minecraft:reference} nesting depth before falling back to runtime ref eval. */
-    public static final int MAX_REF_DEPTH = 16;
+    /** @see PredicateSpecs#MAX_REF_DEPTH */
+    public static final int MAX_REF_DEPTH = PredicateSpecs.MAX_REF_DEPTH;
+    /** @see PredicateSpecs#MAX_EXPANDED_NODES */
+    public static final int MAX_EXPANDED_NODES = PredicateSpecs.MAX_EXPANDED_NODES;
+    /** @see PredicateSpecs#MAX_NESTING_DEPTH */
+    public static final int MAX_NESTING_DEPTH = PredicateSpecs.MAX_NESTING_DEPTH;
 
-    /** Maximum AST nodes expanded per root predicate to bound bytecode size on diamond reference DAGs. */
-    public static final int MAX_EXPANDED_NODES = 512;
+    public static final int FLAG_ON_GROUND   = PredicateSpecs.FLAG_ON_GROUND;
+    public static final int FLAG_ON_FIRE     = PredicateSpecs.FLAG_ON_FIRE;
+    public static final int FLAG_SNEAKING    = PredicateSpecs.FLAG_SNEAKING;
+    public static final int FLAG_SPRINTING   = PredicateSpecs.FLAG_SPRINTING;
+    public static final int FLAG_SWIMMING    = PredicateSpecs.FLAG_SWIMMING;
+    public static final int FLAG_FLYING      = PredicateSpecs.FLAG_FLYING;
+    public static final int FLAG_BABY        = PredicateSpecs.FLAG_BABY;
+    public static final int FLAG_IN_WATER    = PredicateSpecs.FLAG_IN_WATER;
+    public static final int FLAG_FALL_FLYING = PredicateSpecs.FLAG_FALL_FLYING;
 
-    /** Maximum recursive condition nesting depth to guarantee stack safety on deeply nested trees. */
-    public static final int MAX_NESTING_DEPTH = 64;
+    public static final int GAMEMODE_SURVIVAL  = PredicateSpecs.GAMEMODE_SURVIVAL;
+    public static final int GAMEMODE_CREATIVE  = PredicateSpecs.GAMEMODE_CREATIVE;
+    public static final int GAMEMODE_ADVENTURE = PredicateSpecs.GAMEMODE_ADVENTURE;
+    public static final int GAMEMODE_SPECTATOR = PredicateSpecs.GAMEMODE_SPECTATOR;
+    public static final int GAMEMODE_ALL       = PredicateSpecs.GAMEMODE_ALL;
 
-    // ---- Packed bitmasks for PRED_ENTITY_FLAGS ----
-    public static final int FLAG_ON_GROUND   = 1 << 0;
-    public static final int FLAG_ON_FIRE     = 1 << 1;
-    public static final int FLAG_SNEAKING    = 1 << 2;
-    public static final int FLAG_SPRINTING   = 1 << 3;
-    public static final int FLAG_SWIMMING    = 1 << 4;
-    public static final int FLAG_FLYING      = 1 << 5;
-    public static final int FLAG_BABY        = 1 << 6;
-    public static final int FLAG_IN_WATER    = 1 << 7;
-    public static final int FLAG_FALL_FLYING = 1 << 8;
-
-    // ---- Packed bitmasks for PRED_PLAYER_GAMEMODE ----
-    public static final int GAMEMODE_SURVIVAL  = 1 << 0;
-    public static final int GAMEMODE_CREATIVE  = 1 << 1;
-    public static final int GAMEMODE_ADVENTURE = 1 << 2;
-    public static final int GAMEMODE_SPECTATOR = 1 << 3;
-    public static final int GAMEMODE_ALL       = 0xF;
-
-    // ---- Packed bitmasks for PRED_PLAYER_INPUT (MC 1.21.2+ InputPredicate) ----
-    public static final int INPUT_FORWARD  = 1 << 0;
-    public static final int INPUT_BACKWARD = 1 << 1;
-    public static final int INPUT_LEFT     = 1 << 2;
-    public static final int INPUT_RIGHT    = 1 << 3;
-    public static final int INPUT_JUMP     = 1 << 4;
-    public static final int INPUT_SNEAK    = 1 << 5;
-    public static final int INPUT_SPRINT   = 1 << 6;
-
-    /** Execution context in which the lowered predicate will run. */
-    public enum ContextMode {
-        /**
-         * {@code execute if/unless predicate} or {@code @e[predicate=...]}:
-         * {@code ORIGIN} is always present; only {@code "this"} entity target exists so non-{@code "this"}
-         * targets ({@code "attacker"}, {@code "direct_attacker"}, {@code "attacking_player"}, ...)
-         * statically fold to {@link Expr#FALSE}.
-         */
-        COMMAND,
-        /**
-         * Standalone {@code LootContext} (e.g. {@code PredicateFastPathSpi} for advancements / loot tables):
-         * non-{@code "this"} targets and missing {@code ORIGIN} are preserved conservatively via fallback metadata.
-         */
-        LOOT_CONTEXT
-    }
-
-    /** Result of lowering a predicate JSON/SNBT document into an IR v2 boolean {@link Expr}. */
-    public record LowerResult(
-            Expr expr,
-            int nativeLeafCount,
-            int fallbackLeafCount,
-            boolean usesRng,
-            boolean usesOrigin,
-            boolean usesThisEntity,
-            boolean usesNonThisEntity
-    ) {
-        public boolean fullyNative() {
-            return fallbackLeafCount == 0;
-        }
-    }
-
-    /** Pure-Java descriptor for multi-block / state-filtered {@code LocationPredicate.block} checks. */
-    public record BlockSetSpec(
-            List<String> blockIds,
-            List<String> blockTags,
-            Map<String, String> exactStateProps
-    ) {
-        public BlockSetSpec {
-            blockIds = List.copyOf(blockIds == null ? List.of() : blockIds);
-            blockTags = List.copyOf(blockTags == null ? List.of() : blockTags);
-            exactStateProps = Map.copyOf(exactStateProps == null ? Map.of() : exactStateProps);
-        }
-    }
-
-    /** Pure-Java descriptor for {@code LocationPredicate.fluid} ({@code FluidPredicate}) checks. */
-    public record FluidSetSpec(
-            List<String> fluidIds,
-            List<String> fluidTags,
-            Map<String, String> exactStateProps
-    ) {
-        public FluidSetSpec {
-            fluidIds = List.copyOf(fluidIds == null ? List.of() : fluidIds);
-            fluidTags = List.copyOf(fluidTags == null ? List.of() : fluidTags);
-            exactStateProps = Map.copyOf(exactStateProps == null ? Map.of() : exactStateProps);
-        }
-    }
-
-    /** Pure-Java descriptor for {@code EntityTypePredicate} (single type, {@code #tag}, or type list). */
-    public record EntityTypeSpec(
-            List<String> entityTypes,
-            List<String> entityTypeTags
-    ) {
-        public EntityTypeSpec {
-            entityTypes = List.copyOf(entityTypes == null ? List.of() : entityTypes);
-            entityTypeTags = List.copyOf(entityTypeTags == null ? List.of() : entityTypeTags);
-        }
-    }
-
-    /**
-     * Pure-Java descriptor for {@code DistancePredicate} using primitive {@code double} fields
-     * ({@link Double#NaN} represents an unbounded side) with exact Vanilla MC 1.21.11 float-cast matching.
-     */
-    public record DistanceSpec(
-            double minX, double maxX,
-            double minY, double maxY,
-            double minZ, double maxZ,
-            double minHorizSq, double maxHorizSq,
-            double minAbsSq, double maxAbsSq
-    ) {
-        /** Exact parity with Vanilla {@code DistancePredicate.matches(double, double, double, double, double, double)}. */
-        public boolean matches(double ox, double oy, double oz, double ex, double ey, double ez) {
-            float dx = (float) (ox - ex);
-            float dy = (float) (oy - ey);
-            float dz = (float) (oz - ez);
-            double ax = Math.abs(dx);
-            if (!Double.isNaN(minX) && ax < minX) return false;
-            if (!Double.isNaN(maxX) && ax > maxX) return false;
-            double ay = Math.abs(dy);
-            if (!Double.isNaN(minY) && ay < minY) return false;
-            if (!Double.isNaN(maxY) && ay > maxY) return false;
-            double az = Math.abs(dz);
-            if (!Double.isNaN(minZ) && az < minZ) return false;
-            if (!Double.isNaN(maxZ) && az > maxZ) return false;
-            if (!Double.isNaN(minHorizSq) || !Double.isNaN(maxHorizSq)) {
-                double hSq = (double) (dx * dx + dz * dz);
-                if (!Double.isNaN(minHorizSq) && hSq < minHorizSq) return false;
-                if (!Double.isNaN(maxHorizSq) && hSq > maxHorizSq) return false;
-            }
-            if (!Double.isNaN(minAbsSq) || !Double.isNaN(maxAbsSq)) {
-                double aSq = (double) (dx * dx + dy * dy + dz * dz);
-                if (!Double.isNaN(minAbsSq) && aSq < minAbsSq) return false;
-                if (!Double.isNaN(maxAbsSq) && aSq > maxAbsSq) return false;
-            }
-            return true;
-        }
-    }
+    public static final int INPUT_FORWARD  = PredicateSpecs.INPUT_FORWARD;
+    public static final int INPUT_BACKWARD = PredicateSpecs.INPUT_BACKWARD;
+    public static final int INPUT_LEFT     = PredicateSpecs.INPUT_LEFT;
+    public static final int INPUT_RIGHT    = PredicateSpecs.INPUT_RIGHT;
+    public static final int INPUT_JUMP     = PredicateSpecs.INPUT_JUMP;
+    public static final int INPUT_SNEAK    = PredicateSpecs.INPUT_SNEAK;
+    public static final int INPUT_SPRINT   = PredicateSpecs.INPUT_SPRINT;
 
     private PredicateLowerer() {}
 
@@ -1639,41 +1528,15 @@ public final class PredicateLowerer {
     }
 
     public static int gameModeBit(String mode) {
-        return switch (mode) {
-            case "survival" -> GAMEMODE_SURVIVAL;
-            case "creative" -> GAMEMODE_CREATIVE;
-            case "adventure" -> GAMEMODE_ADVENTURE;
-            case "spectator" -> GAMEMODE_SPECTATOR;
-            default -> 0;
-        };
+        return PredicateSpecs.gameModeBit(mode);
     }
 
     public static int inputBitForName(String name) {
-        return switch (name) {
-            case "forward" -> INPUT_FORWARD;
-            case "backward" -> INPUT_BACKWARD;
-            case "left" -> INPUT_LEFT;
-            case "right" -> INPUT_RIGHT;
-            case "jump" -> INPUT_JUMP;
-            case "sneak" -> INPUT_SNEAK;
-            case "sprint" -> INPUT_SPRINT;
-            default -> 0;
-        };
+        return PredicateSpecs.inputBitForName(name);
     }
 
     public static int flagBitForName(String name) {
-        return switch (name) {
-            case "is_on_ground" -> FLAG_ON_GROUND;
-            case "is_on_fire" -> FLAG_ON_FIRE;
-            case "is_sneaking" -> FLAG_SNEAKING;
-            case "is_sprinting" -> FLAG_SPRINTING;
-            case "is_swimming" -> FLAG_SWIMMING;
-            case "is_flying" -> FLAG_FLYING;
-            case "is_baby" -> FLAG_BABY;
-            case "is_in_water" -> FLAG_IN_WATER;
-            case "is_fall_flying" -> FLAG_FALL_FLYING;
-            default -> 0;
-        };
+        return PredicateSpecs.flagBitForName(name);
     }
 
     private static String normalizeId(String raw) {
@@ -1733,351 +1596,10 @@ public final class PredicateLowerer {
      * ({@code Map<String, Object>}, {@code List<Object>}, {@code String}, {@code Boolean}, {@code Number}).
      */
     public static Object parseJsonOrSnbt(String input) {
-        JsonSnbtParser p = new JsonSnbtParser(input);
-        Object val = p.parseValue();
-        p.skipWs();
-        if (!p.eof()) {
-            throw new IllegalArgumentException("Trailing content at pos " + p.pos);
-        }
-        return val;
+        return JsonSnbtCodec.parseJsonOrSnbt(input);
     }
 
-    private static final class JsonSnbtParser {
-        private static final int MAX_DEPTH = 512;
-        private final String s;
-        private final int len;
-        int pos;
-        private int depth;
-
-        JsonSnbtParser(String s) {
-            this.s = Objects.requireNonNull(s, "input");
-            this.len = s.length();
-            this.pos = 0;
-        }
-
-        boolean eof() { return pos >= len; }
-        char peek() { return s.charAt(pos); }
-
-        void skipWs() {
-            while (pos < len) {
-                char c = s.charAt(pos);
-                if (Character.isWhitespace(c) || c == '\uFEFF') {
-                    pos++;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        Object parseValue() {
-            skipWs();
-            if (eof()) throw new IllegalArgumentException("Unexpected EOF");
-            char c = peek();
-            if (c == '{') return parseObject();
-            if (c == '[') return parseArray();
-            if (c == '"' || c == '\'') return parseQuotedString();
-            return parseLiteralOrNumber();
-        }
-
-        Map<String, Object> parseObject() {
-            if (++depth > MAX_DEPTH) {
-                throw new IllegalArgumentException("JSON/SNBT nesting depth exceeds " + MAX_DEPTH);
-            }
-            try {
-                expect('{');
-                Map<String, Object> map = new LinkedHashMap<>();
-                skipWs();
-                if (!eof() && peek() == '}') {
-                    pos++;
-                    return map;
-                }
-                while (true) {
-                    skipWs();
-                    if (eof()) throw new IllegalArgumentException("Unterminated object at pos " + pos);
-                    String key = (peek() == '"' || peek() == '\'') ? parseQuotedString() : parseUnquotedKey();
-                    skipWs();
-                    expect(':');
-                    Object val = parseValue();
-                    map.put(key, val);
-                    skipWs();
-                    if (!eof() && peek() == ',') {
-                        pos++;
-                        skipWs();
-                        if (!eof() && peek() == '}') {
-                            pos++;
-                            break;
-                        }
-                    } else {
-                        expect('}');
-                        break;
-                    }
-                }
-                return map;
-            } finally {
-                depth--;
-            }
-        }
-
-        List<Object> parseArray() {
-            if (++depth > MAX_DEPTH) {
-                throw new IllegalArgumentException("JSON/SNBT nesting depth exceeds " + MAX_DEPTH);
-            }
-            try {
-                expect('[');
-                skipWs();
-                // Skip SNBT typed array prefix `[B;`, `[I;`, `[L;`
-                if (pos + 1 < len && s.charAt(pos + 1) == ';'
-                        && (peek() == 'B' || peek() == 'I' || peek() == 'L')) {
-                    pos += 2;
-                    skipWs();
-                }
-                List<Object> list = new ArrayList<>();
-                if (!eof() && peek() == ']') {
-                    pos++;
-                    return list;
-                }
-                while (true) {
-                    skipWs();
-                    if (eof()) throw new IllegalArgumentException("Unterminated array at pos " + pos);
-                    list.add(parseValue());
-                    skipWs();
-                    if (!eof() && peek() == ',') {
-                        pos++;
-                        skipWs();
-                        if (!eof() && peek() == ']') {
-                            pos++;
-                            break;
-                        }
-                    } else {
-                        expect(']');
-                        break;
-                    }
-                }
-                return list;
-            } finally {
-                depth--;
-            }
-        }
-
-        String parseQuotedString() {
-            char quote = s.charAt(pos++);
-            StringBuilder sb = new StringBuilder();
-            while (pos < len) {
-                char c = s.charAt(pos++);
-                if (c == quote) return sb.toString();
-                if (c == '\\' && pos < len) {
-                    char esc = s.charAt(pos++);
-                    switch (esc) {
-                        case '"', '\'', '\\', '/' -> sb.append(esc);
-                        case 'n' -> sb.append('\n');
-                        case 'r' -> sb.append('\r');
-                        case 't' -> sb.append('\t');
-                        case 'b' -> sb.append('\b');
-                        case 'f' -> sb.append('\f');
-                        case 'u' -> {
-                            if (pos + 4 > len) throw new IllegalArgumentException("Bad unicode escape");
-                            int code = Integer.parseInt(s.substring(pos, pos + 4), 16);
-                            pos += 4;
-                            sb.append((char) code);
-                        }
-                        default -> sb.append(esc);
-                    }
-                } else {
-                    sb.append(c);
-                }
-            }
-            throw new IllegalArgumentException("Unterminated string");
-        }
-
-        String parseUnquotedKey() {
-            int start = pos;
-            while (pos < len) {
-                char c = s.charAt(pos);
-                if (c == ':' || c == '}' || c == ',' || Character.isWhitespace(c)) break;
-                pos++;
-            }
-            if (pos == start) throw new IllegalArgumentException("Empty key at pos " + pos);
-            return s.substring(start, pos);
-        }
-
-        Object parseLiteralOrNumber() {
-            int start = pos;
-            while (pos < len) {
-                char c = s.charAt(pos);
-                if (c == ',' || c == '}' || c == ']' || Character.isWhitespace(c)) break;
-                pos++;
-            }
-            String tok = s.substring(start, pos);
-            if (tok.isEmpty()) throw new IllegalArgumentException("Empty token at pos " + start);
-            if ("true".equals(tok)) return Boolean.TRUE;
-            if ("false".equals(tok)) return Boolean.FALSE;
-            if ("null".equals(tok)) return null;
-            // Modern MC 1.21.5+ SNBT builtin operations (e.g. `bool(1)`, `uuid(...)`) cannot be losslessly
-            // represented as JSON strings -> fail fast so lowerInline preserves exact raw SNBT!
-            if (tok.indexOf('(') >= 0 || tok.indexOf(')') >= 0) {
-                throw new IllegalArgumentException("Unsupported SNBT operation token: " + tok);
-            }
-            Number num = tryParseSnbtNumber(tok);
-            if (num != null) {
-                return num;
-            }
-            // Reject numeric-looking tokens (e.g., 0x... / 0b... / unsigned suffixes / malformed numbers)
-            // rather than silently corrupting them into JSON strings!
-            if (looksLikeSnbtNumber(tok)) {
-                throw new IllegalArgumentException("Unlossless SNBT numeric literal: " + tok);
-            }
-            return tok;
-        }
-
-        private static boolean looksLikeSnbtNumber(String tok) {
-            int i = 0;
-            if (i < tok.length() && (tok.charAt(i) == '+' || tok.charAt(i) == '-')) i++;
-            if (i >= tok.length()) return false;
-            char c = tok.charAt(i);
-            return (c >= '0' && c <= '9') || c == '.';
-        }
-
-        private static Number tryParseSnbtNumber(String tok) {
-            if (tok.isEmpty()) return null;
-            boolean neg = false;
-            int i = 0;
-            char c0 = tok.charAt(0);
-            if (c0 == '-') { neg = true; i = 1; }
-            else if (c0 == '+') { i = 1; }
-            if (i >= tok.length()) return null;
-
-            String body = tok.substring(i);
-            // Modern MC 1.21.5+ hex (`0x...`) and binary (`0b...`) integer literals (with optional `_` & `b/s/i/l` suffix)
-            if (body.length() >= 3 && body.charAt(0) == '0'
-                    && (body.charAt(1) == 'x' || body.charAt(1) == 'X' || body.charAt(1) == 'b' || body.charAt(1) == 'B')) {
-                int radix = (body.charAt(1) == 'x' || body.charAt(1) == 'X') ? 16 : 2;
-                String rest = body.substring(2);
-                char suffix = 0;
-                char last = rest.charAt(rest.length() - 1);
-                if (radix == 2 && (last == 'b' || last == 'B' || last == 's' || last == 'S' || last == 'i' || last == 'I' || last == 'l' || last == 'L')) {
-                    suffix = Character.toLowerCase(last);
-                    rest = rest.substring(0, rest.length() - 1);
-                } else if (radix == 16 && (last == 's' || last == 'S' || last == 'i' || last == 'I' || last == 'l' || last == 'L')) {
-                    suffix = Character.toLowerCase(last);
-                    rest = rest.substring(0, rest.length() - 1);
-                }
-                // Reject signedness prefixes (`u`/`s` like `0xFFub`) -> fallback preserves raw SNBT!
-                if (rest.isEmpty() || rest.startsWith("_") || rest.endsWith("_")) return null;
-                String clean = rest.replace("_", "");
-                if (clean.isEmpty()) return null;
-                try {
-                    long parsed = Long.parseLong(neg ? "-" + clean : clean, radix);
-                    return coerceIntSuffix(parsed, suffix);
-                } catch (NumberFormatException ignored) {
-                    return null;
-                }
-            }
-
-            // Decimal integer or floating-point literal (with optional `_` separators and `b/s/i/l/f/d` suffix)
-            char last = body.charAt(body.length() - 1);
-            char suffix = 0;
-            String numPart = body;
-            if (body.length() >= 2 && (last == 'b' || last == 'B' || last == 's' || last == 'S'
-                    || last == 'i' || last == 'I' || last == 'l' || last == 'L'
-                    || last == 'f' || last == 'F' || last == 'd' || last == 'D')) {
-                suffix = Character.toLowerCase(last);
-                numPart = body.substring(0, body.length() - 1);
-            }
-            if (numPart.isEmpty() || numPart.startsWith("_") || numPart.endsWith("_")) return null;
-            String clean = numPart.replace("_", "");
-            if (clean.isEmpty()) return null;
-            String signed = neg ? "-" + clean : clean;
-            try {
-                if (suffix == 'f') return Float.parseFloat(signed);
-                if (suffix == 'd') return Double.parseDouble(signed);
-                if (suffix == 0 && (clean.indexOf('.') >= 0 || clean.indexOf('e') >= 0 || clean.indexOf('E') >= 0)) {
-                    return Double.parseDouble(signed);
-                }
-                long parsed = Long.parseLong(signed);
-                return coerceIntSuffix(parsed, suffix);
-            } catch (NumberFormatException ignored) {
-                return null;
-            }
-        }
-
-        private static Number coerceIntSuffix(long val, char suffix) {
-            return switch (suffix) {
-                case 'b' -> (val >= Byte.MIN_VALUE && val <= Byte.MAX_VALUE) ? (byte) val : null;
-                case 's' -> (val >= Short.MIN_VALUE && val <= Short.MAX_VALUE) ? (short) val : null;
-                case 'i' -> (val >= Integer.MIN_VALUE && val <= Integer.MAX_VALUE) ? (int) val : null;
-                default -> val;
-            };
-        }
-
-        void expect(char expected) {
-            if (pos >= len || s.charAt(pos) != expected) {
-                throw new IllegalArgumentException("Expected '" + expected + "' at pos " + pos);
-            }
-            pos++;
-        }
-    }
-
-    /** Serializes a canonical Java JSON tree back into compact RFC-8259 JSON for per-leaf Vanilla fallback. */
     public static String toJsonString(Object node) {
-        StringBuilder sb = new StringBuilder();
-        writeJson(sb, node);
-        return sb.toString();
-    }
-
-    @SuppressWarnings("unchecked")
-    private static void writeJson(StringBuilder sb, Object node) {
-        if (node == null) {
-            sb.append("null");
-        } else if (node instanceof Boolean b) {
-            sb.append(b ? "true" : "false");
-        } else if (node instanceof Number n) {
-            sb.append(n);
-        } else if (node instanceof String s) {
-            writeJsonString(sb, s);
-        } else if (node instanceof Map<?, ?> m) {
-            sb.append('{');
-            boolean first = true;
-            for (var e : ((Map<String, Object>) m).entrySet()) {
-                if (!first) sb.append(',');
-                first = false;
-                writeJsonString(sb, e.getKey());
-                sb.append(':');
-                writeJson(sb, e.getValue());
-            }
-            sb.append('}');
-        } else if (node instanceof List<?> list) {
-            sb.append('[');
-            for (int i = 0; i < list.size(); i++) {
-                if (i > 0) sb.append(',');
-                writeJson(sb, list.get(i));
-            }
-            sb.append(']');
-        } else {
-            writeJsonString(sb, String.valueOf(node));
-        }
-    }
-
-    private static void writeJsonString(StringBuilder sb, String s) {
-        sb.append('"');
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            switch (c) {
-                case '"' -> sb.append("\\\"");
-                case '\\' -> sb.append("\\\\");
-                case '\n' -> sb.append("\\n");
-                case '\r' -> sb.append("\\r");
-                case '\t' -> sb.append("\\t");
-                case '\b' -> sb.append("\\b");
-                case '\f' -> sb.append("\\f");
-                default -> {
-                    if (c < 0x20) {
-                        sb.append(String.format("\\u%04x", (int) c));
-                    } else {
-                        sb.append(c);
-                    }
-                }
-            }
-        }
-        sb.append('"');
+        return JsonSnbtCodec.toJsonString(node);
     }
 }

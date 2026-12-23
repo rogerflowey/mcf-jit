@@ -12,7 +12,6 @@ import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.interp.MockWorld;
 import com.mcfjit.ir.interp.VanillaReferenceInterpreter;
 import com.mcfjit.ir.model.*;
-import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.FloatArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
@@ -103,8 +102,8 @@ final class Wave3FrontendP1RegressionTest {
 
     @Test
     void p1_04_lootContextPredicatesPreserveOriginDependencyOnEmptyLocationAndAlwaysTrueDistance() {
-        var lootOpts = new JsonPredicateLowerer.Options(null, Map.of(), PredicateLowerer.ContextMode.LOOT_CONTEXT, null);
-        var cmdOpts = new JsonPredicateLowerer.Options(null, Map.of(), PredicateLowerer.ContextMode.COMMAND, null);
+        var lootOpts = new JsonPredicateLowerer.Options(null, Map.of(), PredicateSpecs.ContextMode.LOOT_CONTEXT, null);
+        var cmdOpts = new JsonPredicateLowerer.Options(null, Map.of(), PredicateSpecs.ContextMode.COMMAND, null);
 
         List<String> originRequiringJson = List.of(
                 "{\"condition\":\"minecraft:location_check\"}",

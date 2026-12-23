@@ -7,7 +7,7 @@ import com.mcfjit.frontend.VanillaCommandPayload;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
 import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
-import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
+import com.mcfjit.jit.macro.Tier4FusedMacroLine;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
@@ -2157,7 +2157,7 @@ public final class CommandDispatchRuntimeOps {
 
     /**
      * Executes the already-parsed {@link ContextChain}s returned by
-     * {@link com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction#instantiateAndLearnFromRawArgs}
+     * {@link com.mcfjit.jit.macro.Tier4FusedMacroFunction#instantiateAndLearnFromRawArgs}
      * directly via Battle C2 direct-leaf + shared {@link ExecutionContext}, avoiding duplicate
      * warmup parsing and eliminating throwaway per-line {@link Tier4FusedMacroLine} compilations.
      */

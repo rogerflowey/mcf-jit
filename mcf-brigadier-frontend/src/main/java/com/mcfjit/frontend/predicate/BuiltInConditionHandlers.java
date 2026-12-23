@@ -16,7 +16,7 @@ import com.mcfjit.ir.model.ScoreRange;
 import com.mcfjit.ir.model.ScoreSlot;
 import com.mcfjit.ir.model.StateLoc;
 import com.mcfjit.ir.model.ValueType;
-import com.mcfjit.ir.parser.PredicateLowerer;
+import com.mcfjit.ir.model.PredicateSpecs;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -191,7 +191,7 @@ final class BuiltInConditionHandlers {
         if (chanceEl == null || chanceEl.isJsonNull()) {
             return ctx.fallbackCondition(obj);
         }
-        if (ctx.mode() == PredicateLowerer.ContextMode.LOOT_CONTEXT) {
+        if (ctx.mode() == PredicateSpecs.ContextMode.LOOT_CONTEXT) {
             ctx.markUsesRng();
             return ctx.fallbackCondition(obj);
         }
@@ -217,7 +217,7 @@ final class BuiltInConditionHandlers {
         }
         if (!"this".equals(target)) {
             ctx.markUsesNonThisEntity();
-            if (ctx.mode() == PredicateLowerer.ContextMode.COMMAND) {
+            if (ctx.mode() == PredicateSpecs.ContextMode.COMMAND) {
                 ctx.markNativeLeaf();
                 return Expr.FALSE;
             }
@@ -308,7 +308,7 @@ final class BuiltInConditionHandlers {
         JsonElement predEl = obj.get("predicate");
         if (predEl == null || predEl.isJsonNull()) {
             ctx.markNativeLeaf();
-            return ctx.mode() == PredicateLowerer.ContextMode.LOOT_CONTEXT ? lootOriginGuard() : Expr.TRUE;
+            return ctx.mode() == PredicateSpecs.ContextMode.LOOT_CONTEXT ? lootOriginGuard() : Expr.TRUE;
         }
         if (!predEl.isJsonObject()) {
             return ctx.fallbackCondition(obj);
@@ -316,7 +316,7 @@ final class BuiltInConditionHandlers {
         JsonObject predObj = predEl.getAsJsonObject();
         if (predObj.isEmpty()) {
             ctx.markNativeLeaf();
-            return ctx.mode() == PredicateLowerer.ContextMode.LOOT_CONTEXT ? lootOriginGuard() : Expr.TRUE;
+            return ctx.mode() == PredicateSpecs.ContextMode.LOOT_CONTEXT ? lootOriginGuard() : Expr.TRUE;
         }
 
         Expr lx = offsetCoord(StateLoc.CTX_X, ox);
@@ -328,7 +328,7 @@ final class BuiltInConditionHandlers {
         Expr nativeExpr = lowerLocationPredicate(predObj, callerLevel, true, lx, ly, lz, residualLoc, ctx);
 
         if (residualLoc.isEmpty()) {
-            if (ctx.mode() == PredicateLowerer.ContextMode.LOOT_CONTEXT
+            if (ctx.mode() == PredicateSpecs.ContextMode.LOOT_CONTEXT
                     && !nativeExpr.equals(Expr.FALSE)
                     && !exprReferencesOrigin(nativeExpr)) {
                 return Expr.and(lootOriginGuard(), nativeExpr);
@@ -557,7 +557,7 @@ final class BuiltInConditionHandlers {
             BlockMatcher bm = new BlockMatcher(ResourceId.parse(blockTags.get(0)), true, exactStateProps);
             return new Expr.Query(OpRegistry.BLOCK_MATCHES, List.of(lx, ly, lz, Expr.Const.ofObj(bm)));
         }
-        PredicateLowerer.BlockSetSpec spec = new PredicateLowerer.BlockSetSpec(blockIds, blockTags, exactStateProps);
+        PredicateSpecs.BlockSetSpec spec = new PredicateSpecs.BlockSetSpec(blockIds, blockTags, exactStateProps);
         return new Expr.Query(OpRegistry.PRED_BLOCK_MATCHES, List.of(levelExpr, lx, ly, lz, Expr.Const.ofObj(spec)));
     }
 
@@ -598,7 +598,7 @@ final class BuiltInConditionHandlers {
         if (explicitEmptyFluids && fluidIds.isEmpty() && fluidTags.isEmpty()) {
             return Expr.FALSE;
         }
-        PredicateLowerer.FluidSetSpec spec = new PredicateLowerer.FluidSetSpec(fluidIds, fluidTags, exactStateProps);
+        PredicateSpecs.FluidSetSpec spec = new PredicateSpecs.FluidSetSpec(fluidIds, fluidTags, exactStateProps);
         return new Expr.Query(OpRegistry.PRED_FLUID_MATCHES, List.of(levelExpr, lx, ly, lz, Expr.Const.ofObj(spec)));
     }
 
@@ -631,7 +631,7 @@ final class BuiltInConditionHandlers {
         }
         if (!"this".equals(target)) {
             ctx.markUsesNonThisEntity();
-            if (ctx.mode() == PredicateLowerer.ContextMode.COMMAND) {
+            if (ctx.mode() == PredicateSpecs.ContextMode.COMMAND) {
                 ctx.markNativeLeaf();
                 return Expr.FALSE;
             }
@@ -678,7 +678,7 @@ final class BuiltInConditionHandlers {
                             else types.add(s);
                         }
                         acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_TYPE,
-                                List.of(Expr.Const.ofObj(new PredicateLowerer.EntityTypeSpec(types, tags)))));
+                                List.of(Expr.Const.ofObj(new PredicateSpecs.EntityTypeSpec(types, tags)))));
                         ctx.markNativeLeaf();
                     }
                 }
@@ -691,7 +691,7 @@ final class BuiltInConditionHandlers {
                     int expMask = 0;
                     JsonObject residualFlags = null;
                     for (var fe : val.getAsJsonObject().entrySet()) {
-                        int bit = PredicateLowerer.flagBitForName(fe.getKey());
+                        int bit = PredicateSpecs.flagBitForName(fe.getKey());
                         Boolean want = asBoolOrNull(fe.getValue());
                         if (bit != 0 && want != null) {
                             reqMask |= bit;
@@ -731,7 +731,7 @@ final class BuiltInConditionHandlers {
                         acc = Expr.FALSE;
                         ctx.markNativeLeaf();
                     } else if (dpr.alwaysTrue) {
-                        if (ctx.mode() == PredicateLowerer.ContextMode.LOOT_CONTEXT) {
+                        if (ctx.mode() == PredicateSpecs.ContextMode.LOOT_CONTEXT) {
                             acc = Expr.and(acc, lootOriginGuard());
                         }
                         ctx.markNativeLeaf();
@@ -771,7 +771,7 @@ final class BuiltInConditionHandlers {
                     String tsType = asStringOrNull(tsObj.get("type"));
                     if (tsType != null && "minecraft:player".equals(LoweringContext.normalizeId(tsType))) {
                         JsonObject residualTs = null;
-                        int gmMask = PredicateLowerer.GAMEMODE_ALL;
+                        int gmMask = PredicateSpecs.GAMEMODE_ALL;
                         boolean hasGm = false;
                         boolean gmValid = true;
                         int inputReqMask = 0;
@@ -799,7 +799,7 @@ final class BuiltInConditionHandlers {
                                     JsonObject inObj = tse.getValue().getAsJsonObject();
                                     JsonObject residualInput = null;
                                     for (var ie : inObj.entrySet()) {
-                                        int bit = PredicateLowerer.inputBitForName(ie.getKey());
+                                        int bit = PredicateSpecs.inputBitForName(ie.getKey());
                                         Boolean want = asBoolOrNull(ie.getValue());
                                         if (bit != 0 && want != null) {
                                             inputReqMask |= bit;
@@ -971,7 +971,7 @@ final class BuiltInConditionHandlers {
         if (!LoweringContext.hasOnlyAllowedKeys(obj, KEYS_DAMAGE_SRC)) {
             return ctx.fallbackCondition(obj);
         }
-        if (ctx.mode() == PredicateLowerer.ContextMode.COMMAND) {
+        if (ctx.mode() == PredicateSpecs.ContextMode.COMMAND) {
             ctx.markNativeLeaf();
             return Expr.FALSE;
         }
@@ -982,7 +982,7 @@ final class BuiltInConditionHandlers {
         if (!LoweringContext.hasOnlyAllowedKeys(obj, KEYS_KILLED_BY)) {
             return ctx.fallbackCondition(obj);
         }
-        if (ctx.mode() == PredicateLowerer.ContextMode.COMMAND) {
+        if (ctx.mode() == PredicateSpecs.ContextMode.COMMAND) {
             ctx.markNativeLeaf();
             return Expr.FALSE;
         }
@@ -1134,7 +1134,7 @@ final class BuiltInConditionHandlers {
                 holder = ScoreHolder.SELF;
             } else {
                 ctx.markUsesNonThisEntity();
-                if (ctx.mode() == PredicateLowerer.ContextMode.COMMAND) return Expr.ZERO_INT;
+                if (ctx.mode() == PredicateSpecs.ContextMode.COMMAND) return Expr.ZERO_INT;
                 return null;
             }
         } else if (targetEl != null && targetEl.isJsonObject()) {
@@ -1155,7 +1155,7 @@ final class BuiltInConditionHandlers {
                     holder = ScoreHolder.SELF;
                 } else {
                     ctx.markUsesNonThisEntity();
-                    if (ctx.mode() == PredicateLowerer.ContextMode.COMMAND) return Expr.ZERO_INT;
+                    if (ctx.mode() == PredicateSpecs.ContextMode.COMMAND) return Expr.ZERO_INT;
                     return null;
                 }
             } else {
@@ -1238,7 +1238,7 @@ final class BuiltInConditionHandlers {
         return acc;
     }
 
-    private record DistanceParseResult(PredicateLowerer.DistanceSpec spec, boolean alwaysTrue, boolean alwaysFalse) {}
+    private record DistanceParseResult(PredicateSpecs.DistanceSpec spec, boolean alwaysTrue, boolean alwaysFalse) {}
 
     private static DistanceParseResult parseDistanceSpec(JsonElement val) {
         if (val == null || !val.isJsonObject()) return null;
@@ -1284,7 +1284,7 @@ final class BuiltInConditionHandlers {
             return new DistanceParseResult(null, true, false);
         }
         return new DistanceParseResult(
-                new PredicateLowerer.DistanceSpec(minX, maxX, minY, maxY, minZ, maxZ, minHSq, maxHSq, minASq, maxASq),
+                new PredicateSpecs.DistanceSpec(minX, maxX, minY, maxY, minZ, maxZ, minHSq, maxHSq, minASq, maxASq),
                 false, false);
     }
 
@@ -1334,7 +1334,7 @@ final class BuiltInConditionHandlers {
     private static Integer parseGameModeMask(JsonElement val) {
         String single = asStringOrNull(val);
         if (single != null) {
-            int bit = PredicateLowerer.gameModeBit(single);
+            int bit = PredicateSpecs.gameModeBit(single);
             return bit == 0 ? null : bit;
         }
         if (val != null && val.isJsonArray()) {
@@ -1342,7 +1342,7 @@ final class BuiltInConditionHandlers {
             for (JsonElement item : val.getAsJsonArray()) {
                 String s = asStringOrNull(item);
                 if (s == null) return null;
-                int bit = PredicateLowerer.gameModeBit(s);
+                int bit = PredicateSpecs.gameModeBit(s);
                 if (bit == 0) return null;
                 mask |= bit;
             }

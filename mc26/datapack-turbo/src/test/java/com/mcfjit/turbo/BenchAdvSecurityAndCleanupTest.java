@@ -82,6 +82,7 @@ class BenchAdvSecurityAndCleanupTest {
     void p1_48_benchAdvRequiresOwnerLevel4AndOptInJvmProperty() {
         CommandDispatcher<CommandSourceStack> dispatcher = new CommandDispatcher<>();
         DatapackTurboCommand.register(dispatcher);
+        DatapackTurboHarnessMod.registerBenchCommand(dispatcher);
 
         CommandNode<CommandSourceStack> root = dispatcher.getRoot().getChild("dpturbo");
         assertNotNull(root);

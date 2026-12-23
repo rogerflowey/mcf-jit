@@ -8,6 +8,7 @@ import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
@@ -52,7 +53,7 @@ class PredicateBytecodeTest {
 
     @Test
     void standalonePredicateCompilerMatchesReferenceSemanticsAcrossAllConditionTypes() throws Throwable {
-        PredicateBytecodeCompiler compiler = new PredicateBytecodeCompiler(RuntimeAbiSpec.forMock());
+        PredicateBytecodeCompiler compiler = new PredicateBytecodeCompiler(MockRuntimeOps.abiSpec());
 
         MockWorld world = new MockWorld();
         world.setDayTime(24000L + 6000L); // modulo 24000 -> 6000 (noon)
@@ -164,7 +165,7 @@ class PredicateBytecodeTest {
 
     @Test
     void shortCircuitEvaluationAndPerLeafFallbackSkipExpensiveAndRngBranches() throws Throwable {
-        PredicateBytecodeCompiler compiler = new PredicateBytecodeCompiler(RuntimeAbiSpec.forMock());
+        PredicateBytecodeCompiler compiler = new PredicateBytecodeCompiler(MockRuntimeOps.abiSpec());
         MockWorld world = new MockWorld();
         world.setRaining(false);
         world.setRngSeed(12345L);
@@ -238,7 +239,7 @@ class PredicateBytecodeTest {
                 .build();
 
         ResourceId fnId = ResourceId.parse("demo:run_all");
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
@@ -272,7 +273,7 @@ class PredicateBytecodeTest {
 
     @Test
     void compiledPlayerInputPredicateMatchesSneakSprintJumpAndRejectsNonPlayers() throws Throwable {
-        PredicateBytecodeCompiler compiler = new PredicateBytecodeCompiler(RuntimeAbiSpec.forMock());
+        PredicateBytecodeCompiler compiler = new PredicateBytecodeCompiler(MockRuntimeOps.abiSpec());
         MockWorld world = new MockWorld();
         MockEntity player = world.spawnEntity("minecraft:player", "Hero", 0, 64, 0);
         MockEntity zombie = world.spawnEntity("minecraft:zombie", "Zed", 0, 64, 0);
@@ -288,11 +289,11 @@ class PredicateBytecodeTest {
         assertFalse(evalStandalone(compiler, "sneak_off", sneakExpr, world, player, 0, 64, 0, "minecraft:overworld"));
 
         // Sneaking -> true
-        player.setClientInputMask(PredicateLowerer.INPUT_SNEAK);
+        player.setClientInputMask(PredicateSpecs.INPUT_SNEAK);
         assertTrue(evalStandalone(compiler, "sneak_on", sneakExpr, world, player, 0, 64, 0, "minecraft:overworld"));
 
         // Non-player entity -> always false even if mask bits set
-        zombie.setClientInputMask(PredicateLowerer.INPUT_SNEAK);
+        zombie.setClientInputMask(PredicateSpecs.INPUT_SNEAK);
         assertFalse(evalStandalone(compiler, "sneak_zombie", sneakExpr, world, zombie, 0, 64, 0, "minecraft:overworld"));
         assertFalse(evalStandalone(compiler, "sneak_null", sneakExpr, world, null, 0, 64, 0, "minecraft:overworld"));
 
@@ -302,15 +303,15 @@ class PredicateBytecodeTest {
                   "type_specific":{"type":"minecraft:player","input":{"sneak":false,"sprint":true,"jump":true}}
                 }}
                 """).expr();
-        player.setClientInputMask(PredicateLowerer.INPUT_SPRINT | PredicateLowerer.INPUT_JUMP);
+        player.setClientInputMask(PredicateSpecs.INPUT_SPRINT | PredicateSpecs.INPUT_JUMP);
         assertTrue(evalStandalone(compiler, "multi_ok", multiExpr, world, player, 0, 64, 0, "minecraft:overworld"));
-        player.setClientInputMask(PredicateLowerer.INPUT_SPRINT | PredicateLowerer.INPUT_JUMP | PredicateLowerer.INPUT_SNEAK);
+        player.setClientInputMask(PredicateSpecs.INPUT_SPRINT | PredicateSpecs.INPUT_JUMP | PredicateSpecs.INPUT_SNEAK);
         assertFalse(evalStandalone(compiler, "multi_sneak_fails", multiExpr, world, player, 0, 64, 0, "minecraft:overworld"));
     }
 
     @Test
     void predicateCacheSlotEmittedIntoConstPoolForInlineAndNamedPredicates() {
-        PredicateBytecodeCompiler predCompiler = new PredicateBytecodeCompiler(RuntimeAbiSpec.forMock());
+        PredicateBytecodeCompiler predCompiler = new PredicateBytecodeCompiler(MockRuntimeOps.abiSpec());
         Expr inlineExpr = new Expr.Query(OpRegistry.PREDICATE_EVAL_INLINE,
                 java.util.List.of(Expr.Const.ofString("{\"condition\":\"mod:custom_leaf\"}")));
         var loadedInline = predCompiler.compileAndLoad("inline_slot_test", inlineExpr);

@@ -51,7 +51,7 @@ class PerfAndScalingCodegenTest {
 
     @Test
     void packedSlotLoadEmitsSingleLookupAndMatchesVanillaForPresentZeroNonZeroAndAbsent() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
         assertDoesNotThrow(() -> abi.verifyImplementation(MockRuntimeOps.class),
                 "MockRuntimeOps must satisfy full RuntimeBridgeContract including getNamedScorePacked");
 
@@ -173,7 +173,7 @@ class PerfAndScalingCodegenTest {
 
     @Test
     void outlinedFunctionWith320DistinctCtxSaveScopesKeepsPerRegionPrologueTiny() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
         int numScopes = 320;
         ScoreSlot sumSlot = new ScoreSlot(new ScoreHolder.Named("#sum"), "s", true);
         PromotedSlot ps = new PromotedSlot(0, sumSlot, "#sum", "s");
@@ -287,7 +287,7 @@ class PerfAndScalingCodegenTest {
 
     @Test
     void outlinedFunctionKeepsHotInnerLoopAtomicAndEmitsZeroPrimitiveBoxing() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
         ScoreSlot outInt = new ScoreSlot(new ScoreHolder.Named("#out_int"), "s", true);
         ScoreSlot outDbl = new ScoreSlot(new ScoreHolder.Named("#out_dbl"), "s", true);
         ScoreSlot outFlt = new ScoreSlot(new ScoreHolder.Named("#out_flt"), "s", true);
@@ -475,7 +475,7 @@ class PerfAndScalingCodegenTest {
 
     @Test
     void functionWith5000DistinctStringsUsesDirectLdcAndZeroBootstrapMethods() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
         int count = 5200;
         List<IrOp> ops = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
@@ -520,7 +520,7 @@ class PerfAndScalingCodegenTest {
 
     @Test
     void functionWith5000DistinctConstPoolEntriesUsesSingleBootstrapMethodAndExecutesCleanly() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
         int count = 5200;
         // 5,200 distinct OPAQUE_ACTION instructions -> 5,200 distinct CommandCacheSlot ConstPool entries!
         List<IrOp> ops = new ArrayList<>(count);
@@ -586,7 +586,7 @@ class PerfAndScalingCodegenTest {
         ResourceId callerId = ResourceId.parse("perf:caller_40");
         ResourceId leafId = ResourceId.parse("perf:leaf");
 
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 new IrPassPipeline(IrPassPipeline.Options.allEnabled().withFunctionInline(false)),
                 true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             engine.compileNow(leafId);
@@ -653,7 +653,7 @@ class PerfAndScalingCodegenTest {
 
         IrPack pack = b.build();
         ResourceId dispatchId = ResourceId.parse("perf:main_dispatch");
-        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.structuralOnly(),
                 true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             engine.compileNow(dispatchId);
@@ -688,7 +688,7 @@ class PerfAndScalingCodegenTest {
 
     @Test
     void partitionLoopBodyScalesLinearlyOn2000OpLoopWithLocalDefsAndUses() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
         int nOps = 2000;
         ScoreSlot counter = new ScoreSlot(new ScoreHolder.Named("#i"), "s", true);
         ScoreSlot acc = new ScoreSlot(new ScoreHolder.Named("#acc"), "s", true);

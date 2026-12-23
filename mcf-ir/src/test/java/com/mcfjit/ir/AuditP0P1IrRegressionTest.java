@@ -723,14 +723,14 @@ final class AuditP0P1IrRegressionTest {
         //    & honors AUTHORITATIVE_SNAPSHOT_KEY & saturates rounding!
         var skyRes = PredicateLowerer.lowerInline(
                 "{\"condition\":\"minecraft:location_check\",\"predicate\":{\"can_see_sky\":false}}",
-                null, Map.of(), PredicateLowerer.ContextMode.COMMAND);
+                null, Map.of(), PredicateSpecs.ContextMode.COMMAND);
         assertFalse(exprContainsQuery(skyRes.expr(), OpRegistry.POS_LOADED_IN_BOUNDS));
         assertTrue(exprContainsQuery(skyRes.expr(), OpRegistry.PRED_CAN_SEE_SKY));
 
         Map<String, ObjectiveKind> auth = Map.of(IrPack.AUTHORITATIVE_SNAPSHOT_KEY, ObjectiveKind.DUMMY);
         var authScore = PredicateLowerer.lowerInline(
                 "{\"condition\":\"minecraft:entity_scores\",\"entity\":\"this\",\"scores\":{\"unknown_obj\":3000000000}}",
-                null, auth, PredicateLowerer.ContextMode.COMMAND);
+                null, auth, PredicateSpecs.ContextMode.COMMAND);
         assertTrue(authScore.expr().toString().contains("isDummy=false"),
                 "Authoritative snapshot must mark unknown objective non-dummy");
         assertTrue(authScore.expr().toString().contains(String.valueOf(Integer.MAX_VALUE)),

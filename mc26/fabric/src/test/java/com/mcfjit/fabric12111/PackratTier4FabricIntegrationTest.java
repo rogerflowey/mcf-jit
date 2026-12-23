@@ -7,8 +7,8 @@ import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
 import com.mcfjit.frontend.packrat.PackratEngineConfig;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroRuntimeHelper;
 import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
-import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
-import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
+import com.mcfjit.jit.macro.Tier4FusedMacroFunction;
+import com.mcfjit.jit.macro.Tier4FusedMacroLine;
 import com.mcfjit.frontend.packrat.macro.ExecutionTier;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.ObjectiveKind;
@@ -2099,7 +2099,7 @@ class PackratTier4FabricIntegrationTest {
             assertNotNull(locLifted);
             assertTrue(locLifted.fullyNative());
             assertTrue(containsOpMc26(locLifted.irFunction().body(), com.mcfjit.ir.model.OpRegistry.RESOLVE_ENTITY_NAME));
-            var locSpec = com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.LineSpec.identity(
+            var locSpec = com.mcfjit.jit.macro.FusedMacroGuardCompiler.LineSpec.identity(
                     StringTemplateParser.parse(locLine), locLifted.optimizeGuardPlan(locExtracted.guardPlan()));
             var locArt = mgr.compileTier4SingleClassArtifact(List.of(locSpec), locLifted.irFunction(), unpacker, engine.maxRedirectDepth());
             assertNotNull(locArt);
@@ -2113,7 +2113,7 @@ class PackratTier4FabricIntegrationTest {
             assertTrue(boneLifted.fullyNative());
             assertTrue(containsOpMc26(boneLifted.irFunction().body(), com.mcfjit.ir.model.OpRegistry.RESOLVE_ENTITY_NAME));
             assertFalse(containsOpMc26(boneLifted.irFunction().body(), com.mcfjit.ir.model.OpRegistry.RESOLVE_ENTITY));
-            var boneSpec = com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.LineSpec.identity(
+            var boneSpec = com.mcfjit.jit.macro.FusedMacroGuardCompiler.LineSpec.identity(
                     StringTemplateParser.parse(boneLine), boneLifted.optimizeGuardPlan(boneExtracted.guardPlan()));
             var boneArt = mgr.compileTier4SingleClassArtifact(List.of(boneSpec), boneLifted.irFunction(), unpacker, engine.maxRedirectDepth());
             assertNotNull(boneArt);
@@ -2175,7 +2175,7 @@ class PackratTier4FabricIntegrationTest {
             assertTrue(bsXLifted.fullyNative());
             var bsXOptPlan = bsXLifted.optimizeGuardPlan(bsXEx.guardPlan());
             assertFalse(bsXOptPlan.needsGuardState());
-            var bsXSpec = com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.LineSpec.identity(
+            var bsXSpec = com.mcfjit.jit.macro.FusedMacroGuardCompiler.LineSpec.identity(
                     StringTemplateParser.parse(bsXLine), bsXOptPlan);
             var bsXArt = mgr.compileTier4SingleClassArtifact(
                     List.of(bsXSpec), bsXLifted.irFunction(), unpacker, engine.maxRedirectDepth());

@@ -4,6 +4,7 @@ import com.mcfjit.ir.interp.MockEntity;
 import com.mcfjit.ir.interp.MockWorld;
 import com.mcfjit.ir.model.IrPack;
 import com.mcfjit.ir.parser.McFunctionParser;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import org.junit.jupiter.api.Test;
 
@@ -35,7 +36,7 @@ class TieredGenerationMonotonicityP0Test {
                     state.lastSuccess = true;
                     state.lastResult = 1;
                 };
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .build();
 

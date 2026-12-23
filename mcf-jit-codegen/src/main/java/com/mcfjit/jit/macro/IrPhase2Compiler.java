@@ -1,6 +1,7 @@
-package com.mcfjit.frontend.packrat.fusion;
+package com.mcfjit.jit.macro;
 
 import com.mcfjit.frontend.McArgUnpacker;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker;
 import com.mcfjit.ir.model.IrFunction;
 
 import java.lang.invoke.MethodHandle;

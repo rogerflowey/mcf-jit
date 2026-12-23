@@ -11,7 +11,7 @@ import com.mcfjit.ir.model.IrPack;
 import com.mcfjit.ir.model.ObjectiveKind;
 import com.mcfjit.ir.model.OpRegistry;
 import com.mcfjit.ir.model.ResourceId;
-import com.mcfjit.ir.parser.PredicateLowerer;
+import com.mcfjit.ir.model.PredicateSpecs;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -45,9 +45,9 @@ import java.util.function.Function;
  */
 public final class JsonPredicateLowerer {
 
-    public static final int DEFAULT_MAX_REF_DEPTH = PredicateLowerer.MAX_REF_DEPTH;
-    public static final int DEFAULT_MAX_EXPANDED_NODES = PredicateLowerer.MAX_EXPANDED_NODES;
-    public static final int DEFAULT_MAX_NESTING_DEPTH = PredicateLowerer.MAX_NESTING_DEPTH;
+    public static final int DEFAULT_MAX_REF_DEPTH = PredicateSpecs.MAX_REF_DEPTH;
+    public static final int DEFAULT_MAX_EXPANDED_NODES = PredicateSpecs.MAX_EXPANDED_NODES;
+    public static final int DEFAULT_MAX_NESTING_DEPTH = PredicateSpecs.MAX_NESTING_DEPTH;
 
     static {
         FrontendOps.ensureRegistered();
@@ -68,15 +68,15 @@ public final class JsonPredicateLowerer {
     public record Options(
             Function<ResourceId, ResolvedPredicate> refResolver,
             Map<String, ObjectiveKind> objectiveKinds,
-            PredicateLowerer.ContextMode mode,
+            PredicateSpecs.ContextMode mode,
             Function<JsonElement, Object> decodeResidualCondition
     ) {
-        public static final Options DEFAULT_COMMAND = new Options(null, Map.of(), PredicateLowerer.ContextMode.COMMAND, null);
-        public static final Options DEFAULT_LOOT = new Options(null, Map.of(), PredicateLowerer.ContextMode.LOOT_CONTEXT, null);
+        public static final Options DEFAULT_COMMAND = new Options(null, Map.of(), PredicateSpecs.ContextMode.COMMAND, null);
+        public static final Options DEFAULT_LOOT = new Options(null, Map.of(), PredicateSpecs.ContextMode.LOOT_CONTEXT, null);
 
         public Options {
             objectiveKinds = objectiveKinds == null ? Map.of() : Map.copyOf(objectiveKinds);
-            mode = mode == null ? PredicateLowerer.ContextMode.COMMAND : mode;
+            mode = mode == null ? PredicateSpecs.ContextMode.COMMAND : mode;
         }
     }
 
@@ -154,7 +154,7 @@ public final class JsonPredicateLowerer {
      * on whole-tree fallback and using {@code options.decodeResidualCondition()} to pre-decode
      * any partial residual leaves once at compile time.
      */
-    public PredicateLowerer.LowerResult lower(
+    public PredicateSpecs.LowerResult lower(
             JsonElement rootElement,
             Object originalCondition,
             ResourceId namedRoot,
@@ -181,17 +181,17 @@ public final class JsonPredicateLowerer {
     }
 
     /** Convenience overload for inline Gson {@link JsonElement} lowering with optional original live condition. */
-    public PredicateLowerer.LowerResult lower(JsonElement rootElement, Object originalCondition, Options options) {
+    public PredicateSpecs.LowerResult lower(JsonElement rootElement, Object originalCondition, Options options) {
         return lower(rootElement, originalCondition, null, options);
     }
 
     /** Convenience overload for inline Gson {@link JsonElement} lowering in {@code COMMAND} mode. */
-    public PredicateLowerer.LowerResult lower(JsonElement rootElement) {
+    public PredicateSpecs.LowerResult lower(JsonElement rootElement) {
         return lower(rootElement, null, null, Options.DEFAULT_COMMAND);
     }
 
     /** Convenience overload parsing RFC-8259 JSON via Gson {@link JsonParser#parseString(String)}. */
-    public PredicateLowerer.LowerResult lowerJsonString(String json, Object originalCondition, Options options) {
+    public PredicateSpecs.LowerResult lowerJsonString(String json, Object originalCondition, Options options) {
         Objects.requireNonNull(json, "json");
         JsonElement el;
         try {
@@ -208,7 +208,7 @@ public final class JsonPredicateLowerer {
     }
 
     /** Lowers a named predicate resolved via {@code options.refResolver()}. */
-    public PredicateLowerer.LowerResult lowerNamed(ResourceId predId, Options options) {
+    public PredicateSpecs.LowerResult lowerNamed(ResourceId predId, Options options) {
         Objects.requireNonNull(predId, "predId");
         Options opts = options == null ? Options.DEFAULT_COMMAND : options;
         if (opts.refResolver() == null) {
@@ -283,7 +283,7 @@ public final class JsonPredicateLowerer {
             return false;
         }
 
-        @Override public PredicateLowerer.ContextMode mode() { return opts.mode(); }
+        @Override public PredicateSpecs.ContextMode mode() { return opts.mode(); }
 
         @Override public boolean exactIntSchema() { return seenTypeKey; }
 
@@ -565,8 +565,8 @@ public final class JsonPredicateLowerer {
             }
         }
 
-        PredicateLowerer.LowerResult finish(Expr expr) {
-            return new PredicateLowerer.LowerResult(
+        PredicateSpecs.LowerResult finish(Expr expr) {
+            return new PredicateSpecs.LowerResult(
                     expr, nativeLeaves, fallbackLeaves, usesRng, usesOrigin, usesThisEntity, usesNonThisEntity);
         }
     }

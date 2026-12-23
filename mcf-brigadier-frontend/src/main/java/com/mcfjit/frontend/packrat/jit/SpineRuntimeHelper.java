@@ -11,7 +11,7 @@ import java.util.Map;
 
 /**
  * Tiny, HotSpot C2-inlineable anchored guard helper methods invoked directly by Phase-1
- * hidden-class bytecode emitted by {@link com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler}.
+ * hidden-class bytecode emitted by {@link com.mcfjit.jit.macro.FusedMacroGuardCompiler}.
  */
 public final class SpineRuntimeHelper {
 

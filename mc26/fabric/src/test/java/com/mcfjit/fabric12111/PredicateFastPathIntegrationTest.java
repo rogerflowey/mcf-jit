@@ -3,7 +3,7 @@ package com.mcfjit.fabric12111;
 import com.google.gson.JsonElement;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
 import com.mcfjit.ir.model.ResourceId;
-import com.mcfjit.ir.parser.PredicateLowerer;
+import com.mcfjit.ir.model.PredicateSpecs;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.PredicateBytecodeCompiler;
 import com.mcfjit.turbo.api.PredicateFastPathSpi;
@@ -173,20 +173,20 @@ class PredicateFastPathIntegrationTest {
         assertNotNull(encoded, "DIRECT_CODEC must encode WeatherCheck+Inverted composite to Gson JsonElement");
 
         JsonPredicateLowerer.Options lootOpts = new JsonPredicateLowerer.Options(
-                null, Map.of(), PredicateLowerer.ContextMode.LOOT_CONTEXT,
+                null, Map.of(), PredicateSpecs.ContextMode.LOOT_CONTEXT,
                 el -> McfJitPredicateFastPathProvider.decodeConditionFromJsonElement(el, JsonOps.INSTANCE));
 
-        PredicateLowerer.LowerResult lr = JsonPredicateLowerer.DEFAULT.lower(encoded, composite, null, lootOpts);
+        PredicateSpecs.LowerResult lr = JsonPredicateLowerer.DEFAULT.lower(encoded, composite, null, lootOpts);
         assertTrue(lr.fullyNative(), "Expected WeatherCheck+Inverted composite to lower 100% natively");
         assertFalse(lr.usesRng());
         assertFalse(lr.usesNonThisEntity());
 
         // Verify MC 26.x TimeCheck with minecraft:overworld clock lowers natively while non-overworld falls back
-        PredicateLowerer.LowerResult tcOw = JsonPredicateLowerer.DEFAULT.lowerJsonString(
+        PredicateSpecs.LowerResult tcOw = JsonPredicateLowerer.DEFAULT.lowerJsonString(
                 "{\"condition\":\"minecraft:time_check\",\"clock\":\"minecraft:overworld\",\"period\":24000,\"value\":{\"min\":0,\"max\":12000}}",
                 null, lootOpts);
         assertTrue(tcOw.fullyNative(), "time_check with minecraft:overworld clock must lower natively");
-        PredicateLowerer.LowerResult tcEnd = JsonPredicateLowerer.DEFAULT.lowerJsonString(
+        PredicateSpecs.LowerResult tcEnd = JsonPredicateLowerer.DEFAULT.lowerJsonString(
                 "{\"condition\":\"minecraft:time_check\",\"clock\":\"minecraft:the_end\",\"period\":24000,\"value\":{\"min\":0,\"max\":12000}}",
                 null, lootOpts);
         assertFalse(tcEnd.fullyNative(), "time_check with non-overworld clock must fall back conservatively");
@@ -211,7 +211,7 @@ class PredicateFastPathIntegrationTest {
         LootItemCondition rngCond = LootItemRandomChanceCondition.randomChance(0.25f).build();
         JsonElement rngEl = McfJitPredicateFastPathProvider.encodeConditionToJsonElement(rngCond, JsonOps.INSTANCE);
         assertNotNull(rngEl);
-        PredicateLowerer.LowerResult rngLr = JsonPredicateLowerer.DEFAULT.lower(rngEl, rngCond, null, lootOpts);
+        PredicateSpecs.LowerResult rngLr = JsonPredicateLowerer.DEFAULT.lower(rngEl, rngCond, null, lootOpts);
         assertTrue(rngLr.usesRng(), "random_chance MUST set usesRng=true");
         assertEquals(0, rngLr.nativeLeafCount(), "Standalone random_chance in LOOT_CONTEXT mode must have 0 native leaves");
 
@@ -219,7 +219,7 @@ class PredicateFastPathIntegrationTest {
         LootItemCondition killedCond = LootItemKilledByPlayerCondition.killedByPlayer().build();
         JsonElement killedEl = McfJitPredicateFastPathProvider.encodeConditionToJsonElement(killedCond, JsonOps.INSTANCE);
         assertNotNull(killedEl);
-        PredicateLowerer.LowerResult killedLr = JsonPredicateLowerer.DEFAULT.lower(killedEl, killedCond, null, lootOpts);
+        PredicateSpecs.LowerResult killedLr = JsonPredicateLowerer.DEFAULT.lower(killedEl, killedCond, null, lootOpts);
         assertFalse(killedLr.fullyNative());
         assertEquals(0, killedLr.nativeLeafCount());
     }

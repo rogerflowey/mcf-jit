@@ -7,8 +7,8 @@ import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
 import com.mcfjit.frontend.packrat.PackratEngineConfig;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroRuntimeHelper;
 import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
-import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
-import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
+import com.mcfjit.jit.macro.Tier4FusedMacroFunction;
+import com.mcfjit.jit.macro.Tier4FusedMacroLine;
 import com.mcfjit.frontend.packrat.macro.ExecutionTier;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.MacroTemplateSlot;
@@ -488,7 +488,7 @@ class PackratTier4FabricIntegrationTest {
                 extracted, 1, new Mc121ArgUnpacker(),
                 new BrigadierToIrLifter.LiftOptions(mgr.snapshotObjectiveKinds(), null, null));
         assertNotNull(lifted);
-        var lineSpec = com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.LineSpec.identity(
+        var lineSpec = com.mcfjit.jit.macro.FusedMacroGuardCompiler.LineSpec.identity(
                 tpl, lifted.optimizeGuardPlan(extracted.guardPlan()));
         var fusedArt = mgr.compileTier4SingleClassArtifact(
                 List.of(lineSpec), lifted.irFunction(), new Mc121ArgUnpacker(), engine.maxRedirectDepth());
@@ -579,7 +579,7 @@ class PackratTier4FabricIntegrationTest {
         BrigadierToIrLifter.LiftOptions liftOpts = new BrigadierToIrLifter.LiftOptions(
                 mgr.snapshotObjectiveKinds(), null, null);
 
-        com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction<CommandSourceStack> wholeFn =
+        com.mcfjit.jit.macro.Tier4FusedMacroFunction<CommandSourceStack> wholeFn =
                 Mc121FunctionLifter.buildTier4FusedMacroFunction(
                         com.mcfjit.ir.model.ResourceId.of("wave4", "atomic_fn"),
                         macroFn, engine, liftOpts, mgr.tier4FusedCompiler());
@@ -2060,7 +2060,7 @@ class PackratTier4FabricIntegrationTest {
                 "Dynamic `execute as $(uuid)` MUST emit unboxed OpRegistry.RESOLVE_ENTITY_NAME!");
         assertFalse(containsOp(locLifted.irFunction().body(), com.mcfjit.ir.model.OpRegistry.TEMPLATE_ACTION_CMD),
                 "Must NOT emit TEMPLATE_ACTION_CMD / LinkedBlueprintAction!");
-        var locSpec = com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.LineSpec.identity(
+        var locSpec = com.mcfjit.jit.macro.FusedMacroGuardCompiler.LineSpec.identity(
                 StringTemplateParser.parse(locLine), locLifted.optimizeGuardPlan(locExtracted.guardPlan()));
         var locArt = mgr.compileTier4SingleClassArtifact(List.of(locSpec), locLifted.irFunction(), unpacker, engine.maxRedirectDepth());
         assertNotNull(locArt);
@@ -2102,7 +2102,7 @@ class PackratTier4FabricIntegrationTest {
                 "Bone merge MUST emit unboxed OpRegistry.RESOLVE_ENTITY_NAME!");
         assertFalse(containsOp(boneLifted.irFunction().body(), com.mcfjit.ir.model.OpRegistry.RESOLVE_ENTITY),
                 "Bone merge MUST NOT emit boxed OpRegistry.RESOLVE_ENTITY!");
-        var boneSpec = com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.LineSpec.identity(
+        var boneSpec = com.mcfjit.jit.macro.FusedMacroGuardCompiler.LineSpec.identity(
                 StringTemplateParser.parse(boneLine0), boneLifted.optimizeGuardPlan(boneExtracted.guardPlan()));
         var boneArt = mgr.compileTier4SingleClassArtifact(List.of(boneSpec), boneLifted.irFunction(), unpacker, engine.maxRedirectDepth());
         assertNotNull(boneArt);
@@ -2515,7 +2515,7 @@ class PackratTier4FabricIntegrationTest {
             assertTrue(bsXLifted.fullyNative());
             var bsXOptPlan = bsXLifted.optimizeGuardPlan(bsXEx.guardPlan());
             assertFalse(bsXOptPlan.needsGuardState(), "bs.raycast x pure unboxed coord hole needs NO guardState!");
-            var bsXSpec = com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.LineSpec.identity(
+            var bsXSpec = com.mcfjit.jit.macro.FusedMacroGuardCompiler.LineSpec.identity(
                     StringTemplateParser.parse(bsXLine), bsXOptPlan);
             var bsXArt = mgr.compileTier4SingleClassArtifact(
                     List.of(bsXSpec), bsXLifted.irFunction(), unpacker, engine.maxRedirectDepth());

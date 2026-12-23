@@ -7,7 +7,6 @@ import com.mcfjit.turbo.common.IndexCoverageSnapshot;
 import com.mcfjit.turbo.common.TurboConfigState;
 import com.mcfjit.turbo.common.TurboStatsCollector;
 import com.mojang.brigadier.CommandDispatcher;
-import com.mojang.brigadier.arguments.IntegerArgumentType;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
@@ -66,18 +65,6 @@ public final class DatapackTurboCommand {
                         .then(Commands.literal("audit")
                                 .executes(ctx -> audit(ctx.getSource(), true))
                                 .then(Commands.literal("quick").executes(ctx -> audit(ctx.getSource(), false))))
-                        .then(Commands.literal("bench_adv")
-                                //? if >=1.21.11 {
-                                .requires(src -> isBenchAdvEnabled() && Commands.hasPermission(Commands.LEVEL_OWNERS).test(src))
-                                //? } else {
-                                //.requires(src -> isBenchAdvEnabled() && src.hasPermission(Commands.LEVEL_OWNERS))
-                                //? }
-                                .executes(ctx -> benchAdv(ctx.getSource(), 1000))
-                                .then(Commands.argument("iterations", IntegerArgumentType.integer(100, 50_000))
-                                        .executes(ctx -> benchAdv(
-                                                ctx.getSource(),
-                                                IntegerArgumentType.getInteger(ctx, "iterations")
-                                        ))))
         );
     }
 
@@ -249,16 +236,5 @@ public final class DatapackTurboCommand {
             src.sendFailure(Component.literal(msg));
             return 0;
         }
-    }
-
-    private static int benchAdv(CommandSourceStack src, int iterations) {
-        if (!isBenchAdvEnabled()) {
-            src.sendFailure(Component.literal(
-                    "[dpturbo] bench_adv is disabled. Start JVM with -D" + BENCH_ADV_ENABLE_PROP + "=true to enable."));
-            return 0;
-        }
-        String result = AdvancementBenchmarkRunner.run(src.getServer(), iterations);
-        src.sendSuccess(() -> Component.literal(result), false);
-        return 1;
     }
 }

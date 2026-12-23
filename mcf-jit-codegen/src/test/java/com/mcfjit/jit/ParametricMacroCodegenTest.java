@@ -31,7 +31,7 @@ class ParametricMacroCodegenTest {
 
     @Test
     void dynamicTargetCompilesAndDispatches150UniqueTargetsWithInjectionGuard() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
         assertDoesNotThrow(() -> abi.verifyImplementation(MockRuntimeOps.class));
 
         Map<ResourceId, IrFunction> fns = new LinkedHashMap<>();
@@ -115,7 +115,7 @@ class ParametricMacroCodegenTest {
 
     @Test
     void cleanup2_compileSplitFunctionRunsPreSplitMem2RegAndDseEvenUnder64Ops() throws Throwable {
-        RuntimeAbiSpec abi = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec abi = MockRuntimeOps.abiSpec();
 
         ScoreSlot a = new ScoreSlot(new ScoreHolder.Named("#a"), "obj", true);
         ScoreSlot b = new ScoreSlot(new ScoreHolder.Named("#b"), "obj", true);

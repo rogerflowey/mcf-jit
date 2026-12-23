@@ -7,6 +7,7 @@ import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
@@ -46,7 +47,7 @@ class JvmPrimitivesQuotaAndSplittingTest {
                 .build();
 
         ResourceId fnId = ResourceId.parse("demo:loop");
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true,
                 TieredJitEngine.DEFAULT_ASYNC_COMPILE_OP_THRESHOLD, true);
         jit.compileNow(fnId);
@@ -88,7 +89,7 @@ class JvmPrimitivesQuotaAndSplittingTest {
         ResourceId callTagId = ResourceId.parse("demo:call_tag");
 
         // Configure Tier-1 threshold = 3 to test Tier-0 -> Tier-1 lazy promotion & MutableCallSite hot-swap
-        TieredJitEngine engine = new TieredJitEngine(packV1, RuntimeAbiSpec.forMock(),
+        TieredJitEngine engine = new TieredJitEngine(packV1, MockRuntimeOps.abiSpec(),
                 new IrPassPipeline(IrPassPipeline.Options.allEnabled().withFunctionInline(false)),
                 true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 3, true);
 
@@ -184,7 +185,7 @@ class JvmPrimitivesQuotaAndSplittingTest {
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
         // Use default 5500-byte split budget (< 6000 bytes, well under C2 HugeMethodLimit=8000!)
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(fnId);
         McfBytecodeCompiler.CompiledArtifact art = jit.compiledArtifact(fnId);
@@ -260,7 +261,7 @@ class JvmPrimitivesQuotaAndSplittingTest {
                 .build();
 
         ResourceId findId = ResourceId.parse("demo:find_bell");
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(findId);
         jit.compileNow(ResourceId.parse("demo:replace_bell"));

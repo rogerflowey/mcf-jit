@@ -50,7 +50,7 @@ class PredicateLowererTest {
                         """
         );
 
-        PredicateLowerer.LowerResult combo = PredicateLowerer.lowerNamed(ResourceId.parse("demo:combo"), preds);
+        PredicateSpecs.LowerResult combo = PredicateLowerer.lowerNamed(ResourceId.parse("demo:combo"), preds);
         assertTrue(combo.fullyNative(), "Expected demo:combo to lower 100% natively");
         assertEquals(3, combo.nativeLeafCount());
         assertEquals(0, combo.fallbackLeafCount());
@@ -60,19 +60,19 @@ class PredicateLowererTest {
         assertTrue(containsQuery(combo.expr(), OpRegistry.PRED_WEATHER_THUNDERING));
 
         // Direct self-cycle inside inverted -> back-edge folds to Expr.FALSE, so inverted(FALSE) == Expr.TRUE matching Vanilla!
-        PredicateLowerer.LowerResult selfCyc = PredicateLowerer.lowerNamed(ResourceId.parse("demo:self_cycle"), preds);
+        PredicateSpecs.LowerResult selfCyc = PredicateLowerer.lowerNamed(ResourceId.parse("demo:self_cycle"), preds);
         assertTrue(selfCyc.fullyNative());
         assertEquals(0, selfCyc.fallbackLeafCount());
         assertEquals(Expr.TRUE, selfCyc.expr());
 
         // Mutual cycle a -> b -> a -> folds back-edge directly to Expr.FALSE matching Vanilla ConditionReference!
-        PredicateLowerer.LowerResult mutual = PredicateLowerer.lowerNamed(ResourceId.parse("demo:cyc_a"), preds);
+        PredicateSpecs.LowerResult mutual = PredicateLowerer.lowerNamed(ResourceId.parse("demo:cyc_a"), preds);
         assertTrue(mutual.fullyNative());
         assertEquals(0, mutual.fallbackLeafCount());
         assertEquals(Expr.FALSE, mutual.expr());
 
         // Missing reference -> safe PREDICATE_EVAL_REF fallback!
-        PredicateLowerer.LowerResult missing = PredicateLowerer.lowerNamed(ResourceId.parse("demo:does_not_exist"), preds);
+        PredicateSpecs.LowerResult missing = PredicateLowerer.lowerNamed(ResourceId.parse("demo:does_not_exist"), preds);
         assertFalse(missing.fullyNative());
         assertEquals(1, missing.fallbackLeafCount());
         assertTrue(containsQuery(missing.expr(), OpRegistry.PREDICATE_EVAL_REF));
@@ -93,8 +93,8 @@ class PredicateLowererTest {
                 """;
         String snbt = "{condition:'minecraft:entity_properties',entity:'this',predicate:{type:'minecraft:player',flags:{is_sneaking:true,is_on_ground:1b},nbt:'{SelectedItemSlot:0}'}}";
 
-        PredicateLowerer.LowerResult fromJson = PredicateLowerer.lowerInline(json);
-        PredicateLowerer.LowerResult fromSnbt = PredicateLowerer.lowerInline(snbt);
+        PredicateSpecs.LowerResult fromJson = PredicateLowerer.lowerInline(json);
+        PredicateSpecs.LowerResult fromSnbt = PredicateLowerer.lowerInline(snbt);
 
         assertTrue(fromJson.fullyNative());
         assertTrue(fromSnbt.fullyNative());
@@ -121,7 +121,7 @@ class PredicateLowererTest {
                   }
                 }
                 """;
-        PredicateLowerer.LowerResult loc = PredicateLowerer.lowerInline(locJson);
+        PredicateSpecs.LowerResult loc = PredicateLowerer.lowerInline(locJson);
         assertTrue(loc.fullyNative());
         assertTrue(loc.usesOrigin());
         assertFalse(loc.usesThisEntity());
@@ -141,7 +141,7 @@ class PredicateLowererTest {
                   }
                 }
                 """;
-        PredicateLowerer.LowerResult hybridLoc = PredicateLowerer.lowerInline(hybridLocJson);
+        PredicateSpecs.LowerResult hybridLoc = PredicateLowerer.lowerInline(hybridLocJson);
         assertFalse(hybridLoc.fullyNative());
         assertEquals(1, hybridLoc.nativeLeafCount());
         assertEquals(1, hybridLoc.fallbackLeafCount());
@@ -159,7 +159,7 @@ class PredicateLowererTest {
                   ]
                 }
                 """;
-        PredicateLowerer.LowerResult scores = PredicateLowerer.lowerInline(scoresJson);
+        PredicateSpecs.LowerResult scores = PredicateLowerer.lowerInline(scoresJson);
         assertTrue(scores.fullyNative());
         assertTrue(scores.usesThisEntity());
 
@@ -167,11 +167,11 @@ class PredicateLowererTest {
         String attackerJson = """
                 {"condition": "minecraft:entity_properties", "entity": "attacker", "predicate": {"type": "minecraft:player"}}
                 """;
-        PredicateLowerer.LowerResult atkCmd = PredicateLowerer.lowerInline(attackerJson, null, Map.of(), PredicateLowerer.ContextMode.COMMAND);
+        PredicateSpecs.LowerResult atkCmd = PredicateLowerer.lowerInline(attackerJson, null, Map.of(), PredicateSpecs.ContextMode.COMMAND);
         assertTrue(atkCmd.fullyNative());
         assertEquals(Expr.FALSE, atkCmd.expr());
 
-        PredicateLowerer.LowerResult atkLoot = PredicateLowerer.lowerInline(attackerJson, null, Map.of(), PredicateLowerer.ContextMode.LOOT_CONTEXT);
+        PredicateSpecs.LowerResult atkLoot = PredicateLowerer.lowerInline(attackerJson, null, Map.of(), PredicateSpecs.ContextMode.LOOT_CONTEXT);
         assertFalse(atkLoot.fullyNative());
         assertTrue(atkLoot.usesNonThisEntity());
         assertTrue(containsQuery(atkLoot.expr(), OpRegistry.PREDICATE_EVAL_INLINE));
@@ -191,7 +191,7 @@ class PredicateLowererTest {
                   }
                 }
                 """;
-        PredicateLowerer.LowerResult hybridEnt = PredicateLowerer.lowerInline(hybridEntJson);
+        PredicateSpecs.LowerResult hybridEnt = PredicateLowerer.lowerInline(hybridEntJson);
         assertFalse(hybridEnt.fullyNative());
         assertTrue(hybridEnt.nativeLeafCount() >= 5);
         assertEquals(1, hybridEnt.fallbackLeafCount());
@@ -212,7 +212,7 @@ class PredicateLowererTest {
                   ]
                 }
                 """;
-        PredicateLowerer.LowerResult modded = PredicateLowerer.lowerInline(moddedJson);
+        PredicateSpecs.LowerResult modded = PredicateLowerer.lowerInline(moddedJson);
         assertFalse(modded.fullyNative());
         assertEquals(1, modded.nativeLeafCount());
         assertEquals(1, modded.fallbackLeafCount());
@@ -300,7 +300,7 @@ class PredicateLowererTest {
                   }
                 }
                 """;
-        PredicateLowerer.LowerResult lr = PredicateLowerer.lowerInline(shiftingJson);
+        PredicateSpecs.LowerResult lr = PredicateLowerer.lowerInline(shiftingJson);
         assertTrue(lr.fullyNative(), "player.input must compile 100% natively (0 fallbacks)!");
         assertEquals(0, lr.fallbackLeafCount());
         assertTrue(containsQuery(lr.expr(), OpRegistry.PRED_PLAYER_INPUT), "Expected PRED_PLAYER_INPUT query");
@@ -323,7 +323,7 @@ class PredicateLowererTest {
                   }
                 }
                 """;
-        PredicateLowerer.LowerResult comboLr = PredicateLowerer.lowerInline(comboJson);
+        PredicateSpecs.LowerResult comboLr = PredicateLowerer.lowerInline(comboJson);
         assertTrue(comboLr.fullyNative());
         assertTrue(containsQuery(comboLr.expr(), OpRegistry.PRED_PLAYER_INPUT));
         assertTrue(containsQuery(comboLr.expr(), OpRegistry.PRED_PLAYER_GAMEMODE));

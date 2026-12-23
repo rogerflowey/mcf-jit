@@ -1251,12 +1251,12 @@ public final class McFunctionParser {
                             }
                             if (predRaw.startsWith("{") || predRaw.startsWith("[")) {
                                 cond = PredicateLowerer.lowerInline(predRaw, activePredicateResolver, objKinds,
-                                        PredicateLowerer.ContextMode.COMMAND).expr();
+                                        PredicateSpecs.ContextMode.COMMAND).expr();
                             } else {
                                 ResourceId predId = ResourceId.parse(predRaw);
                                 cond = (activePredicateResolver != null)
                                         ? PredicateLowerer.lowerNamed(predId, activePredicateResolver, objKinds,
-                                                PredicateLowerer.ContextMode.COMMAND).expr()
+                                                PredicateSpecs.ContextMode.COMMAND).expr()
                                         : new Expr.Query(OpRegistry.PREDICATE_EVAL, List.of(Expr.Const.ofObj(predId)));
                             }
                             i++;

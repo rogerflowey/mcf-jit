@@ -41,7 +41,7 @@ class Wave3RuntimeP1FixesTest {
     }
 
     private static RuntimeAbiSpec boomAbi() {
-        RuntimeAbiSpec base = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec base = MockRuntimeOps.abiSpec();
         return new RuntimeAbiSpec(
                 CalleeBoomBridge.class.getName().replace('.', '/'),
                 base.execStateInternalName(),
@@ -213,7 +213,7 @@ class Wave3RuntimeP1FixesTest {
                     if (pinObj == null) throw new AssertionError();
                 };
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .build();
         TieredCallSiteRuntime<MockWorld, MockEntity> rt =
@@ -315,7 +315,7 @@ class Wave3RuntimeP1FixesTest {
             }
         };
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock()).tier1Threshold(1).build();
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec()).tier1Threshold(1).build();
         ExecutorService pool = Executors.newFixedThreadPool(2);
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
                 cfg, racingProvider, (id, m, st, w, e, x, y, z, yaw, pitch, fl, a) -> {})) {
@@ -365,7 +365,7 @@ class Wave3RuntimeP1FixesTest {
             }
         };
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock()).tier1Threshold(1).build();
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec()).tier1Threshold(1).build();
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
                 cfg, emptyClosureProvider, (id, m, st, w, e, x, y, z, yaw, pitch, fl, a) -> {})) {
             HiddenClassLoader.LoadedClass loaded = rt.hotSwapTier2(fnId, specFn);
@@ -395,7 +395,7 @@ class Wave3RuntimeP1FixesTest {
                         """)
                 .build();
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock()).tier1Threshold(1).build();
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec()).tier1Threshold(1).build();
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
                 cfg, LazyFunctionProvider.fromStaticPack(packV1),
                 (id, m, st, w, e, x, y, z, yaw, pitch, fl, a) -> {})) {
@@ -563,7 +563,7 @@ class Wave3RuntimeP1FixesTest {
                 .functionTag("p131:multi", "p131:a", "p131:b", "p131:c")
                 .build();
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .asyncCompileOpThreshold(1000)
                 .build();

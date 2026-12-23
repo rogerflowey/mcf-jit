@@ -11,6 +11,7 @@ import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.ir.pass.LicmPass;
 import com.mcfjit.ir.pass.RedundantFenceElimPass;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
@@ -131,7 +132,7 @@ class OrthogonalIrV2EmergentTests {
         assertTrue(preheaderHasMul, "Expected hoisted MUL expression in Loop preheader: " + opt.body().ops());
 
         // Compile, verify bytecode, and run differentially against interpreter!
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
@@ -181,7 +182,7 @@ class OrthogonalIrV2EmergentTests {
                 .count();
         assertEquals(1, optSyncs, "Exactly 1 trailing ENTITY_SYNC fence must remain (4x reduction!)");
 
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
@@ -236,7 +237,7 @@ class OrthogonalIrV2EmergentTests {
                 ),
                 Map.of(), Map.of(), Map.of("sw", ObjectiveKind.DUMMY));
 
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(denseId);
         jit.compileNow(sparseId);
@@ -323,7 +324,7 @@ class OrthogonalIrV2EmergentTests {
         assertTrue(hoistedInPreheader, "Custom OpDesc query should be hoisted to Loop preheader");
 
         // 3. SemanticToCfgLowerer + McfBytecodeCompiler automatically compile & verify custom OpDesc -> MockRuntimeOps.customTestPureOp!
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
@@ -366,7 +367,7 @@ class OrthogonalIrV2EmergentTests {
         new VanillaReferenceInterpreter(pack).execute(fnId, w1, p1, 0.5, 64.5, 0.5, 15.0f, 5.0f,
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(fnId);
         McfBytecodeCompiler.CompiledArtifact art = jit.compiledArtifact(fnId);
@@ -451,7 +452,7 @@ class OrthogonalIrV2EmergentTests {
         new VanillaReferenceInterpreter(pack).execute(fnId, w1, player, 0, 64, 0, 45.0f, 12.0f,
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(fnId);
         jit.compileNow(ResourceId.parse("demo:ret_pos"));
@@ -506,11 +507,11 @@ class OrthogonalIrV2EmergentTests {
         // Warm JIT compiler once on a tiny function, then time full 6,108-op compile!
         TieredJitEngine warmup = new TieredJitEngine(
                 new McFunctionParser.PackSourceBuilder().dummyObjective("nn").function("demo:w", "scoreboard players add #a nn 1").build(),
-                RuntimeAbiSpec.forMock(), IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
+                MockRuntimeOps.abiSpec(), IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         warmup.compileNow(ResourceId.parse("demo:w"));
 
         long t0 = System.nanoTime();
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         long t1 = System.nanoTime();
         jit.compileNow(fnId);
@@ -564,7 +565,7 @@ class OrthogonalIrV2EmergentTests {
                 .build();
 
         ResourceId fnId = ResourceId.parse("demo:search_2197");
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(fnId);
         McfBytecodeCompiler.CompiledArtifact art = jit.compiledArtifact(fnId);
@@ -632,7 +633,7 @@ class OrthogonalIrV2EmergentTests {
         new VanillaReferenceInterpreter(pack).execute(fnId, w1, p1, 0.5, 64.0, 0.5, 0f, 0f,
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());

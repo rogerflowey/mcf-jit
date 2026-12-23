@@ -6,12 +6,12 @@ import com.mcfjit.frontend.FrontendOps;
 import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
-import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler;
+import com.mcfjit.jit.macro.FusedMacroGuardCompiler;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroRuntimeHelper;
-import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
-import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
-import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
+import com.mcfjit.jit.macro.IrPhase2Compiler;
+import com.mcfjit.jit.macro.Tier4FusedMacroFunction;
+import com.mcfjit.jit.macro.Tier4FusedMacroLine;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.BridgeDomain;
@@ -1126,9 +1126,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             if (optFn == null) {
                 return null;
             }
-            FusedMacroGuardCompiler.Phase1Emitter p1 =
-                    FusedMacroGuardCompiler.preparePhase1Emitter(lines, unpacker, maxRedirectDepth);
-            FusedMacroPrologueSpec prologueSpec = adaptPhase1Emitter(p1, writeBackLastResultToState);
+            FusedMacroPrologueSpec prologueSpec =
+                    FusedMacroGuardCompiler.preparePhase1Emitter(lines, unpacker, maxRedirectDepth, writeBackLastResultToState);
             com.mcfjit.ir.analysis.EffectAnalyzer effects = new com.mcfjit.ir.analysis.EffectAnalyzer(optPack);
             com.mcfjit.ir.analysis.ContextLivenessAnalysis liveness = new com.mcfjit.ir.analysis.ContextLivenessAnalysis(optPack, effects);
             com.mcfjit.ir.lower.SemanticToCfgLowerer lowerer = new com.mcfjit.ir.lower.SemanticToCfgLowerer(true, true, true);
@@ -1181,52 +1180,6 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             return null;
         }
         return linkedPool;
-    }
-
-    static FusedMacroPrologueSpec adaptPhase1Emitter(FusedMacroGuardCompiler.Phase1Emitter p1) {
-        return adaptPhase1Emitter(p1, false);
-    }
-
-    static FusedMacroPrologueSpec adaptPhase1Emitter(
-            FusedMacroGuardCompiler.Phase1Emitter p1,
-            boolean writeBackLastResultToState
-    ) {
-        return new FusedMacroPrologueSpec() {
-            @Override public String interfaceInternalName() { return p1.interfaceInternalName(); }
-            @Override public String entryMethodName() { return p1.entryMethodName(); }
-            @Override public String entryMethodDesc() { return p1.entryMethodDesc(); }
-            @Override public int execStateLocal() { return p1.execStateLocal(); }
-            @Override public int levelLocal() { return p1.levelLocal(); }
-            @Override public int executorLocal() { return p1.executorLocal(); }
-            @Override public int xLocal() { return p1.xLocal(); }
-            @Override public int yLocal() { return p1.yLocal(); }
-            @Override public int zLocal() { return p1.zLocal(); }
-            @Override public int yawLocal() { return p1.yawLocal(); }
-            @Override public int pitchLocal() { return p1.pitchLocal(); }
-            @Override public int flagsLocal() { return p1.flagsLocal(); }
-            @Override public int firstFreeLocal() { return p1.firstFreeLocal(); }
-            @Override public int holeCount() { return p1.holeCount(); }
-            @Override public ValueType holeStorageType(int holeIndex) { return p1.holeStorageType(holeIndex); }
-            @Override public ClassLoader frameClassLoader() { return FusedMacroInvoker.class.getClassLoader(); }
-            @Override public boolean writeBackLastResultToState() { return writeBackLastResultToState; }
-            @Override public void emitFieldsAndCtor(org.objectweb.asm.ClassWriter cw, String genClass) {
-                p1.emitFieldsAndCtor(cw, genClass);
-            }
-            @Override public boolean emitPhase1Body(
-                    org.objectweb.asm.MethodVisitor mv,
-                    String genClass,
-                    ConstEmitter constEmitter,
-                    ValueType[] holeTargetTypes,
-                    int[] holeTargetLocals,
-                    int boxedHoleArrayLocal,
-                    int nextFreeLocal,
-                    org.objectweb.asm.Label deoptLabel
-            ) {
-                return p1.emitPhase1Body(
-                        mv, genClass, constEmitter::emitConst,
-                        holeTargetTypes, holeTargetLocals, boxedHoleArrayLocal, nextFreeLocal, deoptLabel);
-            }
-        };
     }
 
     @Nullable

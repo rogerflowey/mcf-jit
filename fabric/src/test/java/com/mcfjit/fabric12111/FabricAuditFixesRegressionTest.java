@@ -11,7 +11,6 @@ import com.mcfjit.ir.analysis.ScoreEffect;
 import com.mcfjit.ir.analysis.StorageEffect;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
-import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.runtime.ExecOutcome;
@@ -944,18 +943,18 @@ class FabricAuditFixesRegressionTest {
     @Test
     void predicateRuntimeBridgeBlockSetDistinguishesSentinelAndUnknownFromStateWildcard() {
         var emptySentinel = PredicateRuntimeBridge.resolveBlockSet(
-                new PredicateLowerer.BlockSetSpec(List.of(""), List.of(), Map.of()));
+                new PredicateSpecs.BlockSetSpec(List.of(""), List.of(), Map.of()));
         assertFalse(emptySentinel.matchAnyBlock());
         assertTrue(emptySentinel.blocks().isEmpty());
         assertTrue(emptySentinel.tags().isEmpty());
 
         var unknownBlock = PredicateRuntimeBridge.resolveBlockSet(
-                new PredicateLowerer.BlockSetSpec(List.of("minecraft:does_not_exist_12345"), List.of(), Map.of()));
+                new PredicateSpecs.BlockSetSpec(List.of("minecraft:does_not_exist_12345"), List.of(), Map.of()));
         assertFalse(unknownBlock.matchAnyBlock());
         assertTrue(unknownBlock.blocks().isEmpty());
 
         var stateOnlyWildcard = PredicateRuntimeBridge.resolveBlockSet(
-                new PredicateLowerer.BlockSetSpec(List.of(), List.of(), Map.of("lit", "true")));
+                new PredicateSpecs.BlockSetSpec(List.of(), List.of(), Map.of("lit", "true")));
         assertTrue(stateOnlyWildcard.matchAnyBlock());
     }
 
@@ -1446,8 +1445,8 @@ class FabricAuditFixesRegressionTest {
 
         //? if <1.21.2 {
         //net.minecraft.server.level.ServerPlayer dummyPlayer = alloc(net.minecraft.server.level.ServerPlayer.class);
-        //assertTrue(PredicateRuntimeBridge.predPlayerInput(dummyPlayer, com.mcfjit.ir.parser.PredicateLowerer.INPUT_JUMP, com.mcfjit.ir.parser.PredicateLowerer.INPUT_JUMP));
-        //assertFalse(PredicateRuntimeBridge.predPlayerInput(deadExec, com.mcfjit.ir.parser.PredicateLowerer.INPUT_JUMP, com.mcfjit.ir.parser.PredicateLowerer.INPUT_JUMP));
+        //assertTrue(PredicateRuntimeBridge.predPlayerInput(dummyPlayer, PredicateSpecs.INPUT_JUMP, PredicateSpecs.INPUT_JUMP));
+        //assertFalse(PredicateRuntimeBridge.predPlayerInput(deadExec, PredicateSpecs.INPUT_JUMP, PredicateSpecs.INPUT_JUMP));
         //? }
 
         // Layer-1 parametric scoreboard ops replace the old 32-entry MacroSiteCache string parser

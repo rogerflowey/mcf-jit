@@ -6,6 +6,7 @@ import com.mcfjit.ir.interp.VanillaReferenceInterpreter;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import org.junit.jupiter.api.Test;
@@ -106,7 +107,7 @@ class Wave2ARuntimeFix3Test {
             }
         };
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .asyncCompileOpThreshold(50)
                 .build();
@@ -179,7 +180,7 @@ class Wave2ARuntimeFix3Test {
             }
         };
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock()).tier1Threshold(1).build();
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec()).tier1Threshold(1).build();
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
                 cfg, dynamicProvider, mockFallback(packRef, new AtomicInteger()))) {
             AtomicBoolean injectedOnce = new AtomicBoolean(false);
@@ -211,7 +212,7 @@ class Wave2ARuntimeFix3Test {
                 .build();
         AtomicReference<IrPack> packRef = new AtomicReference<>(pack);
         AtomicInteger fallbackCalls = new AtomicInteger(0);
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock()).tier1Threshold(1).build();
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec()).tier1Threshold(1).build();
 
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
                 cfg, LazyFunctionProvider.fromStaticPack(pack), mockFallback(packRef, fallbackCalls))) {
@@ -254,7 +255,7 @@ class Wave2ARuntimeFix3Test {
                         """)
                 .build();
         AtomicReference<IrPack> packRef = new AtomicReference<>(pack);
-        RuntimeConfig strictCfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig strictCfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .strictQuota(true)
                 .build();

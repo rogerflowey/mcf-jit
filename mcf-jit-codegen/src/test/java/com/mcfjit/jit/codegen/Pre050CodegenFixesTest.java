@@ -70,9 +70,9 @@ class Pre050CodegenFixesTest {
                     + "Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;DDDFFI)Z";
 
     private static final CallSiteResolver NOOP_RESOLVER = new CallSiteResolver() {
-        @Override public MutableCallSite resolveDirectCallSite(ResourceId target) { return new MutableCallSite(RuntimeAbiSpec.forMock().plainMethodType()); }
-        @Override public MutableCallSite resolveTagCallSite(ResourceId tagId) { return new MutableCallSite(RuntimeAbiSpec.forMock().plainMethodType()); }
-        @Override public MutableCallSite resolveMacroCallSite(ResourceId target) { return new MutableCallSite(RuntimeAbiSpec.forMock().macroMethodType()); }
+        @Override public MutableCallSite resolveDirectCallSite(ResourceId target) { return new MutableCallSite(MockRuntimeOps.abiSpec().plainMethodType()); }
+        @Override public MutableCallSite resolveTagCallSite(ResourceId tagId) { return new MutableCallSite(MockRuntimeOps.abiSpec().plainMethodType()); }
+        @Override public MutableCallSite resolveMacroCallSite(ResourceId target) { return new MutableCallSite(MockRuntimeOps.abiSpec().macroMethodType()); }
     };
 
     private static FusedMacroPrologueSpec makePrologue(ValueType... holeTypes) {
@@ -161,7 +161,7 @@ class Pre050CodegenFixesTest {
 
     @Test
     void p1_b1_unboxedMacroRejectsObjectDoubleFloatBoolStringificationAndKeepsStringIntUnboxed() {
-        McfBytecodeCompiler compiler = new McfBytecodeCompiler(RuntimeAbiSpec.forMock());
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(MockRuntimeOps.abiSpec());
         SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true);
 
         // OBJECT, DOUBLE, FLOAT, BOOL holes used as ArgKind.STRING / ValueType.STRING MUST fall back to boxed mode!
@@ -262,7 +262,7 @@ class Pre050CodegenFixesTest {
             ConstPool.Builder pool = ConstPool.builder();
             EmitTargetContext ctx = new EmitTargetContext() {
                 @Override public MethodVisitor mv() { return mv; }
-                @Override public RuntimeAbiSpec abi() { return RuntimeAbiSpec.forMock(); }
+                @Override public RuntimeAbiSpec abi() { return MockRuntimeOps.abiSpec(); }
                 @Override public ConstPool.Builder pool() { return pool; }
                 @Override public int stateSlot() { return -1; }
                 @Override public int levelSlot() { return -1; }
@@ -379,7 +379,7 @@ class Pre050CodegenFixesTest {
         ContextLivenessAnalysis cla = new ContextLivenessAnalysis(pack, ea);
         SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(false, false, false);
 
-        McfBytecodeCompiler compiler = new McfBytecodeCompiler(RuntimeAbiSpec.forMock(), 350);
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(MockRuntimeOps.abiSpec(), 350);
         // 1. Verify chunk-splitting path (McfBytecodeCompiler.collectExprLocals) compiles cleanly & passes JVM verifier
         McfBytecodeCompiler.CompiledArtifact chunked = compiler.compileFunction(
                 fn, pack, lowerer, ea, cla, NOOP_RESOLVER);
@@ -548,7 +548,7 @@ class Pre050CodegenFixesTest {
         SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true);
 
         // Tight budget=400 forces CfgMethodOutliner with prologueSpec != null!
-        McfBytecodeCompiler compiler = new McfBytecodeCompiler(RuntimeAbiSpec.forMock(), 400);
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(MockRuntimeOps.abiSpec(), 400);
         McfBytecodeCompiler.CompiledFusedArtifact art = compiler.compileFusedMacro(
                 pack.function(fnId), pack, lowerer, ea, cla, NOOP_RESOLVER,
                 makePrologue(ValueType.OBJECT)); // OBJECT hole forces boxed -> outlined path

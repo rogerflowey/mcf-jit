@@ -8,6 +8,7 @@ import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.jit.codegen.TieredJitEngine;
+import org.objectweb.asm.Type;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -26,6 +27,21 @@ import java.util.concurrent.atomic.AtomicLong;
  * static method contract against real Minecraft server types.
  */
 public final class MockRuntimeOps {
+
+    private static final RuntimeAbiSpec MOCK_ABI = new RuntimeAbiSpec(
+            Type.getInternalName(MockRuntimeOps.class),
+            Type.getInternalName(JitExecState.class),
+            Type.getInternalName(MockWorld.class),
+            Type.getInternalName(MockEntity.class),
+            Type.getInternalName(NbtValue.class),
+            MockWorld.class,
+            MockEntity.class
+    );
+
+    /** Returns the test {@link RuntimeAbiSpec} targeting {@link MockRuntimeOps}, {@link MockWorld}, and {@link MockEntity}. */
+    public static RuntimeAbiSpec abiSpec() {
+        return MOCK_ABI;
+    }
 
     private static final int CACHE_SHARDS = 16;
     private static final int CACHE_PER_SHARD = 256;
@@ -2017,7 +2033,7 @@ public final class MockRuntimeOps {
     public static boolean predBlockMatches(
             JitExecState state, MockWorld level, double x, double y, double z, Object specObj
     ) {
-        return level != null && level.matchesBlockSet(x, y, z, (com.mcfjit.ir.parser.PredicateLowerer.BlockSetSpec) specObj);
+        return level != null && level.matchesBlockSet(x, y, z, (PredicateSpecs.BlockSetSpec) specObj);
     }
 
     public static int predLightLevel(MockWorld level, double x, double y, double z) {
@@ -2033,7 +2049,7 @@ public final class MockRuntimeOps {
     }
 
     public static boolean predEntityType(MockWorld level, MockEntity exec, Object specObj) {
-        return level.matchesEntityTypeSpec(exec, (com.mcfjit.ir.parser.PredicateLowerer.EntityTypeSpec) specObj);
+        return level.matchesEntityTypeSpec(exec, (PredicateSpecs.EntityTypeSpec) specObj);
     }
 
     public static boolean predEntityFlags(MockEntity exec, int reqMask, int expMask) {
@@ -2046,7 +2062,7 @@ public final class MockRuntimeOps {
 
     public static boolean predEntityDistance(MockEntity exec, double ox, double oy, double oz, Object specObj) {
         if (exec == null) return false;
-        var spec = (com.mcfjit.ir.parser.PredicateLowerer.DistanceSpec) specObj;
+        var spec = (PredicateSpecs.DistanceSpec) specObj;
         return spec.matches(ox, oy, oz, exec.x(), exec.y(), exec.z());
     }
 
@@ -2068,7 +2084,7 @@ public final class MockRuntimeOps {
     public static boolean predFluidMatches(
             JitExecState state, MockWorld level, double x, double y, double z, Object specObj
     ) {
-        return level != null && level.matchesFluidSet(x, y, z, (com.mcfjit.ir.parser.PredicateLowerer.FluidSetSpec) specObj);
+        return level != null && level.matchesFluidSet(x, y, z, (PredicateSpecs.FluidSetSpec) specObj);
     }
 
     public static boolean predEntityTeam(MockEntity exec, String expectedTeam) {

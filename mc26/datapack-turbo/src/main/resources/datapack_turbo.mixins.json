@@ -9,7 +9,6 @@
     "AccessorEnchantmentsPredicate",
     "AccessorEntityDataAccessor",
     "AccessorPlayerAdvancements",
-    "AccessorPlayerList",
     "InvokerRecipeCraftedInstance",
     "MixinAdvancementDonePredicate",
     "MixinConsumeItemTrigger",

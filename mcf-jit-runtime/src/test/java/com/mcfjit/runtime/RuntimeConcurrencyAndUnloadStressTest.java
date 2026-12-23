@@ -8,6 +8,7 @@ import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.ir.verify.IrVerifier;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import org.junit.jupiter.api.Test;
@@ -73,7 +74,7 @@ class RuntimeConcurrencyAndUnloadStressTest {
             }
         };
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .asyncCompileOpThreshold(100_000)
                 .verifyIrOnCompile(true)
@@ -99,7 +100,7 @@ class RuntimeConcurrencyAndUnloadStressTest {
         try {
             System.setProperty(HiddenClassLoader.VERIFY_SYS_PROP, "true");
             System.setProperty(HiddenClassLoader.VERIFY_FAIL_FAST_SYS_PROP, "true");
-            RuntimeConfig defaultCfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+            RuntimeConfig defaultCfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                     .tier1Threshold(1)
                     .asyncCompileOpThreshold(100_000)
                     .build();
@@ -171,7 +172,7 @@ class RuntimeConcurrencyAndUnloadStressTest {
             }
         };
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .pipeline(IrPassPipeline.structuralOnly())
                 .tier1Threshold(2)
                 .asyncCompileOpThreshold(4) // Force async compilation on medium functions!
@@ -259,7 +260,7 @@ class RuntimeConcurrencyAndUnloadStressTest {
         IrPack initial = buildVersionedPack(1);
         AtomicReference<IrPack> packRef = new AtomicReference<>(initial);
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .asyncCompileOpThreshold(100_000)
                 .verifyIrOnCompile(true)

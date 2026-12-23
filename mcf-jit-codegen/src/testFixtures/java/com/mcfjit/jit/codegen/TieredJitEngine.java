@@ -154,7 +154,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
     private final Map<ResourceId, MutableCallSite> tagCallSites = new ConcurrentHashMap<>();
 
     public TieredJitEngine(IrPack pack) {
-        this(pack, RuntimeAbiSpec.forMock(), IrPassPipeline.allEnabled(), true,
+        this(pack, MockRuntimeOps.abiSpec(), IrPassPipeline.allEnabled(), true,
                 McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, false, DEFAULT_ASYNC_COMPILE_OP_THRESHOLD);
     }
 

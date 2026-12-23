@@ -53,7 +53,7 @@ class HybridMacroAndInlineCallTest {
         MockEntity jitExec = jitWorld.allEntities().get(0);
 
         VanillaReferenceInterpreter interp = new VanillaReferenceInterpreter(pack);
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
@@ -130,7 +130,7 @@ class HybridMacroAndInlineCallTest {
                 callerId, interpWorld, interpWorld.allEntities().get(0), 0, 64, 0, 0, 0,
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(callerId);
         jit.compileNow(workerId);
@@ -180,7 +180,7 @@ class HybridMacroAndInlineCallTest {
                 "minecraft:overworld", AnchorKind.FEET, args,
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
@@ -241,7 +241,7 @@ class HybridMacroAndInlineCallTest {
                 e -> e instanceof Expr.Query q && q.desc() == OpRegistry.PRED_RANDOM_CHANCE);
         assertEquals(1, nativeRngPreds, "Expected inline SNBT random_chance predicate to lower to PRED_RANDOM_CHANCE");
 
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         jit.compileNow(dynId);
         jit.compileNow(predId);

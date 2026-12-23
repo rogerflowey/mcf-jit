@@ -1,5 +1,9 @@
 // Pure Java 21+ MC-version-independent IR module (P0: Design Forward; 1.20.1 frozen on legacy/mc-1.20.1).
 // Strictly ZERO external compile dependencies and ZERO net.minecraft.* imports!
+plugins {
+    `java-test-fixtures`
+}
+
 tasks.withType<JavaCompile>().configureEach {
     options.release.set(21)
 }

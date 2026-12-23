@@ -65,9 +65,9 @@ class Phase2Domain1MicroOpsTest {
                     + "Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;DDDFFI)Z";
 
     private static final CallSiteResolver NOOP_RESOLVER = new CallSiteResolver() {
-        @Override public MutableCallSite resolveDirectCallSite(ResourceId target) { return new MutableCallSite(RuntimeAbiSpec.forMock().plainMethodType()); }
-        @Override public MutableCallSite resolveTagCallSite(ResourceId tagId) { return new MutableCallSite(RuntimeAbiSpec.forMock().plainMethodType()); }
-        @Override public MutableCallSite resolveMacroCallSite(ResourceId target) { return new MutableCallSite(RuntimeAbiSpec.forMock().macroMethodType()); }
+        @Override public MutableCallSite resolveDirectCallSite(ResourceId target) { return new MutableCallSite(MockRuntimeOps.abiSpec().plainMethodType()); }
+        @Override public MutableCallSite resolveTagCallSite(ResourceId tagId) { return new MutableCallSite(MockRuntimeOps.abiSpec().plainMethodType()); }
+        @Override public MutableCallSite resolveMacroCallSite(ResourceId target) { return new MutableCallSite(MockRuntimeOps.abiSpec().macroMethodType()); }
     };
 
     /** Counting spy for {@link BridgeDomain#SCORE} delegating to {@link MockRuntimeOps}. */
@@ -219,13 +219,13 @@ class Phase2Domain1MicroOpsTest {
         for (BridgeDomain d : BridgeDomain.values()) {
             domains.put(d, MockRuntimeOps.class);
         }
-        assertDoesNotThrow(() -> RuntimeBridgeContract.verifyImplementation(RuntimeAbiSpec.forMock(), domains));
+        assertDoesNotThrow(() -> RuntimeBridgeContract.verifyImplementation(MockRuntimeOps.abiSpec(), domains));
     }
 
     @Test
     void scoreResolveObjectiveDeduplicatesAcrossThreeConsecutiveMutationsWhileStaticMem2RegRemainsIntact() {
         CountingScoreOps.RESOLVE_OBJECTIVE_CALLS.set(0);
-        RuntimeAbiSpec spyAbi = RuntimeAbiSpec.forMock()
+        RuntimeAbiSpec spyAbi = MockRuntimeOps.abiSpec()
                 .withDomainOwnerClasses(Map.of(BridgeDomain.SCORE, CountingScoreOps.class));
 
         ResourceId fnId = new ResourceId("p2", "score_resolve_cse_and_static_mem2reg");
@@ -295,7 +295,7 @@ class Phase2Domain1MicroOpsTest {
     @Test
     void fnResolveDeduplicatesAcrossNonBarrierCodeAndRespectsInvokeResolvedBarrier() {
         CountingCommandOps.FN_RESOLVE_CALLS.set(0);
-        RuntimeAbiSpec spyAbi = RuntimeAbiSpec.forMock()
+        RuntimeAbiSpec spyAbi = MockRuntimeOps.abiSpec()
                 .withDomainOwnerClasses(Map.of(BridgeDomain.COMMAND, CountingCommandOps.class));
 
         ResourceId calleeId = new ResourceId("p2", "callee");
@@ -428,7 +428,7 @@ class Phase2Domain1MicroOpsTest {
         EffectAnalyzer effects = new EffectAnalyzer(pack);
         ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(pack, effects);
         SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true);
-        McfBytecodeCompiler compiler = new McfBytecodeCompiler(RuntimeAbiSpec.forMock());
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(MockRuntimeOps.abiSpec());
         McfBytecodeCompiler.CompiledFusedArtifact art = compiler.compileFusedMacro(
                 pack.function(fnId), pack, lowerer, effects, liveness, NOOP_RESOLVER,
                 makeStringObjectPrologue(ValueType.STRING, ValueType.INT, ValueType.STRING, ValueType.STRING));
@@ -542,7 +542,7 @@ class Phase2Domain1MicroOpsTest {
         TieredJitEngine engine = new TieredJitEngine(pack);
         EffectAnalyzer effects = new EffectAnalyzer(pack);
         ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(pack, effects);
-        McfBytecodeCompiler compiler = new McfBytecodeCompiler(RuntimeAbiSpec.forMock());
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(MockRuntimeOps.abiSpec());
         McfBytecodeCompiler.CompiledFusedArtifact art = compiler.compileFusedMacro(
                 pack.function(callerId), pack, new SemanticToCfgLowerer(true, true, true),
                 effects, liveness, NOOP_RESOLVER, makeStringObjectPrologue(ValueType.STRING));

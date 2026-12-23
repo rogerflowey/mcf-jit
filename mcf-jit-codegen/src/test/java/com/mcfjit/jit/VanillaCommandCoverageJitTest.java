@@ -7,6 +7,7 @@ import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
@@ -85,7 +86,7 @@ class VanillaCommandCoverageJitTest {
 
         MockWorld jitW = interpW.deepCopy();
 
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         ResourceId mainId = ResourceId.parse("demo:main");
         jit.compileNow(mainId);
@@ -154,7 +155,7 @@ class VanillaCommandCoverageJitTest {
         interpW.setBlockData(5, 64, 5, bd);
 
         MockWorld jitW = interpW.deepCopy();
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         ResourceId fnId = ResourceId.parse("demo:exec_all");
         jit.compileNow(fnId);
@@ -233,7 +234,7 @@ class VanillaCommandCoverageJitTest {
         interpW.setGameTime(12345L);
 
         MockWorld jitW = interpW.deepCopy();
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         ResourceId fnId = ResourceId.parse("demo:gameplay");
         jit.compileNow(fnId);
@@ -258,7 +259,7 @@ class VanillaCommandCoverageJitTest {
         IrPack snapPack = new McFunctionParser.PackSourceBuilder()
                 .function("demo:snap_test", "execute as @a run summon minecraft:marker ~ ~ ~ {Tags:[\"m\"]}")
                 .build();
-        TieredJitEngine snapJit = new TieredJitEngine(snapPack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine snapJit = new TieredJitEngine(snapPack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
         ResourceId snapId = ResourceId.parse("demo:snap_test");
         snapJit.compileNow(snapId);

@@ -50,7 +50,7 @@ class Stage3BShadowSpillFrameTest {
     };
 
     private static TieredJitEngine newEngine(IrPack pack) {
-        return new TieredJitEngine(pack, RuntimeAbiSpec.forMock(), IrPassPipeline.allEnabled(),
+        return new TieredJitEngine(pack, MockRuntimeOps.abiSpec(), IrPassPipeline.allEnabled(),
                 true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, false);
     }
 
@@ -430,7 +430,7 @@ class Stage3BShadowSpillFrameTest {
                 true
         );
 
-        McfBytecodeCompiler compiler = new McfBytecodeCompiler(RuntimeAbiSpec.forMock());
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(MockRuntimeOps.abiSpec());
         McfBytecodeCompiler.CompiledArtifact art = compiler.compileLowered(lf, NOOP_RESOLVER);
         HiddenClassLoader.LoadedClass loaded = HiddenClassLoader.defineHidden(
                 art.bytecode(), art.constPool(), art.entryMethodName(),
@@ -557,7 +557,7 @@ class Stage3BShadowSpillFrameTest {
                 .addFunction(PARSER.parseFunction(bigId, big.toString(), Map.of("s", ObjectiveKind.DUMMY)))
                 .build();
         try (TieredJitEngine jit = new TieredJitEngine(
-                bigPack, RuntimeAbiSpec.forMock(), IrPassPipeline.allEnabled(), true, 400, 1, false)) {
+                bigPack, MockRuntimeOps.abiSpec(), IrPassPipeline.allEnabled(), true, 400, 1, false)) {
             jit.compileNow(bigId);
             MockWorld wJit = new MockWorld();
             MockWorld wRef = new MockWorld();

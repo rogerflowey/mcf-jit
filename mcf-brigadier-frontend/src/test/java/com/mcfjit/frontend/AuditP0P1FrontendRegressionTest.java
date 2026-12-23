@@ -22,7 +22,6 @@ import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.analysis.ScoreEffect;
 import com.mcfjit.ir.analysis.StorageEffect;
 import com.mcfjit.ir.model.*;
-import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.ResultConsumer;
 import com.mojang.brigadier.arguments.ArgumentType;
@@ -418,7 +417,7 @@ final class AuditP0P1FrontendRegressionTest {
                 IrPack.AUTHORITATIVE_SNAPSHOT_KEY, ObjectiveKind.DUMMY,
                 "known_dummy", ObjectiveKind.DUMMY
         );
-        var opts = new JsonPredicateLowerer.Options(null, authKinds, PredicateLowerer.ContextMode.COMMAND, null);
+        var opts = new JsonPredicateLowerer.Options(null, authKinds, PredicateSpecs.ContextMode.COMMAND, null);
         var unknownObj = JsonPredicateLowerer.DEFAULT.lower(JsonParser.parseString(
                 "{\"condition\":\"minecraft:entity_scores\",\"entity\":\"this\",\"scores\":{\"missing_obj\":1}}"), null, opts);
         assertTrue(unknownObj.expr().toString().contains("isDummy=false"),

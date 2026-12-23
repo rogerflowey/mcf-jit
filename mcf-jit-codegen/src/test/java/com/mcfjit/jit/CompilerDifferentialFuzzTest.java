@@ -14,6 +14,7 @@ import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.ir.verify.IrVerifier;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.CallSiteResolver;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
@@ -45,8 +46,8 @@ class CompilerDifferentialFuzzTest {
     private static final McFunctionParser PARSER = new McFunctionParser();
 
     private static final CallSiteResolver DUMMY_RESOLVER = new CallSiteResolver() {
-        private final MutableCallSite plainSite = new MutableCallSite(RuntimeAbiSpec.forMock().plainMethodType());
-        private final MutableCallSite macroSite = new MutableCallSite(RuntimeAbiSpec.forMock().macroMethodType());
+        private final MutableCallSite plainSite = new MutableCallSite(MockRuntimeOps.abiSpec().plainMethodType());
+        private final MutableCallSite macroSite = new MutableCallSite(MockRuntimeOps.abiSpec().macroMethodType());
         @Override public MutableCallSite resolveDirectCallSite(ResourceId target) { return plainSite; }
         @Override public MutableCallSite resolveTagCallSite(ResourceId tagId) { return plainSite; }
         @Override public MutableCallSite resolveMacroCallSite(ResourceId target) { return macroSite; }
@@ -148,8 +149,8 @@ class CompilerDifferentialFuzzTest {
     @Test
     void randomizedJsonPredicateDifferentialFuzz200IterationsNormalAndOutlined() throws Throwable {
         Random rng = new Random(0xBEEF_98ED_2026L);
-        PredicateBytecodeCompiler normalCompiler = new PredicateBytecodeCompiler(RuntimeAbiSpec.forMock());
-        PredicateBytecodeCompiler stressCompiler = new PredicateBytecodeCompiler(RuntimeAbiSpec.forMock(), 400);
+        PredicateBytecodeCompiler normalCompiler = new PredicateBytecodeCompiler(MockRuntimeOps.abiSpec());
+        PredicateBytecodeCompiler stressCompiler = new PredicateBytecodeCompiler(MockRuntimeOps.abiSpec(), 400);
 
         for (int iter = 0; iter < 200; iter++) {
             Map<String, String> refTable = new LinkedHashMap<>();
@@ -165,11 +166,11 @@ class CompilerDifferentialFuzzTest {
             String json = generateRandomPredicateJson(rng, 0);
             Map<String, ObjectiveKind> objKinds = Map.of("s", ObjectiveKind.DUMMY, "t", ObjectiveKind.DUMMY, "crit", ObjectiveKind.CRITERION);
 
-            PredicateLowerer.LowerResult lr = PredicateLowerer.lowerInline(
+            PredicateSpecs.LowerResult lr = PredicateLowerer.lowerInline(
                     json,
                     refTable::get,
                     objKinds,
-                    PredicateLowerer.ContextMode.COMMAND);
+                    PredicateSpecs.ContextMode.COMMAND);
 
             // Compile with BOTH normal and aggressive-outliner budgets and verify every classfile via CheckClassAdapter!
             PredicateBytecodeCompiler.CompiledPredicateArtifact normalArt = normalCompiler.compile("fuzz_n_" + iter, lr.expr());
@@ -268,7 +269,7 @@ class CompilerDifferentialFuzzTest {
         installCallbackMutatingOpaqueHandler(wJitNormal, seed);
         MockEntity eJitNormal = wJitNormal.allEntities().get(0);
         try (TieredJitEngine jitNormal = new TieredJitEngine(
-                rawPack, RuntimeAbiSpec.forMock(), IrPassPipeline.structuralOnly(),
+                rawPack, MockRuntimeOps.abiSpec(), IrPassPipeline.structuralOnly(),
                 true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true, 100_000, false, true)) {
             jitNormal.compileNow(entryId);
             JitExecState st = new JitExecState();
@@ -290,7 +291,7 @@ class CompilerDifferentialFuzzTest {
         installCallbackMutatingOpaqueHandler(wJitStress, seed);
         MockEntity eJitStress = wJitStress.allEntities().get(0);
         try (TieredJitEngine jitStress = new TieredJitEngine(
-                rawPack, RuntimeAbiSpec.forMock(), IrPassPipeline.allEnabled(),
+                rawPack, MockRuntimeOps.abiSpec(), IrPassPipeline.allEnabled(),
                 true, 500, 1, true, 100_000, false, true)) {
             jitStress.compileNow(entryId);
             JitExecState st = new JitExecState();
@@ -313,7 +314,7 @@ class CompilerDifferentialFuzzTest {
         EffectAnalyzer effects = am.effects(optPack);
         ContextLivenessAnalysis liveness = am.contextLiveness(optPack);
         SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true);
-        McfBytecodeCompiler compiler = new McfBytecodeCompiler(RuntimeAbiSpec.forMock(), splitBudgetBytes);
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(MockRuntimeOps.abiSpec(), splitBudgetBytes);
 
         for (IrFunction fn : optPack.functions().values()) {
             if (fn.kind() == FunctionKind.DYNAMIC_MACRO) continue;

@@ -63,3 +63,26 @@ tasks.processResources {
         )
     }
 }
+
+val harnessJar = tasks.register<Jar>("harnessJar") {
+    archiveClassifier.set("harness")
+    destinationDirectory.set(layout.buildDirectory.dir("harness-libs"))
+    from(sourceSets["test"].output)
+    include(
+        "com/mcfjit/turbo/AdvancementBenchmarkRunner*.class",
+        "com/mcfjit/turbo/DatapackTurboHarnessMod*.class",
+        "com/mcfjit/turbo/mixin/AccessorPlayerList*.class",
+        "com/mcfjit/turbo/mixin/MixinPlayerAdvancementsBench*.class",
+        "fabric.mod.json",
+        "datapack_turbo_harness.mixins.json"
+    )
+}
+
+configurations.create("harnessElements") {
+    isCanBeConsumed = true
+    isCanBeResolved = false
+}
+
+artifacts {
+    add("harnessElements", harnessJar)
+}

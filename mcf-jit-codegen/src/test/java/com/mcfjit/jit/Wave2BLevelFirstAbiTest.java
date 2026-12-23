@@ -8,6 +8,7 @@ import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
@@ -31,7 +32,7 @@ final class Wave2BLevelFirstAbiTest {
     private static TieredJitEngine newEngine(IrPack pack, int splitBudgetBytes) {
         return new TieredJitEngine(
                 pack,
-                RuntimeAbiSpec.forMock(),
+                MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(),
                 true,
                 splitBudgetBytes,
@@ -353,7 +354,7 @@ final class Wave2BLevelFirstAbiTest {
 
     @Test
     void p1_11_entityPropertiesLocationUsesCallerLevelMatchingVanilla() throws Throwable {
-        PredicateBytecodeCompiler compiler = new PredicateBytecodeCompiler(RuntimeAbiSpec.forMock());
+        PredicateBytecodeCompiler compiler = new PredicateBytecodeCompiler(MockRuntimeOps.abiSpec());
 
         MockWorld overworld = new MockWorld();
         overworld.setBlock(10, 64, 20, "minecraft:stone");

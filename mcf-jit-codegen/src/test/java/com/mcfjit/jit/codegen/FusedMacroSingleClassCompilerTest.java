@@ -91,9 +91,9 @@ class FusedMacroSingleClassCompilerTest {
     }
 
     private static final CallSiteResolver NOOP_RESOLVER = new CallSiteResolver() {
-        @Override public MutableCallSite resolveDirectCallSite(ResourceId target) { return new MutableCallSite(RuntimeAbiSpec.forMock().plainMethodType()); }
-        @Override public MutableCallSite resolveTagCallSite(ResourceId tagId) { return new MutableCallSite(RuntimeAbiSpec.forMock().plainMethodType()); }
-        @Override public MutableCallSite resolveMacroCallSite(ResourceId target) { return new MutableCallSite(RuntimeAbiSpec.forMock().macroMethodType()); }
+        @Override public MutableCallSite resolveDirectCallSite(ResourceId target) { return new MutableCallSite(MockRuntimeOps.abiSpec().plainMethodType()); }
+        @Override public MutableCallSite resolveTagCallSite(ResourceId tagId) { return new MutableCallSite(MockRuntimeOps.abiSpec().plainMethodType()); }
+        @Override public MutableCallSite resolveMacroCallSite(ResourceId target) { return new MutableCallSite(MockRuntimeOps.abiSpec().macroMethodType()); }
     };
 
     private static FusedMacroPrologueSpec makePrologueSpec(ValueType... holeTypes) {
@@ -259,7 +259,7 @@ class FusedMacroSingleClassCompilerTest {
         ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(pack, effects);
         SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true);
 
-        McfBytecodeCompiler compiler = new McfBytecodeCompiler(RuntimeAbiSpec.forMock());
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(MockRuntimeOps.abiSpec());
         McfBytecodeCompiler.CompiledFusedArtifact art = compiler.compileFusedMacro(
                 optFn, pack, lowerer, effects, liveness, NOOP_RESOLVER,
                 makePrologueSpec(ValueType.INT, ValueType.DOUBLE, ValueType.FLOAT));
@@ -384,7 +384,7 @@ class FusedMacroSingleClassCompilerTest {
         SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true);
 
         // Tight budget=400 forces CfgMethodOutliner inside the SAME single HiddenClass!
-        McfBytecodeCompiler compiler = new McfBytecodeCompiler(RuntimeAbiSpec.forMock(), 400);
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(MockRuntimeOps.abiSpec(), 400);
         McfBytecodeCompiler.CompiledFusedArtifact art = compiler.compileFusedMacro(
                 optFn, pack, lowerer, effects, liveness, NOOP_RESOLVER,
                 makePrologueSpec(ValueType.STRING, ValueType.INT));

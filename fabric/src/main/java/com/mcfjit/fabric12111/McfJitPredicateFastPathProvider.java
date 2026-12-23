@@ -9,7 +9,7 @@ import com.mcfjit.ir.model.OpDesc;
 import com.mcfjit.ir.model.OpRegistry;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.model.StateLoc;
-import com.mcfjit.ir.parser.PredicateLowerer;
+import com.mcfjit.ir.model.PredicateSpecs;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.PredicateBytecodeCompiler;
@@ -53,7 +53,7 @@ import java.util.function.Function;
  *       per-server {@code enabled} flag and bounded {@link BoundedReadCache}.</li>
  *   <li><b>Unified Gson-native lowering (ADR-8)</b>: encodes {@link LootItemCondition} once via
  *       {@link LootItemCondition#DIRECT_CODEC} directly to {@link JsonElement} and lowers via
- *       {@link JsonPredicateLowerer} ({@link PredicateLowerer.ContextMode#LOOT_CONTEXT}).</li>
+ *       {@link JsonPredicateLowerer} ({@link PredicateSpecs.ContextMode#LOOT_CONTEXT}).</li>
  *   <li><b>Mixed partial-native compilation with {@link LootContext} passthrough</b>: residual
  *       sub-predicates (such as {@code random_chance} or non-{@code this} entity targets) are
  *       pre-decoded ONCE at compile time into live {@link LootItemCondition} objects embedded in
@@ -394,8 +394,8 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
             Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker(ops);
 
             JsonPredicateLowerer.Options opts = new JsonPredicateLowerer.Options(
-                    refResolver, objKinds, PredicateLowerer.ContextMode.LOOT_CONTEXT, unpacker::decodeResidualPredicate);
-            PredicateLowerer.LowerResult lr = JsonPredicateLowerer.DEFAULT.lower(encodedJson, condition, null, opts);
+                    refResolver, objKinds, PredicateSpecs.ContextMode.LOOT_CONTEXT, unpacker::decodeResidualPredicate);
+            PredicateSpecs.LowerResult lr = JsonPredicateLowerer.DEFAULT.lower(encodedJson, condition, null, opts);
 
             // Promote when fully native OR mixed partial-native (at least 1 native leaf short-circuiting residual leaves),
             // AND require every residual leaf to be compile-time pre-decoded (FrontendOps.PRED_RESIDUAL_COND) with zero

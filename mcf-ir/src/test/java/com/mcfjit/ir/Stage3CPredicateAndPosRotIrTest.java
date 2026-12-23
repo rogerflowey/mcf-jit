@@ -48,7 +48,7 @@ class Stage3CPredicateAndPosRotIrTest {
                   }
                 }
                 """;
-        PredicateLowerer.LowerResult lr = PredicateLowerer.lowerInline(json);
+        PredicateSpecs.LowerResult lr = PredicateLowerer.lowerInline(json);
         assertTrue(lr.fullyNative(), "team predicate should lower 100% natively");
         assertEquals(1, lr.nativeLeafCount());
         assertEquals(0, lr.fallbackLeafCount());
@@ -87,7 +87,7 @@ class Stage3CPredicateAndPosRotIrTest {
                   }
                 }
                 """;
-        PredicateLowerer.LowerResult lr = PredicateLowerer.lowerInline(waterSource);
+        PredicateSpecs.LowerResult lr = PredicateLowerer.lowerInline(waterSource);
         assertTrue(lr.fullyNative());
         assertTrue(lr.expr().toString().contains("pred.fluid_matches"));
 
@@ -112,7 +112,7 @@ class Stage3CPredicateAndPosRotIrTest {
                   }
                 }
                 """;
-        PredicateLowerer.LowerResult tagLr = PredicateLowerer.lowerInline(tagJson);
+        PredicateSpecs.LowerResult tagLr = PredicateLowerer.lowerInline(tagJson);
         assertTrue(tagLr.fullyNative());
         assertTrue(evalPred(tagLr.expr(), world, null, 2.5, 64.5, 2.5));
         assertFalse(evalPred(tagLr.expr(), world, null, 4.5, 64.5, 2.5));
@@ -126,7 +126,7 @@ class Stage3CPredicateAndPosRotIrTest {
                   }
                 }
                 """;
-        PredicateLowerer.LowerResult emptyLr = PredicateLowerer.lowerInline(emptyList);
+        PredicateSpecs.LowerResult emptyLr = PredicateLowerer.lowerInline(emptyList);
         assertTrue(emptyLr.fullyNative());
         assertEquals(Expr.FALSE, emptyLr.expr());
 
@@ -142,7 +142,7 @@ class Stage3CPredicateAndPosRotIrTest {
                   }
                 }
                 """;
-        PredicateLowerer.LowerResult rangedLr = PredicateLowerer.lowerInline(rangedState);
+        PredicateSpecs.LowerResult rangedLr = PredicateLowerer.lowerInline(rangedState);
         assertFalse(rangedLr.fullyNative(), "Ranged fluid state must fail closed to residual fallback");
         assertEquals(1, rangedLr.fallbackLeafCount());
     }
@@ -160,7 +160,7 @@ class Stage3CPredicateAndPosRotIrTest {
                   }
                 }
                 """;
-        PredicateLowerer.LowerResult lr = PredicateLowerer.lowerInline(stepStone);
+        PredicateSpecs.LowerResult lr = PredicateLowerer.lowerInline(stepStone);
         assertTrue(lr.fullyNative());
         assertTrue(lr.expr().toString().contains("pred.stepping_on_ready"));
         assertTrue(lr.expr().toString().contains("pred.entity_on_pos_y"));
@@ -182,7 +182,7 @@ class Stage3CPredicateAndPosRotIrTest {
         String emptyStep = """
                 {"condition":"minecraft:entity_properties","entity":"this","predicate":{"stepping_on":{}}}
                 """;
-        PredicateLowerer.LowerResult emptyLr = PredicateLowerer.lowerInline(emptyStep);
+        PredicateSpecs.LowerResult emptyLr = PredicateLowerer.lowerInline(emptyStep);
         assertTrue(emptyLr.fullyNative());
         assertTrue(emptyLr.expr().toString().contains("pred.stepping_on_ready"));
         assertTrue(evalPred(emptyLr.expr(), world, grounded, 0, 0, 0));
@@ -201,7 +201,7 @@ class Stage3CPredicateAndPosRotIrTest {
                   }
                 }
                 """;
-        PredicateLowerer.LowerResult mixedLr = PredicateLowerer.lowerInline(mixedStep);
+        PredicateSpecs.LowerResult mixedLr = PredicateLowerer.lowerInline(mixedStep);
         assertFalse(mixedLr.fullyNative());
         assertTrue(mixedLr.nativeLeafCount() >= 1);
         assertEquals(1, mixedLr.fallbackLeafCount());
@@ -223,7 +223,7 @@ class Stage3CPredicateAndPosRotIrTest {
                   }
                 }
                 """;
-        PredicateLowerer.LowerResult lr = PredicateLowerer.lowerInline(nativeJson);
+        PredicateSpecs.LowerResult lr = PredicateLowerer.lowerInline(nativeJson);
         assertTrue(lr.fullyNative(), "MC 26.3+ prefixed Bucket-A keys must lower 100% natively");
         assertEquals(6, lr.nativeLeafCount());
 
@@ -258,7 +258,7 @@ class Stage3CPredicateAndPosRotIrTest {
                   }
                 }
                 """;
-        PredicateLowerer.LowerResult resLr = PredicateLowerer.lowerInline(nonEmptyVehicle);
+        PredicateSpecs.LowerResult resLr = PredicateLowerer.lowerInline(nonEmptyVehicle);
         assertFalse(resLr.fullyNative());
         assertEquals(1, resLr.nativeLeafCount(), "Only team should be native; non-empty vehicle and slots stay residual");
         assertEquals(1, resLr.fallbackLeafCount());

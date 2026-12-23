@@ -9,6 +9,7 @@ import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
 import com.mcfjit.jit.codegen.TieredJitEngine;
@@ -67,7 +68,7 @@ class JitMicrobenchmarkTest {
         MockEntity e2 = w2.allEntities().get(0);
 
         VanillaReferenceInterpreter interp = new VanillaReferenceInterpreter(pack);
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, false);
         MethodHandle mh = jit.compileNow(fnId).entryHandle();
         JitExecState st = new JitExecState();
@@ -121,7 +122,7 @@ class JitMicrobenchmarkTest {
         MockEntity e2 = w2.allEntities().get(0);
 
         VanillaReferenceInterpreter interp = new VanillaReferenceInterpreter(pack);
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, false);
         MethodHandle mh = jit.compileNow(fnId).entryHandle();
         JitExecState st = new JitExecState();
@@ -185,7 +186,7 @@ class JitMicrobenchmarkTest {
         MockEntity e2 = w2.allEntities().get(0);
 
         VanillaReferenceInterpreter interp = new VanillaReferenceInterpreter(pack);
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, false);
         MethodHandle mh = jit.compileNow(fnId).entryHandle();
         JitExecState st = new JitExecState();
@@ -243,7 +244,7 @@ class JitMicrobenchmarkTest {
         MockEntity e2 = w2.allEntities().get(0);
 
         VanillaReferenceInterpreter interp = new VanillaReferenceInterpreter(pack);
-        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+        TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, false);
         MethodHandle mh = jit.compileNow(fnId).entryHandle();
         JitExecState st = new JitExecState();

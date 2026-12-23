@@ -3,7 +3,6 @@ package com.mcfjit.runtime;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
-import com.mcfjit.jit.codegen.TieredJitEngine;
 
 import java.util.Objects;
 import java.util.function.UnaryOperator;
@@ -27,6 +26,7 @@ public record RuntimeConfig(
         boolean verifyIrOnCompile
 ) {
     public static final int DEFAULT_TIER1_THRESHOLD = 4;
+    public static final int DEFAULT_ASYNC_COMPILE_OP_THRESHOLD = 200;
     public static final int DEFAULT_MAX_PENDING_ASYNC_QUEUE = 1024;
     public static final int DEFAULT_STATE_POOL_MAX_SIZE = 16;
 
@@ -125,7 +125,7 @@ public record RuntimeConfig(
         private boolean enableSlotPromotion = true;
         private int splitBudgetBytes = McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES;
         private int tier1Threshold = DEFAULT_TIER1_THRESHOLD;
-        private int asyncCompileOpThreshold = TieredJitEngine.DEFAULT_ASYNC_COMPILE_OP_THRESHOLD;
+        private int asyncCompileOpThreshold = DEFAULT_ASYNC_COMPILE_OP_THRESHOLD;
         private boolean verifyBytecodeOnCompile = false;
         private boolean verifyIrOnCompile = false;
         private int maxPendingAsyncQueue = DEFAULT_MAX_PENDING_ASYNC_QUEUE;

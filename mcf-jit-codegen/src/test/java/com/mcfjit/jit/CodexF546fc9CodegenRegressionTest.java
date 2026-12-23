@@ -162,10 +162,10 @@ class CodexF546fc9CodegenRegressionTest {
         IrPack pack = IrPack.builder().objectiveKind("obj", ObjectiveKind.DUMMY).addFunction(fn).build();
         LoweredFunction lowered = new SemanticToCfgLowerer(true).lower(fn, pack);
 
-        McfBytecodeCompiler compiler = new McfBytecodeCompiler(RuntimeAbiSpec.forMock());
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(MockRuntimeOps.abiSpec());
         McfBytecodeCompiler.CompiledArtifact art = compiler.compileLowered(lowered, null);
         HiddenClassLoader.LoadedClass loaded = HiddenClassLoader.defineHidden(
-                art.bytecode(), art.constPool(), art.entryMethodName(), RuntimeAbiSpec.forMock().plainMethodType());
+                art.bytecode(), art.constPool(), art.entryMethodName(), MockRuntimeOps.abiSpec().plainMethodType());
 
         MockWorld world = new MockWorld();
         JitExecState state = new JitExecState();
@@ -184,7 +184,7 @@ class CodexF546fc9CodegenRegressionTest {
         IrFunction opt = IrPassPipeline.allEnabled().run(pack).function(fn.id());
         LoweredFunction lowered = new SemanticToCfgLowerer(true).lower(opt, pack);
 
-        McfBytecodeCompiler compiler = new McfBytecodeCompiler(RuntimeAbiSpec.forMock());
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(MockRuntimeOps.abiSpec());
         McfBytecodeCompiler.CompiledArtifact art = compiler.compileLowered(lowered, null);
 
         boolean foundSlot = false;

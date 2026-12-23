@@ -48,7 +48,7 @@ final class Wave3IrP1RegressionTest {
 
         var skyRes = PredicateLowerer.lowerInline(
                 "{\"condition\":\"minecraft:location_check\",\"predicate\":{\"can_see_sky\":true}}",
-                null, Map.of(), PredicateLowerer.ContextMode.COMMAND);
+                null, Map.of(), PredicateSpecs.ContextMode.COMMAND);
         assertFalse(exprContainsQuery(skyRes.expr(), OpRegistry.POS_LOADED_IN_BOUNDS));
         assertFalse(exprContainsQuery(skyRes.expr(), OpRegistry.CHUNK_LOADED));
         assertTrue(exprContainsQuery(skyRes.expr(), OpRegistry.PRED_CAN_SEE_SKY));
@@ -67,7 +67,7 @@ final class Wave3IrP1RegressionTest {
                 "{\"condition\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"distance\":{}}}"
         );
         for (String p : preds) {
-            var res = PredicateLowerer.lowerInline(p, null, Map.of(), PredicateLowerer.ContextMode.LOOT_CONTEXT);
+            var res = PredicateLowerer.lowerInline(p, null, Map.of(), PredicateSpecs.ContextMode.LOOT_CONTEXT);
             assertTrue(res.fullyNative());
             assertTrue(res.usesOrigin());
             assertTrue(exprReferencesOriginCtx(res.expr()),
@@ -293,8 +293,8 @@ final class Wave3IrP1RegressionTest {
         String deepObj = "{\"a\":".repeat(600) + "1" + "}".repeat(600);
         assertThrows(IllegalArgumentException.class, () -> NbtValue.parseSnbt(deepArr));
         assertThrows(IllegalArgumentException.class, () -> NbtValue.parseSnbt(deepObj));
-        assertThrows(IllegalArgumentException.class, () -> PredicateLowerer.parseJsonOrSnbt(deepArr));
-        assertThrows(IllegalArgumentException.class, () -> PredicateLowerer.parseJsonOrSnbt(deepObj));
+        assertThrows(IllegalArgumentException.class, () -> JsonSnbtCodec.parseJsonOrSnbt(deepArr));
+        assertThrows(IllegalArgumentException.class, () -> JsonSnbtCodec.parseJsonOrSnbt(deepObj));
         // MiniJson depth cap: must NOT throw StackOverflowError; predicateJson catches IllegalArgumentException -> OpaquePredicate
         IrPack deepPack = new McFunctionParser.PackSourceBuilder()
                 .predicateJson("test:deep", deepObj).build();
@@ -326,8 +326,8 @@ final class Wave3IrP1RegressionTest {
         for (String truncated : List.of("{\"a\":1,", "[1,", "[I; 1,", "{\"a\":1")) {
             assertThrows(IllegalArgumentException.class, () -> NbtValue.parseSnbt(truncated),
                     "NbtValue.parseSnbt must reject truncated input: " + truncated);
-            assertThrows(IllegalArgumentException.class, () -> PredicateLowerer.parseJsonOrSnbt(truncated),
-                    "PredicateLowerer.parseJsonOrSnbt must reject truncated input: " + truncated);
+            assertThrows(IllegalArgumentException.class, () -> JsonSnbtCodec.parseJsonOrSnbt(truncated),
+                    "JsonSnbtCodec.parseJsonOrSnbt must reject truncated input: " + truncated);
         }
         // MiniJson truncated JSON -> must fail parsing (predicateJson catches -> OpaquePredicate, NOT RandomChance!)
         IrPack truncPack = new McFunctionParser.PackSourceBuilder()

@@ -41,7 +41,6 @@ dependencies {
     implementation(project(":mcf-brigadier-frontend")) {
         exclude(group = "com.mojang", module = "brigadier")
         exclude(group = "com.google.code.gson", module = "gson")
-        exclude(group = "org.ow2.asm")
     }
     implementation(project(":mcf-jit-codegen")) {
         exclude(group = "org.ow2.asm")
@@ -59,6 +58,10 @@ dependencies {
     include(project(":mcf-jit-codegen"))
     include(project(":mcf-jit-runtime"))
     include(project(":datapack-turbo:$mcVersion"))
+
+    testImplementation(testFixtures(project(":mcf-ir")))
+    testImplementation(testFixtures(project(":mcf-jit-codegen")))
+    testImplementation(project(path = ":datapack-turbo:$mcVersion", configuration = "harnessElements"))
 }
 
 tasks.processResources {
@@ -72,11 +75,12 @@ tasks.processResources {
     }
 }
 
-val conformanceJvmArgsProp = findProperty("conformanceJvmArgs")?.toString()
-if (!conformanceJvmArgsProp.isNullOrBlank()) {
-    loom {
-        runs {
-            named("server") {
+loom {
+    runs {
+        named("server") {
+            source(sourceSets.test.get())
+            val conformanceJvmArgsProp = findProperty("conformanceJvmArgs")?.toString()
+            if (!conformanceJvmArgsProp.isNullOrBlank()) {
                 conformanceJvmArgsProp.split(" ").filter { it.isNotBlank() }.forEach { vmArg(it) }
             }
         }

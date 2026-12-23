@@ -8,6 +8,7 @@ import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import org.junit.jupiter.api.Test;
 
@@ -52,7 +53,7 @@ class AsyncTier1CompilationTest {
 
         try (TieredJitEngine engine = new TieredJitEngine(
                 pack,
-                RuntimeAbiSpec.forMock(),
+                MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(),
                 true,
                 McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES,
@@ -160,7 +161,7 @@ class AsyncTier1CompilationTest {
 
         try (TieredJitEngine engine = new TieredJitEngine(
                 packV1,
-                RuntimeAbiSpec.forMock(),
+                MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(),
                 true,
                 McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES,
@@ -236,7 +237,7 @@ class AsyncTier1CompilationTest {
 
         TieredJitEngine engine = new TieredJitEngine(
                 pack,
-                RuntimeAbiSpec.forMock(),
+                MockRuntimeOps.abiSpec(),
                 IrPassPipeline.allEnabled(),
                 true,
                 McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES,

@@ -8,7 +8,6 @@ import com.mcfjit.ir.interp.MockEntity;
 import com.mcfjit.ir.interp.MockWorld;
 import com.mcfjit.ir.interp.VanillaReferenceInterpreter;
 import com.mcfjit.ir.model.*;
-import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -84,9 +83,9 @@ final class Wave2BFrontendLevelTest {
                 }
                 """;
 
-        PredicateLowerer.LowerResult netherRes = JsonPredicateLowerer.DEFAULT.lower(JsonParser.parseString(entityInNetherJson));
-        PredicateLowerer.LowerResult wrongDimRes = JsonPredicateLowerer.DEFAULT.lower(JsonParser.parseString(entityWrongDimJson));
-        PredicateLowerer.LowerResult callerRes = JsonPredicateLowerer.DEFAULT.lower(JsonParser.parseString(callerLocJson));
+        PredicateSpecs.LowerResult netherRes = JsonPredicateLowerer.DEFAULT.lower(JsonParser.parseString(entityInNetherJson));
+        PredicateSpecs.LowerResult wrongDimRes = JsonPredicateLowerer.DEFAULT.lower(JsonParser.parseString(entityWrongDimJson));
+        PredicateSpecs.LowerResult callerRes = JsonPredicateLowerer.DEFAULT.lower(JsonParser.parseString(callerLocJson));
 
         assertTrue(netherRes.fullyNative());
         assertTrue(wrongDimRes.fullyNative());

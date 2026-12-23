@@ -37,7 +37,7 @@ class Stage3CPredicateAndPosRotFrontendTest {
     void jsonPredicateLowererMatchesPredicateLowererOnAllBucketAPredicates() {
         TestBrigadierFixture fixture = new TestBrigadierFixture();
         JsonPredicateLowerer.Options opts = new JsonPredicateLowerer.Options(
-                null, Map.of(), PredicateLowerer.ContextMode.COMMAND, fixture.unpacker::decodeResidualPredicate);
+                null, Map.of(), PredicateSpecs.ContextMode.COMMAND, fixture.unpacker::decodeResidualPredicate);
 
         String[] nativeDocs = {
                 """
@@ -62,8 +62,8 @@ class Stage3CPredicateAndPosRotFrontendTest {
 
         for (String doc : nativeDocs) {
             JsonElement el = JsonParser.parseString(doc);
-            PredicateLowerer.LowerResult jsonLr = JsonPredicateLowerer.DEFAULT.lower(el, null, null, opts);
-            PredicateLowerer.LowerResult irLr = PredicateLowerer.lowerInline(doc);
+            PredicateSpecs.LowerResult jsonLr = JsonPredicateLowerer.DEFAULT.lower(el, null, null, opts);
+            PredicateSpecs.LowerResult irLr = PredicateLowerer.lowerInline(doc);
             assertTrue(jsonLr.fullyNative(), "JsonPredicateLowerer must lower natively: " + doc);
             assertTrue(irLr.fullyNative(), "PredicateLowerer must lower natively: " + doc);
             assertEquals(irLr.expr(), jsonLr.expr(), "IR expressions must be identical for: " + doc);
@@ -72,7 +72,7 @@ class Stage3CPredicateAndPosRotFrontendTest {
         // Empty fluid list -> static FALSE
         JsonElement emptyFluid = JsonParser.parseString(
                 "{\"condition\":\"minecraft:location_check\",\"predicate\":{\"fluid\":{\"fluids\":[]}}}");
-        PredicateLowerer.LowerResult emptyLr = JsonPredicateLowerer.DEFAULT.lower(emptyFluid, null, null, opts);
+        PredicateSpecs.LowerResult emptyLr = JsonPredicateLowerer.DEFAULT.lower(emptyFluid, null, null, opts);
         assertTrue(emptyLr.fullyNative());
         assertEquals(Expr.FALSE, emptyLr.expr());
 
@@ -87,7 +87,7 @@ class Stage3CPredicateAndPosRotFrontendTest {
                   }
                 }
                 """;
-        PredicateLowerer.LowerResult mixedLr = JsonPredicateLowerer.DEFAULT.lower(
+        PredicateSpecs.LowerResult mixedLr = JsonPredicateLowerer.DEFAULT.lower(
                 JsonParser.parseString(mixed26), null, null, opts);
         assertFalse(mixedLr.fullyNative());
         assertEquals(1, mixedLr.nativeLeafCount());

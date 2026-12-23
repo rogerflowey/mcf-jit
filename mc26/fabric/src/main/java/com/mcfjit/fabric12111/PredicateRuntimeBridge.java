@@ -6,7 +6,8 @@ import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
 import com.mcfjit.ir.model.ObjectiveKind;
 import com.mcfjit.ir.model.PredicateCacheSlot;
 import com.mcfjit.ir.model.ResourceId;
-import com.mcfjit.ir.parser.PredicateLowerer;
+import com.mcfjit.ir.model.PredicateSpecs;
+import com.mcfjit.ir.model.JsonSnbtCodec;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.PredicateBytecodeCompiler;
@@ -121,13 +122,13 @@ public final class PredicateRuntimeBridge {
      * descriptors once into immutable resolved objects embedded directly in hidden-class {@code classData}.
      */
     static Object linkConstPoolEntry(ServerRuntimeCaches caches, Object entry) {
-        if (entry instanceof PredicateLowerer.BlockSetSpec spec) {
+        if (entry instanceof PredicateSpecs.BlockSetSpec spec) {
             return resolveBlockSet(caches, spec);
         }
-        if (entry instanceof PredicateLowerer.FluidSetSpec spec) {
+        if (entry instanceof PredicateSpecs.FluidSetSpec spec) {
             return resolveFluidSet(caches, spec);
         }
-        if (entry instanceof PredicateLowerer.EntityTypeSpec spec) {
+        if (entry instanceof PredicateSpecs.EntityTypeSpec spec) {
             return resolveEntityTypeSet(caches, spec);
         }
         return entry;
@@ -314,9 +315,9 @@ public final class PredicateRuntimeBridge {
             };
             Map<String, ObjectiveKind> objKinds = mgr != null ? mgr.snapshotObjectiveKindsPublic() : Map.of();
             JsonPredicateLowerer.Options lowerOpts = new JsonPredicateLowerer.Options(
-                    resolver, objKinds, PredicateLowerer.ContextMode.COMMAND,
+                    resolver, objKinds, PredicateSpecs.ContextMode.COMMAND,
                     el -> LootItemCondition.DIRECT_CODEC.parse(ops, el).result().orElse(null));
-            PredicateLowerer.LowerResult lr = JsonPredicateLowerer.DEFAULT.lowerNamed(predId, lowerOpts);
+            PredicateSpecs.LowerResult lr = JsonPredicateLowerer.DEFAULT.lowerNamed(predId, lowerOpts);
             if (lr.nativeLeafCount() == 0 && !lr.fullyNative()) {
                 return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, null, vanillaCond);
             }
@@ -533,15 +534,15 @@ public final class PredicateRuntimeBridge {
         Map<String, String> stateProps() { return stateProps; }
     }
 
-    static ResolvedBlockSet resolveBlockSet(PredicateLowerer.BlockSetSpec spec) {
+    static ResolvedBlockSet resolveBlockSet(PredicateSpecs.BlockSetSpec spec) {
         return resolveBlockSet(ServerRuntimeCaches.HEADLESS_FALLBACK, spec);
     }
 
-    static ResolvedBlockSet resolveBlockSet(@Nullable ServerLevel level, PredicateLowerer.BlockSetSpec spec) {
+    static ResolvedBlockSet resolveBlockSet(@Nullable ServerLevel level, PredicateSpecs.BlockSetSpec spec) {
         return resolveBlockSet(ServerRuntimeCaches.forLevel(level), spec);
     }
 
-    static ResolvedBlockSet resolveBlockSet(ServerRuntimeCaches caches, PredicateLowerer.BlockSetSpec spec) {
+    static ResolvedBlockSet resolveBlockSet(ServerRuntimeCaches caches, PredicateSpecs.BlockSetSpec spec) {
         ResolvedBlockSet cached = caches.predBlockSets.get(spec);
         if (cached != null) return cached;
         return caches.predBlockSets.computeIfAbsent(spec, s -> {
@@ -592,7 +593,7 @@ public final class PredicateRuntimeBridge {
         if (bs == null) return false;
         ResolvedBlockSet rbs = (specObj instanceof ResolvedBlockSet linked)
                 ? linked
-                : resolveBlockSet(ServerRuntimeCaches.forState(state, level), (PredicateLowerer.BlockSetSpec) specObj);
+                : resolveBlockSet(ServerRuntimeCaches.forState(state, level), (PredicateSpecs.BlockSetSpec) specObj);
         return matchesResolvedBlockSet(bs, rbs);
     }
 
@@ -760,7 +761,7 @@ public final class PredicateRuntimeBridge {
         }
     }
 
-    static ResolvedFluidSet resolveFluidSet(ServerRuntimeCaches caches, PredicateLowerer.FluidSetSpec spec) {
+    static ResolvedFluidSet resolveFluidSet(ServerRuntimeCaches caches, PredicateSpecs.FluidSetSpec spec) {
         ResolvedFluidSet cached = caches.predFluidSets.get(spec);
         if (cached != null) return cached;
         return caches.predFluidSets.computeIfAbsent(spec, s -> {
@@ -824,7 +825,7 @@ public final class PredicateRuntimeBridge {
         if (fs == null) return false;
         ResolvedFluidSet rfs = (specObj instanceof ResolvedFluidSet linked)
                 ? linked
-                : resolveFluidSet(ServerRuntimeCaches.forState(state, level), (PredicateLowerer.FluidSetSpec) specObj);
+                : resolveFluidSet(ServerRuntimeCaches.forState(state, level), (PredicateSpecs.FluidSetSpec) specObj);
         return matchesResolvedFluidSet(fs, rfs);
     }
 
@@ -888,7 +889,7 @@ public final class PredicateRuntimeBridge {
             List<TagKey<EntityType<?>>> tags
     ) {}
 
-    static ResolvedEntityTypeSet resolveEntityTypeSet(ServerRuntimeCaches caches, PredicateLowerer.EntityTypeSpec spec) {
+    static ResolvedEntityTypeSet resolveEntityTypeSet(ServerRuntimeCaches caches, PredicateSpecs.EntityTypeSpec spec) {
         ResolvedEntityTypeSet cached = caches.predEntityTypeSets.get(spec);
         if (cached != null) return cached;
         return caches.predEntityTypeSets.computeIfAbsent(spec, s -> {
@@ -915,7 +916,7 @@ public final class PredicateRuntimeBridge {
         if (exec == null) return false;
         ResolvedEntityTypeSet set = (specObj instanceof ResolvedEntityTypeSet linked)
                 ? linked
-                : resolveEntityTypeSet(ServerRuntimeCaches.forLevel(level), (PredicateLowerer.EntityTypeSpec) specObj);
+                : resolveEntityTypeSet(ServerRuntimeCaches.forLevel(level), (PredicateSpecs.EntityTypeSpec) specObj);
         EntityType<?> actual = exec.getType();
         if (set.singleType() != null) {
             return actual == set.singleType();
@@ -930,28 +931,28 @@ public final class PredicateRuntimeBridge {
 
     public static boolean predEntityFlags(Entity exec, int reqMask, int expMask) {
         if (exec == null) return false;
-        if ((reqMask & PredicateLowerer.FLAG_ON_GROUND) != 0
-                && exec.onGround() != ((expMask & PredicateLowerer.FLAG_ON_GROUND) != 0)) return false;
-        if ((reqMask & PredicateLowerer.FLAG_ON_FIRE) != 0
-                && exec.isOnFire() != ((expMask & PredicateLowerer.FLAG_ON_FIRE) != 0)) return false;
-        if ((reqMask & PredicateLowerer.FLAG_SNEAKING) != 0
-                && exec.isCrouching() != ((expMask & PredicateLowerer.FLAG_SNEAKING) != 0)) return false;
-        if ((reqMask & PredicateLowerer.FLAG_SPRINTING) != 0
-                && exec.isSprinting() != ((expMask & PredicateLowerer.FLAG_SPRINTING) != 0)) return false;
-        if ((reqMask & PredicateLowerer.FLAG_SWIMMING) != 0
-                && exec.isSwimming() != ((expMask & PredicateLowerer.FLAG_SWIMMING) != 0)) return false;
-        if ((reqMask & PredicateLowerer.FLAG_FLYING) != 0) {
+        if ((reqMask & PredicateSpecs.FLAG_ON_GROUND) != 0
+                && exec.onGround() != ((expMask & PredicateSpecs.FLAG_ON_GROUND) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_ON_FIRE) != 0
+                && exec.isOnFire() != ((expMask & PredicateSpecs.FLAG_ON_FIRE) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_SNEAKING) != 0
+                && exec.isCrouching() != ((expMask & PredicateSpecs.FLAG_SNEAKING) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_SPRINTING) != 0
+                && exec.isSprinting() != ((expMask & PredicateSpecs.FLAG_SPRINTING) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_SWIMMING) != 0
+                && exec.isSwimming() != ((expMask & PredicateSpecs.FLAG_SWIMMING) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_FLYING) != 0) {
             boolean isFlying = (exec instanceof LivingEntity le)
                     && (le.isFallFlying() || (le instanceof Player p && p.getAbilities().flying));
-            if (isFlying != ((expMask & PredicateLowerer.FLAG_FLYING) != 0)) return false;
+            if (isFlying != ((expMask & PredicateSpecs.FLAG_FLYING) != 0)) return false;
         }
-        if ((reqMask & PredicateLowerer.FLAG_IN_WATER) != 0
-                && exec.isInWater() != ((expMask & PredicateLowerer.FLAG_IN_WATER) != 0)) return false;
-        if ((reqMask & PredicateLowerer.FLAG_FALL_FLYING) != 0 && exec instanceof LivingEntity le) {
-            if (le.isFallFlying() != ((expMask & PredicateLowerer.FLAG_FALL_FLYING) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_IN_WATER) != 0
+                && exec.isInWater() != ((expMask & PredicateSpecs.FLAG_IN_WATER) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_FALL_FLYING) != 0 && exec instanceof LivingEntity le) {
+            if (le.isFallFlying() != ((expMask & PredicateSpecs.FLAG_FALL_FLYING) != 0)) return false;
         }
-        if ((reqMask & PredicateLowerer.FLAG_BABY) != 0 && exec instanceof LivingEntity le) {
-            if (le.isBaby() != ((expMask & PredicateLowerer.FLAG_BABY) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_BABY) != 0 && exec instanceof LivingEntity le) {
+            if (le.isBaby() != ((expMask & PredicateSpecs.FLAG_BABY) != 0)) return false;
         }
         return true;
     }
@@ -969,7 +970,7 @@ public final class PredicateRuntimeBridge {
 
     public static boolean predEntityDistance(Entity exec, double ox, double oy, double oz, Object specObj) {
         if (exec == null) return false;
-        PredicateLowerer.DistanceSpec spec = (PredicateLowerer.DistanceSpec) specObj;
+        PredicateSpecs.DistanceSpec spec = (PredicateSpecs.DistanceSpec) specObj;
         return spec.matches(ox, oy, oz, exec.getX(), exec.getY(), exec.getZ());
     }
 
@@ -978,10 +979,10 @@ public final class PredicateRuntimeBridge {
         GameType gt = sp.gameMode();
         if (gt == null) return false;
         int bit = switch (gt) {
-            case SURVIVAL -> PredicateLowerer.GAMEMODE_SURVIVAL;
-            case CREATIVE -> PredicateLowerer.GAMEMODE_CREATIVE;
-            case ADVENTURE -> PredicateLowerer.GAMEMODE_ADVENTURE;
-            case SPECTATOR -> PredicateLowerer.GAMEMODE_SPECTATOR;
+            case SURVIVAL -> PredicateSpecs.GAMEMODE_SURVIVAL;
+            case CREATIVE -> PredicateSpecs.GAMEMODE_CREATIVE;
+            case ADVENTURE -> PredicateSpecs.GAMEMODE_ADVENTURE;
+            case SPECTATOR -> PredicateSpecs.GAMEMODE_SPECTATOR;
         };
         return (mask & bit) != 0;
     }
@@ -990,20 +991,20 @@ public final class PredicateRuntimeBridge {
         if (!(exec instanceof ServerPlayer sp)) return false;
         if (reqMask == 0) return true;
         net.minecraft.world.entity.player.Input in = sp.getLastClientInput();
-        if ((reqMask & PredicateLowerer.INPUT_FORWARD) != 0
-                && in.forward() != ((expMask & PredicateLowerer.INPUT_FORWARD) != 0)) return false;
-        if ((reqMask & PredicateLowerer.INPUT_BACKWARD) != 0
-                && in.backward() != ((expMask & PredicateLowerer.INPUT_BACKWARD) != 0)) return false;
-        if ((reqMask & PredicateLowerer.INPUT_LEFT) != 0
-                && in.left() != ((expMask & PredicateLowerer.INPUT_LEFT) != 0)) return false;
-        if ((reqMask & PredicateLowerer.INPUT_RIGHT) != 0
-                && in.right() != ((expMask & PredicateLowerer.INPUT_RIGHT) != 0)) return false;
-        if ((reqMask & PredicateLowerer.INPUT_JUMP) != 0
-                && in.jump() != ((expMask & PredicateLowerer.INPUT_JUMP) != 0)) return false;
-        if ((reqMask & PredicateLowerer.INPUT_SNEAK) != 0
-                && in.shift() != ((expMask & PredicateLowerer.INPUT_SNEAK) != 0)) return false;
-        if ((reqMask & PredicateLowerer.INPUT_SPRINT) != 0
-                && in.sprint() != ((expMask & PredicateLowerer.INPUT_SPRINT) != 0)) return false;
+        if ((reqMask & PredicateSpecs.INPUT_FORWARD) != 0
+                && in.forward() != ((expMask & PredicateSpecs.INPUT_FORWARD) != 0)) return false;
+        if ((reqMask & PredicateSpecs.INPUT_BACKWARD) != 0
+                && in.backward() != ((expMask & PredicateSpecs.INPUT_BACKWARD) != 0)) return false;
+        if ((reqMask & PredicateSpecs.INPUT_LEFT) != 0
+                && in.left() != ((expMask & PredicateSpecs.INPUT_LEFT) != 0)) return false;
+        if ((reqMask & PredicateSpecs.INPUT_RIGHT) != 0
+                && in.right() != ((expMask & PredicateSpecs.INPUT_RIGHT) != 0)) return false;
+        if ((reqMask & PredicateSpecs.INPUT_JUMP) != 0
+                && in.jump() != ((expMask & PredicateSpecs.INPUT_JUMP) != 0)) return false;
+        if ((reqMask & PredicateSpecs.INPUT_SNEAK) != 0
+                && in.shift() != ((expMask & PredicateSpecs.INPUT_SNEAK) != 0)) return false;
+        if ((reqMask & PredicateSpecs.INPUT_SPRINT) != 0
+                && in.sprint() != ((expMask & PredicateSpecs.INPUT_SPRINT) != 0)) return false;
         return true;
     }
 
@@ -1226,8 +1227,8 @@ public final class PredicateRuntimeBridge {
             return LootItemCondition.DIRECT_CODEC.parse(ops, elem).result();
         } catch (RuntimeException ex) {
             try {
-                Object tree = PredicateLowerer.parseJsonOrSnbt(raw);
-                String json = PredicateLowerer.toJsonString(tree);
+                Object tree = JsonSnbtCodec.parseJsonOrSnbt(raw);
+                String json = JsonSnbtCodec.toJsonString(tree);
                 DynamicOps<JsonElement> ops = (level != null && level.registryAccess() != null)
                         ? RegistryOps.create(JsonOps.INSTANCE, level.registryAccess())
                         : JsonOps.INSTANCE;

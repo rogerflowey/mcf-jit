@@ -1,4 +1,4 @@
-package com.mcfjit.frontend.packrat.fusion;
+package com.mcfjit.jit.macro;
 
 import com.mcfjit.frontend.ArgSpanKind;
 import com.mcfjit.frontend.McArgUnpacker;
@@ -7,6 +7,11 @@ import com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule;
 import com.mcfjit.frontend.packrat.core.IncrementalParseState;
 import com.mcfjit.frontend.packrat.core.NamedRule;
 import com.mcfjit.frontend.packrat.core.TrackedInput;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroRuntimeHelper;
+import com.mcfjit.frontend.packrat.fusion.LocalSpanSpec;
+import com.mcfjit.frontend.packrat.fusion.SpineGuardSpec;
+import com.mcfjit.frontend.packrat.fusion.SpineHoleSpec;
 import com.mcfjit.frontend.packrat.jit.FirstCharSpaceAnalyzer;
 import com.mcfjit.frontend.packrat.jit.PosAnchor;
 import com.mcfjit.frontend.packrat.jit.SpineIr;
@@ -15,6 +20,8 @@ import com.mcfjit.frontend.packrat.macro.TemplateEditBuilder;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.ValueType;
+import com.mcfjit.jit.codegen.FusedMacroPrologueSpec;
+import com.mcfjit.jit.codegen.SafeClassWriter;
 import com.mojang.brigadier.arguments.ArgumentType;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
 import com.mojang.brigadier.tree.CommandNode;
@@ -55,7 +62,7 @@ public final class FusedMacroGuardCompiler {
 
     private static final MethodHandles.Lookup LOOKUP = MethodHandles.lookup();
     private static final AtomicLong CLASS_SEQ = new AtomicLong(0);
-    private static final String GENERATED_CLASS_PREFIX = "com/mcfjit/frontend/packrat/fusion/GeneratedFusedMacro$";
+    private static final String GENERATED_CLASS_PREFIX = "com/mcfjit/jit/macro/GeneratedFusedMacro$";
 
     private static final Handle CLASS_DATA_AT_BSM = new Handle(
             H_INVOKESTATIC,
@@ -109,33 +116,29 @@ public final class FusedMacroGuardCompiler {
             "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;DDDFFI[Ljava/lang/Object;)V";
 
     /**
-     * Pure-ASM constant-loading callback allowing {@link Phase1Emitter} to share a single unified
-     * {@code ConstPool} with {@code McfBytecodeCompiler} (Wave R3 single-class fusion).
+     * Wave R3 reusable single-class Phase-1 prologue emitter implementing {@link FusedMacroPrologueSpec}
+     * directly so Phase 1 (guards + unboxed/boxed hole extraction) and Phase 2 (Orthogonal IR v2 CFG
+     * bytecode) live in ONE single unloadable HiddenClass implementing {@link FusedMacroInvoker}.
      */
-    @FunctionalInterface
-    public interface ConstLoader {
-        void emitConst(MethodVisitor mv, Object value, String descriptor);
-    }
-
-    /**
-     * Wave R3 reusable single-class Phase-1 prologue emitter.
-     * <p>
-     * Can be plugged directly into {@code McfBytecodeCompiler.compileFusedMacro(...)} so Phase 1
-     * (guards + unboxed/boxed hole extraction) and Phase 2 (Orthogonal IR v2 CFG bytecode) live in
-     * ONE single unloadable HiddenClass implementing {@link FusedMacroInvoker}.
-     */
-    public static final class Phase1Emitter {
+    public static final class Phase1Emitter implements FusedMacroPrologueSpec {
         private final List<LineSpec> lines;
         private final McArgUnpacker unpacker;
         private final int maxRedirectDepth;
+        private final boolean writeBackLastResultToState;
         private final int totalHoles;
         private final boolean allZeroStringify;
         private final ValueType[] holeStorageTypes;
 
-        Phase1Emitter(List<LineSpec> lines, McArgUnpacker unpacker, int maxRedirectDepth) {
+        Phase1Emitter(
+                List<LineSpec> lines,
+                McArgUnpacker unpacker,
+                int maxRedirectDepth,
+                boolean writeBackLastResultToState
+        ) {
             this.lines = List.copyOf(lines);
             this.unpacker = unpacker;
             this.maxRedirectDepth = maxRedirectDepth;
+            this.writeBackLastResultToState = writeBackLastResultToState;
             int holes = 0;
             boolean allZero = true;
             for (LineSpec line : this.lines) {
@@ -157,48 +160,44 @@ public final class FusedMacroGuardCompiler {
             }
         }
 
-        public String interfaceInternalName() { return INVOKER_IFACE; }
-        public String entryMethodName() { return "tryExecute"; }
-        public String entryMethodDesc() { return INVOKER_METHOD_DESC; }
-        public int execStateLocal() { return 5; }
-        public int levelLocal() { return 6; }
-        public int executorLocal() { return 7; }
-        public int xLocal() { return 8; }
-        public int yLocal() { return 10; }
-        public int zLocal() { return 12; }
-        public int yawLocal() { return 14; }
-        public int pitchLocal() { return 15; }
-        public int flagsLocal() { return 16; }
-        public int firstFreeLocal() { return 17; }
-        public int holeCount() { return totalHoles; }
+        @Override public String interfaceInternalName() { return INVOKER_IFACE; }
+        @Override public String entryMethodName() { return "tryExecute"; }
+        @Override public String entryMethodDesc() { return INVOKER_METHOD_DESC; }
+        @Override public int execStateLocal() { return 5; }
+        @Override public int levelLocal() { return 6; }
+        @Override public int executorLocal() { return 7; }
+        @Override public int xLocal() { return 8; }
+        @Override public int yLocal() { return 10; }
+        @Override public int zLocal() { return 12; }
+        @Override public int yawLocal() { return 14; }
+        @Override public int pitchLocal() { return 15; }
+        @Override public int flagsLocal() { return 16; }
+        @Override public int firstFreeLocal() { return 17; }
+        @Override public int holeCount() { return totalHoles; }
         public boolean allLinesZeroStringify() { return allZeroStringify; }
-        public ValueType holeStorageType(int holeIndex) { return holeStorageTypes[holeIndex]; }
+        @Override public ValueType holeStorageType(int holeIndex) { return holeStorageTypes[holeIndex]; }
+        @Override public ClassLoader frameClassLoader() { return FusedMacroInvoker.class.getClassLoader(); }
+        @Override public boolean writeBackLastResultToState() { return writeBackLastResultToState; }
 
+        @Override
         public void emitFieldsAndCtor(ClassWriter cw, String generatedClassInternalName) {
             Emitter e = new Emitter(generatedClassInternalName, lines, unpacker, maxRedirectDepth, null, null);
             e.emitIsolatedCacheField(cw);
             e.emitCtor(cw);
         }
 
-        /**
-         * Emits Phase-1 guards and hole extractions inside {@code tryExecute} of
-         * {@code generatedClassInternalName}, writing holes either directly into unboxed JVM local
-         * registers ({@code holeTargetTypes != null && holeTargetLocals != null}) or into
-         * {@code boxedHoleArrayLocal}.
-         *
-         * @return {@code true} iff {@code deoptLabel} was referenced by at least one jump
-         */
+        @Override
         public boolean emitPhase1Body(
                 MethodVisitor mv,
                 String generatedClassInternalName,
-                ConstLoader constLoader,
+                FusedMacroPrologueSpec.ConstEmitter constEmitter,
                 ValueType[] holeTargetTypes,
                 int[] holeTargetLocals,
                 int boxedHoleArrayLocal,
                 int nextFreeLocal,
                 Label deoptLabel
         ) {
-            Emitter e = new Emitter(generatedClassInternalName, lines, unpacker, maxRedirectDepth, null, constLoader);
+            Emitter e = new Emitter(generatedClassInternalName, lines, unpacker, maxRedirectDepth, null, constEmitter);
             return e.emitEmbeddedTryExecuteBody(
                     mv, holeTargetTypes, holeTargetLocals, boxedHoleArrayLocal, nextFreeLocal, deoptLabel);
         }
@@ -223,11 +222,21 @@ public final class FusedMacroGuardCompiler {
             McArgUnpacker unpacker,
             int maxRedirectDepth
     ) {
+        return preparePhase1Emitter(lines, unpacker, maxRedirectDepth, false);
+    }
+
+    /** Prepares a reusable Wave R3 {@link Phase1Emitter} implementing {@link FusedMacroPrologueSpec}. */
+    public static Phase1Emitter preparePhase1Emitter(
+            List<LineSpec> lines,
+            McArgUnpacker unpacker,
+            int maxRedirectDepth,
+            boolean writeBackLastResultToState
+    ) {
         Objects.requireNonNull(lines, "lines");
         if (lines.isEmpty()) {
             throw new IllegalArgumentException("lines must not be empty");
         }
-        return new Phase1Emitter(lines, unpacker, maxRedirectDepth);
+        return new Phase1Emitter(lines, unpacker, maxRedirectDepth, writeBackLastResultToState);
     }
 
     /** One line's input specification to {@link FusedMacroGuardCompiler}. */
@@ -628,7 +637,7 @@ public final class FusedMacroGuardCompiler {
         private final McArgUnpacker unpacker;
         private final int maxRedirectDepth;
         private final MethodHandle phase2Handle;
-        private final ConstLoader externalConstLoader;
+        private final FusedMacroPrologueSpec.ConstEmitter externalConstLoader;
         private final int totalHoles;
         private final boolean allZeroStringify;
         private final int localCacheCount;
@@ -648,7 +657,7 @@ public final class FusedMacroGuardCompiler {
                 McArgUnpacker unpacker,
                 int maxRedirectDepth,
                 MethodHandle phase2Handle,
-                ConstLoader externalConstLoader
+                FusedMacroPrologueSpec.ConstEmitter externalConstLoader
         ) {
             this.className = className;
             this.lines = lines;
@@ -682,7 +691,7 @@ public final class FusedMacroGuardCompiler {
         }
 
         byte[] emitGuardClass() {
-            ClassWriter cw = new SafeFusedClassWriter();
+            ClassWriter cw = new SafeClassWriter(ClassWriter.COMPUTE_FRAMES, FusedMacroGuardCompiler.class.getClassLoader());
             cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object",
                     new String[]{GUARD_IFACE});
             emitIsolatedCacheField(cw);
@@ -711,7 +720,7 @@ public final class FusedMacroGuardCompiler {
         }
 
         byte[] emitInvokerClass() {
-            ClassWriter cw = new SafeFusedClassWriter();
+            ClassWriter cw = new SafeClassWriter(ClassWriter.COMPUTE_FRAMES, FusedMacroGuardCompiler.class.getClassLoader());
             cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object",
                     new String[]{INVOKER_IFACE});
             emitIsolatedCacheField(cw);
@@ -2019,17 +2028,6 @@ public final class FusedMacroGuardCompiler {
                 if (v > m) m = v;
             }
             return m;
-        }
-    }
-
-    private static final class SafeFusedClassWriter extends ClassWriter {
-        SafeFusedClassWriter() {
-            super(ClassWriter.COMPUTE_FRAMES);
-        }
-
-        @Override
-        protected ClassLoader getClassLoader() {
-            return FusedMacroGuardCompiler.class.getClassLoader();
         }
     }
 }

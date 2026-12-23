@@ -119,7 +119,7 @@ public class TieredCallSiteRuntimeTest {
             }
         };
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(3)
                 .pipeline(new IrPassPipeline(IrPassPipeline.Options.structuralOnly().withFunctionInline(false)))
                 .verifyBytecodeOnCompile(true)
@@ -197,7 +197,7 @@ public class TieredCallSiteRuntimeTest {
             }
         };
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .asyncCompileOpThreshold(150)
                 .verifyBytecodeOnCompile(false)
@@ -283,7 +283,7 @@ public class TieredCallSiteRuntimeTest {
         AtomicReference<IrPack> packRef = new AtomicReference<>(packA);
         AtomicInteger fallbackCalls = new AtomicInteger(0);
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock()).tier1Threshold(1).build();
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec()).tier1Threshold(1).build();
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
                 cfg, LazyFunctionProvider.fromStaticPack(packA), mockFallback(packRef, fallbackCalls))) {
 
@@ -358,7 +358,7 @@ public class TieredCallSiteRuntimeTest {
                 .effect(EffectSummary.OPAQUE_BARRIER)
                 .build();
 
-        RuntimeAbiSpec base = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec base = MockRuntimeOps.abiSpec();
         RuntimeAbiSpec faultyAbi = new RuntimeAbiSpec(
                 FaultyBridge.class.getName().replace('.', '/'),
                 base.execStateInternalName(),
@@ -458,7 +458,7 @@ public class TieredCallSiteRuntimeTest {
             }
         };
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock()).tier1Threshold(1).verifyBytecodeOnCompile(true).build();
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec()).tier1Threshold(1).verifyBytecodeOnCompile(true).build();
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
                 cfg, dynamicObjProvider, (id, m, s, l, e, x, y, z, yaw, p, fl, ma) -> {}, listener)) {
 
@@ -501,7 +501,7 @@ public class TieredCallSiteRuntimeTest {
                 .function("demo:big", buildMegaSource(210, 77))
                 .build();
         AtomicReference<IrPack> packRef = new AtomicReference<>(pack);
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .asyncCompileOpThreshold(100)
                 .statePoolMaxSize(2)
@@ -566,7 +566,7 @@ public class TieredCallSiteRuntimeTest {
                 .build();
         AtomicReference<IrPack> packRef = new AtomicReference<>(pack);
         AtomicInteger fallbackCalls = new AtomicInteger(0);
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .verifyBytecodeOnCompile(true)
                 .build();
@@ -611,7 +611,7 @@ public class TieredCallSiteRuntimeTest {
                 .build();
         AtomicReference<IrPack> packRef = new AtomicReference<>(pack);
         AtomicInteger fallbackCalls = new AtomicInteger(0);
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .verifyBytecodeOnCompile(true)
                 .build();
@@ -657,7 +657,7 @@ public class TieredCallSiteRuntimeTest {
                 .function("demo:mega_sync_race", buildMegaSource(210, 42))
                 .build();
         AtomicReference<IrPack> packRef = new AtomicReference<>(pack);
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .asyncCompileOpThreshold(100)
                 .verifyBytecodeOnCompile(true)
@@ -714,7 +714,7 @@ public class TieredCallSiteRuntimeTest {
                 return del.snapshotObjectiveKinds();
             }
         };
-        RuntimeConfig cfg2 = RuntimeConfig.builder(RuntimeAbiSpec.forMock()).tier1Threshold(1).build();
+        RuntimeConfig cfg2 = RuntimeConfig.builder(MockRuntimeOps.abiSpec()).tier1Threshold(1).build();
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
                 cfg2, flakyProvider, (id, m, s, l, e, x, y, z, yaw, p, fl, ma) -> {})) {
             ResourceId fnId = ResourceId.parse("demo:snap_fail");
@@ -745,7 +745,7 @@ public class TieredCallSiteRuntimeTest {
                 .build();
         AtomicReference<IrPack> packRef = new AtomicReference<>(packV1);
         AtomicInteger fallbackCalls = new AtomicInteger(0);
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock()).tier1Threshold(1).build();
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec()).tier1Threshold(1).build();
 
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
                 cfg, LazyFunctionProvider.fromStaticPack(packV1), mockFallback(packRef, fallbackCalls))) {
@@ -805,7 +805,7 @@ public class TieredCallSiteRuntimeTest {
                     w.setScore("#fallback", "s", w.getScore("#fallback", "s") + 1);
                 };
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .verifyBytecodeOnCompile(true)
                 .build();
@@ -906,7 +906,7 @@ public class TieredCallSiteRuntimeTest {
                     w.setScore("#fallback", "m", w.getScore("#fallback", "m") + 1);
                 };
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .verifyBytecodeOnCompile(true)
                 .build();
@@ -979,7 +979,7 @@ public class TieredCallSiteRuntimeTest {
                 .function("demo:two_params", "$scoreboard players set #sum m $(only_one)\n")
                 .build();
 
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .verifyBytecodeOnCompile(true)
                 .build();
@@ -1036,7 +1036,7 @@ public class TieredCallSiteRuntimeTest {
                 .function("demo:linked", "execute if entity @e[type=minecraft:pig] run scoreboard players set #hit s 1\n")
                 .build();
         AtomicInteger linkedSelectors = new AtomicInteger(0);
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .verifyBytecodeOnCompile(true)
                 .constPoolLinker(entry -> {
@@ -1069,7 +1069,7 @@ public class TieredCallSiteRuntimeTest {
                 .function("demo:fn_a", "scoreboard players set #x obj_a 10\n")
                 .function("demo:fn_b", "scoreboard players set #y obj_b 20\n")
                 .build();
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .verifyBytecodeOnCompile(true)
                 .build();
@@ -1113,7 +1113,7 @@ public class TieredCallSiteRuntimeTest {
                 .dummyObjective("s")
                 .function("demo:fn", "scoreboard players set #x s 1\n")
                 .build();
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(10)
                 .build();
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
@@ -1147,7 +1147,7 @@ public class TieredCallSiteRuntimeTest {
                 .dummyObjective("s")
                 .function("demo:async_req", "scoreboard players set #x s 7\n")
                 .build();
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(4)
                 .verifyBytecodeOnCompile(true)
                 .build();
@@ -1226,7 +1226,7 @@ public class TieredCallSiteRuntimeTest {
                         execute if score #depth d matches ..16 run function demo:r_ping
                         """)
                 .build();
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .verifyBytecodeOnCompile(true)
                 .build();
@@ -1334,7 +1334,7 @@ public class TieredCallSiteRuntimeTest {
                         return 42
                         """)
                 .build();
-        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .verifyBytecodeOnCompile(true)
                 .build();

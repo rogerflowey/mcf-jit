@@ -4,7 +4,7 @@ import com.google.gson.JsonElement;
 import com.mcfjit.frontend.FrontendOps;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
 import com.mcfjit.ir.model.ResourceId;
-import com.mcfjit.ir.parser.PredicateLowerer;
+import com.mcfjit.ir.model.PredicateSpecs;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.PredicateBytecodeCompiler;
 import com.mcfjit.turbo.api.PredicateFastPathSpi;
@@ -69,7 +69,7 @@ class PredicateFastPathIntegrationTest {
         PredicateBytecodeCompiler compiler = new PredicateBytecodeCompiler(ServerJitManager.ABI);
         Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker(JsonOps.INSTANCE);
         JsonPredicateLowerer.Options lootOpts = new JsonPredicateLowerer.Options(
-                null, Map.of(), PredicateLowerer.ContextMode.LOOT_CONTEXT, unpacker::decodeResidualPredicate);
+                null, Map.of(), PredicateSpecs.ContextMode.LOOT_CONTEXT, unpacker::decodeResidualPredicate);
 
         // 1. Fully native composite condition (WeatherCheck + TimeCheck + Inverted)
         LootItemCondition weatherRain = new WeatherCheck(Optional.of(true), Optional.of(false));
@@ -82,7 +82,7 @@ class PredicateFastPathIntegrationTest {
         JsonElement jsonEl = McfJitPredicateFastPathProvider.encodeConditionToJsonElement(composite, JsonOps.INSTANCE);
         assertNotNull(jsonEl, "DIRECT_CODEC must encode WeatherCheck+TimeCheck composite to JsonElement");
 
-        PredicateLowerer.LowerResult lr = JsonPredicateLowerer.DEFAULT.lower(jsonEl, composite, null, lootOpts);
+        PredicateSpecs.LowerResult lr = JsonPredicateLowerer.DEFAULT.lower(jsonEl, composite, null, lootOpts);
         assertTrue(lr.fullyNative(), "Expected WeatherCheck+TimeCheck composite to lower 100% natively");
         assertFalse(lr.usesRng());
         assertFalse(lr.usesNonThisEntity());
@@ -99,7 +99,7 @@ class PredicateFastPathIntegrationTest {
         LootItemCondition rngCond = LootItemRandomChanceCondition.randomChance(0.25f).build();
         JsonElement rngEl = McfJitPredicateFastPathProvider.encodeConditionToJsonElement(rngCond, JsonOps.INSTANCE);
         assertNotNull(rngEl);
-        PredicateLowerer.LowerResult rngLr = JsonPredicateLowerer.DEFAULT.lower(rngEl, rngCond, null, lootOpts);
+        PredicateSpecs.LowerResult rngLr = JsonPredicateLowerer.DEFAULT.lower(rngEl, rngCond, null, lootOpts);
         assertTrue(rngLr.usesRng(), "random_chance MUST mark usesRng=true");
         assertEquals(0, rngLr.nativeLeafCount(), "Standalone random_chance has 0 native leaves in LOOT_CONTEXT");
         assertFalse(rngLr.fullyNative());
@@ -109,7 +109,7 @@ class PredicateFastPathIntegrationTest {
         LootItemCondition mixed = AllOfCondition.allOf(() -> weatherRain, () -> rngCond).build();
         JsonElement mixedEl = McfJitPredicateFastPathProvider.encodeConditionToJsonElement(mixed, JsonOps.INSTANCE);
         assertNotNull(mixedEl);
-        PredicateLowerer.LowerResult mixedLr = JsonPredicateLowerer.DEFAULT.lower(mixedEl, mixed, null, lootOpts);
+        PredicateSpecs.LowerResult mixedLr = JsonPredicateLowerer.DEFAULT.lower(mixedEl, mixed, null, lootOpts);
         assertFalse(mixedLr.fullyNative());
         assertEquals(1, mixedLr.nativeLeafCount(), "WeatherCheck must lower natively");
         assertEquals(1, mixedLr.fallbackLeafCount(), "RandomChance must lower to pre-decoded residual leaf");
@@ -124,7 +124,7 @@ class PredicateFastPathIntegrationTest {
         LootItemCondition killedCond = LootItemKilledByPlayerCondition.killedByPlayer().build();
         JsonElement killedEl = McfJitPredicateFastPathProvider.encodeConditionToJsonElement(killedCond, JsonOps.INSTANCE);
         assertNotNull(killedEl);
-        PredicateLowerer.LowerResult killedLr = JsonPredicateLowerer.DEFAULT.lower(killedEl, killedCond, null, lootOpts);
+        PredicateSpecs.LowerResult killedLr = JsonPredicateLowerer.DEFAULT.lower(killedEl, killedCond, null, lootOpts);
         assertFalse(killedLr.fullyNative());
         assertEquals(0, killedLr.nativeLeafCount());
     }

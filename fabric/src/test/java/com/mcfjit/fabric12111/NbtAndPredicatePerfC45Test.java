@@ -2,7 +2,6 @@ package com.mcfjit.fabric12111;
 
 import com.mcfjit.frontend.FrontendOps;
 import com.mcfjit.ir.model.*;
-import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.PredicateBytecodeCompiler;
@@ -65,7 +64,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * &amp; Battle C5 ({@link BoundedIdentityCache}, cold admission filter, {@code invokeExact},
  * persistent 16&sup3; block cache across entities with cross-tick invalidation,
  * {@code reloadEpoch}-keyed selector predicates, pre-linked {@link BlockMatcher} /
- * {@link PredicateLowerer.BlockSetSpec} / {@link PredicateLowerer.EntityTypeSpec}, and
+ * {@link PredicateSpecs.BlockSetSpec} / {@link PredicateSpecs.EntityTypeSpec}, and
  * section-cached {@link BlockRuntimeOps#checkBlocksRegion} skipping {@code getBlockEntity}).
  */
 class NbtAndPredicatePerfC45Test {
@@ -705,7 +704,7 @@ class NbtAndPredicatePerfC45Test {
         assertFalse(BlockRuntimeOps.matchesResolvedBlock(matchState, badVal));
 
         // 3. Pre-linked Predicate BlockSetSpec & EntityTypeSpec
-        PredicateLowerer.BlockSetSpec blockSpec = new PredicateLowerer.BlockSetSpec(
+        PredicateSpecs.BlockSetSpec blockSpec = new PredicateSpecs.BlockSetSpec(
                 List.of("minecraft:oak_stairs"), List.of(), Map.of("facing", "north", "half", "top"));
         PredicateRuntimeBridge.ResolvedBlockSet rbs = assertInstanceOf(
                 PredicateRuntimeBridge.ResolvedBlockSet.class,
@@ -715,7 +714,7 @@ class NbtAndPredicatePerfC45Test {
         assertTrue(PredicateRuntimeBridge.matchesResolvedBlockSet(matchState, rbs));
         assertFalse(PredicateRuntimeBridge.matchesResolvedBlockSet(wrongFacing, rbs));
 
-        PredicateLowerer.EntityTypeSpec entSpec = new PredicateLowerer.EntityTypeSpec(
+        PredicateSpecs.EntityTypeSpec entSpec = new PredicateSpecs.EntityTypeSpec(
                 List.of("minecraft:zombie"), List.of());
         PredicateRuntimeBridge.ResolvedEntityTypeSet rets = assertInstanceOf(
                 PredicateRuntimeBridge.ResolvedEntityTypeSet.class,

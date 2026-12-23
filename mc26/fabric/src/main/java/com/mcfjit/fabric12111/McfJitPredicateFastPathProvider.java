@@ -9,7 +9,7 @@ import com.mcfjit.ir.model.OpDesc;
 import com.mcfjit.ir.model.OpRegistry;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.model.StateLoc;
-import com.mcfjit.ir.parser.PredicateLowerer;
+import com.mcfjit.ir.model.PredicateSpecs;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.PredicateBytecodeCompiler;
@@ -409,10 +409,10 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
             JsonPredicateLowerer.Options opts = new JsonPredicateLowerer.Options(
                     refResolver,
                     objKinds,
-                    PredicateLowerer.ContextMode.LOOT_CONTEXT,
+                    PredicateSpecs.ContextMode.LOOT_CONTEXT,
                     el -> decodeConditionFromJsonElement(el, ops));
 
-            PredicateLowerer.LowerResult lr = JsonPredicateLowerer.DEFAULT.lower(encoded, condition, null, opts);
+            PredicateSpecs.LowerResult lr = JsonPredicateLowerer.DEFAULT.lower(encoded, condition, null, opts);
 
             // ADR-8 promotion gate:
             // - Require at least one native leaf (or constant pure-native folding); never wrap 100%-residual trees.

@@ -270,7 +270,7 @@ public final class MockWorld {
         Set<String> set = entityTypeTags.computeIfAbsent(ResourceId.parse(tagId).toString(), k -> new LinkedHashSet<>());
         for (String m : members) set.add(SelectorPlan.normalizeEntityType(m));
     }
-    public boolean matchesEntityTypeSpec(MockEntity entity, com.mcfjit.ir.parser.PredicateLowerer.EntityTypeSpec spec) {
+    public boolean matchesEntityTypeSpec(MockEntity entity, PredicateSpecs.EntityTypeSpec spec) {
         if (entity == null) return false;
         String actual = entity.type();
         for (String t : spec.entityTypes()) {
@@ -282,7 +282,7 @@ public final class MockWorld {
         }
         return false;
     }
-    public boolean matchesBlockSet(double x, double y, double z, com.mcfjit.ir.parser.PredicateLowerer.BlockSetSpec spec) {
+    public boolean matchesBlockSet(double x, double y, double z, PredicateSpecs.BlockSetSpec spec) {
         if (!isLoaded(x, y, z)) return false;
         long key = packBlockPos((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
         String actual = blocks.getOrDefault(key, "minecraft:air");
@@ -346,7 +346,7 @@ public final class MockWorld {
         for (String f : memberFluids) set.add(ResourceId.parse(f).toString());
     }
 
-    public boolean matchesFluidSet(double x, double y, double z, com.mcfjit.ir.parser.PredicateLowerer.FluidSetSpec spec) {
+    public boolean matchesFluidSet(double x, double y, double z, PredicateSpecs.FluidSetSpec spec) {
         if (!isLoaded(x, y, z)) return false;
         long key = packBlockPos((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
         String actual = fluids.getOrDefault(key, "minecraft:empty");
@@ -499,24 +499,24 @@ public final class MockWorld {
     }
     public static boolean matchesEntityFlags(MockEntity e, int reqMask, int expMask) {
         if (e == null) return false;
-        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_ON_GROUND) != 0
-                && e.onGround() != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_ON_GROUND) != 0)) return false;
-        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_ON_FIRE) != 0
-                && (e.onFire() > 0) != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_ON_FIRE) != 0)) return false;
-        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_SNEAKING) != 0
-                && e.sneaking() != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_SNEAKING) != 0)) return false;
-        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_SPRINTING) != 0
-                && e.sprinting() != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_SPRINTING) != 0)) return false;
-        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_SWIMMING) != 0
-                && e.swimming() != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_SWIMMING) != 0)) return false;
-        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_FLYING) != 0
-                && e.flying() != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_FLYING) != 0)) return false;
-        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_BABY) != 0
-                && e.baby() != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_BABY) != 0)) return false;
-        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_IN_WATER) != 0
-                && e.inWater() != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_IN_WATER) != 0)) return false;
-        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_FALL_FLYING) != 0
-                && e.fallFlying() != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_FALL_FLYING) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_ON_GROUND) != 0
+                && e.onGround() != ((expMask & PredicateSpecs.FLAG_ON_GROUND) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_ON_FIRE) != 0
+                && (e.onFire() > 0) != ((expMask & PredicateSpecs.FLAG_ON_FIRE) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_SNEAKING) != 0
+                && e.sneaking() != ((expMask & PredicateSpecs.FLAG_SNEAKING) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_SPRINTING) != 0
+                && e.sprinting() != ((expMask & PredicateSpecs.FLAG_SPRINTING) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_SWIMMING) != 0
+                && e.swimming() != ((expMask & PredicateSpecs.FLAG_SWIMMING) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_FLYING) != 0
+                && e.flying() != ((expMask & PredicateSpecs.FLAG_FLYING) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_BABY) != 0
+                && e.baby() != ((expMask & PredicateSpecs.FLAG_BABY) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_IN_WATER) != 0
+                && e.inWater() != ((expMask & PredicateSpecs.FLAG_IN_WATER) != 0)) return false;
+        if ((reqMask & PredicateSpecs.FLAG_FALL_FLYING) != 0
+                && e.fallFlying() != ((expMask & PredicateSpecs.FLAG_FALL_FLYING) != 0)) return false;
         return true;
     }
     public static boolean matchesEntityNbt(MockEntity e, String snbt) {
@@ -552,7 +552,7 @@ public final class MockWorld {
     }
     public static boolean matchesPlayerGamemode(MockEntity e, int mask) {
         if (e == null || !"minecraft:player".equals(e.type())) return false;
-        int bit = com.mcfjit.ir.parser.PredicateLowerer.gameModeBit(e.gameModeName());
+        int bit = PredicateSpecs.gameModeBit(e.gameModeName());
         return bit != 0 && (mask & bit) != 0;
     }
     public static boolean matchesPlayerInput(MockEntity e, int reqMask, int expMask) {
