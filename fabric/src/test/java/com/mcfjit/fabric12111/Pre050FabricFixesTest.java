@@ -1869,7 +1869,6 @@ class Pre050FabricFixesTest {
                 BlockRuntimeOps.getBlockStateCached(st, env.level, 3, 10, 5));
         assertNotNull(st.cachedBlockChunk);
         assertNotNull(st.cachedBlockChunkSection);
-        assertNull(st.cachedChunkSection, "Stage 3 P2-2: BlockRuntimeOps MUST use flat fields, not boxed CachedSectionEntry");
         st.invalidateBlockCache();
         assertNull(st.cachedBlockChunk);
         assertNull(st.cachedBlockChunkSection);

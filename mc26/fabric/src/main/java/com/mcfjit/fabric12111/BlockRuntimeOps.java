@@ -322,9 +322,7 @@ public final class BlockRuntimeOps {
     }
 
     static ResolvedBlockMatcher resolveBlockMatcher(ServerRuntimeCaches caches, BlockMatcher bm) {
-        ResolvedBlockMatcher cached = caches.blockMatchers.get(bm);
-        if (cached != null) return cached;
-        return caches.blockMatchers.computeIfAbsent(bm, m -> buildResolvedBlockMatcher(caches, m));
+        return buildResolvedBlockMatcher(caches, bm);
     }
 
     private static ResolvedBlockMatcher buildResolvedBlockMatcher(ServerRuntimeCaches caches, BlockMatcher m) {

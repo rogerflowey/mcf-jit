@@ -75,6 +75,16 @@ public class ArchV2CodegenTest {
         public static boolean setNamedScoreChecked(MockWorld level, String h, String o, int v) { return MockRuntimeOps.setNamedScoreChecked(level, h, o, v); }
         public static void ensureNamedScorePresent(MockWorld level, String h, String o) { MockRuntimeOps.ensureNamedScorePresent(level, h, o); }
         public static int resetNamedScore(MockWorld level, String h, String o) { return MockRuntimeOps.resetNamedScore(level, h, o); }
+        public static boolean hasNamedScoreSlot(MockWorld level, Object ref) { return MockRuntimeOps.hasNamedScoreSlot(level, ref); }
+        public static int getNamedScoreSlot(MockWorld level, Object ref) { return MockRuntimeOps.getNamedScoreSlot(level, ref); }
+        public static long getNamedScorePackedSlot(MockWorld level, Object ref) { return MockRuntimeOps.getNamedScorePackedSlot(level, ref); }
+        public static void setNamedScoreSlot(MockWorld level, Object ref, int v) {
+            SET_NAMED_CALLS.incrementAndGet();
+            MockRuntimeOps.setNamedScoreSlot(level, ref, v);
+        }
+        public static boolean setNamedScoreCheckedSlot(MockWorld level, Object ref, int v) { return MockRuntimeOps.setNamedScoreCheckedSlot(level, ref, v); }
+        public static void ensureNamedScorePresentSlot(MockWorld level, Object ref) { MockRuntimeOps.ensureNamedScorePresentSlot(level, ref); }
+        public static int resetNamedScoreSlot(MockWorld level, Object ref) { return MockRuntimeOps.resetNamedScoreSlot(level, ref); }
         public static int enableNamedTrigger(MockWorld level, String h, String o) { return MockRuntimeOps.enableNamedTrigger(level, h, o); }
         public static boolean hasEntityScore(MockWorld level, MockEntity e, String o) { return MockRuntimeOps.hasEntityScore(level, e, o); }
         public static int getEntityScore(MockWorld level, MockEntity e, String o) { return MockRuntimeOps.getEntityScore(level, e, o); }
@@ -202,7 +212,7 @@ public class ArchV2CodegenTest {
         st.matExecutor = new Object();
         st.matLevel = new Object();
         st.cachedChunkLevel = new Object();
-        st.cachedChunkSection = new Object();
+        st.cachedBlockChunkSection = new Object();
         st.cachedSecX = 5;
         st.cachedCss = new Object();
         st.cachedCssLevel = new Object();
@@ -220,7 +230,7 @@ public class ArchV2CodegenTest {
         assertNull(st.matExecutor);
         assertNull(st.matLevel);
         assertNull(st.cachedChunkLevel);
-        assertNull(st.cachedChunkSection);
+        assertNull(st.cachedBlockChunkSection);
         assertNull(st.cachedCss);
         assertNull(st.cachedCssLevel);
         assertNull(st.cachedCssExec);
@@ -730,18 +740,25 @@ public class ArchV2CodegenTest {
                 compiler.compileOutlined(lowered, null))) {
             HiddenClassLoader.verifyBytecode(art.bytecode());
             int[] tcCount = new int[1];
+            int[] checkedTcCount = new int[1];
             new ClassReader(art.bytecode()).accept(new ClassVisitor(Opcodes.ASM9) {
                 @Override
                 public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                    boolean isCheckedEntry = HiddenClassLoader.CHECKED_ENTRY_NAME.equals(name);
                     return new MethodVisitor(Opcodes.ASM9) {
                         @Override
                         public void visitTryCatchBlock(Label start, Label end, Label handler, String type) {
-                            tcCount[0]++;
+                            if (isCheckedEntry) {
+                                checkedTcCount[0]++;
+                            } else {
+                                tcCount[0]++;
+                            }
                         }
                     };
                 }
             }, 0);
-            assertEquals(0, tcCount[0], "Compiled bytecode MUST emit zero method-wide try/catch handlers!");
+            assertEquals(0, tcCount[0], "Compiled bytecode MUST emit zero method-wide try/catch handlers outside $runChecked!");
+            assertEquals(1, checkedTcCount[0], "$runChecked bridge MUST emit exactly one try/catch(Throwable) handler!");
 
             MethodHandle mh = HiddenClassLoader.defineHidden(
                     art.bytecode(), art.constPool(), art.entryMethodName(), throwAbi.plainMethodType()).entryHandle();
@@ -796,18 +813,25 @@ public class ArchV2CodegenTest {
             // Verify ZERO per-callsite try/catch handlers are emitted in ping/pong!
             for (ResourceId rid : List.of(pingId, pongId)) {
                 int[] callSiteTryCatch = new int[1];
+                int[] checkedTryCatch = new int[1];
                 new ClassReader(engine.compiledArtifact(rid).bytecode()).accept(new ClassVisitor(Opcodes.ASM9) {
                     @Override
                     public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                        boolean isCheckedEntry = HiddenClassLoader.CHECKED_ENTRY_NAME.equals(name);
                         return new MethodVisitor(Opcodes.ASM9) {
                             @Override
                             public void visitTryCatchBlock(Label start, Label end, Label handler, String type) {
-                                callSiteTryCatch[0]++;
+                                if (isCheckedEntry) {
+                                    checkedTryCatch[0]++;
+                                } else {
+                                    callSiteTryCatch[0]++;
+                                }
                             }
                         };
                     }
                 }, 0);
-                assertEquals(0, callSiteTryCatch[0], rid + " MUST NOT emit per-callsite try/catch handlers!");
+                assertEquals(0, callSiteTryCatch[0], rid + " MUST NOT emit per-callsite try/catch handlers outside $runChecked!");
+                assertEquals(1, checkedTryCatch[0], rid + " $runChecked bridge MUST emit exactly one try/catch(Throwable) handler!");
             }
 
             // Configure safeStackDepth = 6 and observe exact trampoline invocation via executionContext hook!
@@ -1469,17 +1493,23 @@ public class ArchV2CodegenTest {
             HiddenClassLoader.verifyBytecode(art.bytecode());
 
             int[] tryCatchCount = new int[1];
+            int[] checkedTryCatchCount = new int[1];
             Map<String, Integer> asmMeasured = new java.util.LinkedHashMap<>();
             new ClassReader(art.bytecode()).accept(new ClassVisitor(Opcodes.ASM9) {
                 @Override
                 public MethodVisitor visitMethod(int access, String mName, String desc, String sig, String[] ex) {
+                    boolean isCheckedEntry = HiddenClassLoader.CHECKED_ENTRY_NAME.equals(mName);
                     org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(0);
                     cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "RefCheck", null, "java/lang/Object", null);
                     MethodVisitor inner = cw.visitMethod(access, mName, desc, sig, ex);
                     return new MethodVisitor(Opcodes.ASM9, inner) {
                         @Override
                         public void visitTryCatchBlock(Label start, Label end, Label handler, String type) {
-                            tryCatchCount[0]++;
+                            if (isCheckedEntry) {
+                                checkedTryCatchCount[0]++;
+                            } else {
+                                tryCatchCount[0]++;
+                            }
                             super.visitTryCatchBlock(start, end, handler, type);
                         }
 
@@ -1493,7 +1523,8 @@ public class ArchV2CodegenTest {
                     };
                 }
             }, 0);
-            assertEquals(0, tryCatchCount[0], name + " leaf function MUST NOT emit unnecessary try/catch SlotFlush!");
+            assertEquals(0, tryCatchCount[0], name + " leaf function MUST NOT emit unnecessary try/catch SlotFlush outside $runChecked!");
+            assertEquals(1, checkedTryCatchCount[0], name + " $runChecked bridge MUST emit exactly one try/catch(Throwable) handler!");
             assertEquals(asmMeasured, art.methodBytecodeSizes(),
                     "Direct single-pass measureMethodBytecodeSizes MUST match exact per-method Code lengths!");
         }
@@ -1548,17 +1579,24 @@ public class ArchV2CodegenTest {
         assertEquals(1, loopThrowLf.promotedSlots().size());
         McfBytecodeCompiler.CompiledArtifact loopThrowArt = compiler.compileLowered(loopThrowLf, null);
         int[] loopTryCatch = new int[1];
+        int[] loopCheckedTryCatch = new int[1];
         new ClassReader(loopThrowArt.bytecode()).accept(new ClassVisitor(Opcodes.ASM9) {
             @Override
             public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                boolean isCheckedEntry = HiddenClassLoader.CHECKED_ENTRY_NAME.equals(name);
                 return new MethodVisitor(Opcodes.ASM9) {
                     @Override
                     public void visitTryCatchBlock(Label start, Label end, Label handler, String type) {
-                        loopTryCatch[0]++;
+                        if (isCheckedEntry) {
+                            loopCheckedTryCatch[0]++;
+                        } else {
+                            loopTryCatch[0]++;
+                        }
                     }
                 };
             }
         }, 0);
-        assertEquals(0, loopTryCatch[0], "Loop carrying dirty promoted slot MUST NOT emit method-wide try/catch bloat!");
+        assertEquals(0, loopTryCatch[0], "Loop carrying dirty promoted slot MUST NOT emit method-wide try/catch bloat outside $runChecked!");
+        assertEquals(1, loopCheckedTryCatch[0], "Loop $runChecked bridge MUST emit exactly one try/catch(Throwable) handler!");
     }
 }

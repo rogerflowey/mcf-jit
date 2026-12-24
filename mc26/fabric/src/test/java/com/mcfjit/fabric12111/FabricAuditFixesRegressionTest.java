@@ -227,12 +227,12 @@ class FabricAuditFixesRegressionTest {
         // Runtime invokeAnnotatedCommand(..., invalidatesBlockCache=false) preserves the cached chunk section!
         JitExecState state = new JitExecState();
         Object sentinel = new Object();
-        state.cachedChunkSection = sentinel;
+        state.cachedBlockChunkSection = sentinel;
         state.cachedSecX = 3;
         state.cachedSecY = 4;
         state.cachedSecZ = 5;
         Mc12111RuntimeOps.invokeAnnotatedCommand(state, null, "", false);
-        assertSame(sentinel, state.cachedChunkSection,
+        assertSame(sentinel, state.cachedBlockChunkSection,
                 "invalidatesBlockCache=false MUST preserve the 16^3 chunk section cache");
         assertEquals(3, state.cachedSecX);
         assertFalse(state.lastSuccess);
@@ -463,13 +463,13 @@ class FabricAuditFixesRegressionTest {
 
         // Runtime invokeAnnotatedCommand(..., invalidatesBlockCache=true) MUST clear cached chunk section!
         JitExecState state = new JitExecState();
-        state.cachedChunkSection = new Object();
+        state.cachedBlockChunkSection = new Object();
         state.cachedChunkLevel = new Object();
         state.cachedSecX = 11;
         state.cachedSecY = 4;
         state.cachedSecZ = -7;
         Mc12111RuntimeOps.invokeAnnotatedCommand(state, null, "", true);
-        assertNull(state.cachedChunkSection, "invalidatesBlockCache=true MUST null cachedChunkSection");
+        assertNull(state.cachedBlockChunkSection, "invalidatesBlockCache=true MUST null cachedBlockChunkSection");
         assertNull(state.cachedChunkLevel, "invalidatesBlockCache=true MUST null cachedChunkLevel");
         assertEquals(Integer.MIN_VALUE, state.cachedSecX);
         assertEquals(Integer.MIN_VALUE, state.cachedSecY);

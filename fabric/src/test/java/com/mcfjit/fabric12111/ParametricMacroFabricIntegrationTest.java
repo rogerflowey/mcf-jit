@@ -398,12 +398,12 @@ class ParametricMacroFabricIntegrationTest {
             net.minecraft.world.entity.Entity dummyEntity = alloc(net.minecraft.world.entity.Marker.class);
             level.entitiesByUuid.put(targetUuid, dummyEntity);
 
-            // Cold parse + warm uuidParse cache hit both return exact entity
+            // Canonical lowercase UUID + uppercase UUID both resolve via direct zero-cache parsing
             assertSame(dummyEntity, SelectorRuntimeOps.findByNameOrUuid(level, targetUuid.toString()));
-            assertTrue(mgr.caches().uuidParse.get(targetUuid.toString()).isPresent());
+            assertSame(dummyEntity, SelectorRuntimeOps.findByNameOrUuid(level, targetUuid.toString().toUpperCase(java.util.Locale.ROOT)));
             assertSame(dummyEntity, SelectorRuntimeOps.findByNameOrUuid(level, targetUuid.toString()));
 
-            // Control characters MUST fail closed on cold miss AND never get cached as present
+            // Control characters MUST fail closed without polluting any cache
             for (String evil : List.of(
                     targetUuid + "\nsay pwn",
                     targetUuid + "\rsay pwn",
@@ -416,14 +416,8 @@ class ParametricMacroFabricIntegrationTest {
                     "@e[limit=1]\0")) {
                 assertNull(SelectorRuntimeOps.findByNameOrUuid(level, evil),
                         "Control-char entity lookup must fail closed: " + evil);
-                assertNull(mgr.caches().uuidParse.get(evil),
-                        "Control-char input must never pollute uuidParse cache");
             }
-
-            // Even if Optional.empty() was cached for a control-char key, guard STILL fails closed
-            String preCachedEvil = "bad-name\ninjected";
-            mgr.caches().uuidParse.put(preCachedEvil, Optional.empty());
-            assertNull(SelectorRuntimeOps.findByNameOrUuid(level, preCachedEvil));
+            assertNull(SelectorRuntimeOps.findByNameOrUuid(level, "bad-name\ninjected"));
         } finally {
             ServerJitManager.shutdown(srv);
         }

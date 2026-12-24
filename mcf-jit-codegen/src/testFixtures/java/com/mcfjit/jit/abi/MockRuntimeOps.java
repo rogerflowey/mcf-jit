@@ -115,6 +115,41 @@ public final class MockRuntimeOps {
         return 1;
     }
 
+    public static boolean hasNamedScoreSlot(MockWorld level, Object slotRef) {
+        NamedScoreRef ref = (NamedScoreRef) slotRef;
+        return hasNamedScore(level, ref.holder(), ref.objective());
+    }
+
+    public static int getNamedScoreSlot(MockWorld level, Object slotRef) {
+        NamedScoreRef ref = (NamedScoreRef) slotRef;
+        return getNamedScore(level, ref.holder(), ref.objective());
+    }
+
+    public static long getNamedScorePackedSlot(MockWorld level, Object slotRef) {
+        NamedScoreRef ref = (NamedScoreRef) slotRef;
+        return getNamedScorePacked(level, ref.holder(), ref.objective());
+    }
+
+    public static void setNamedScoreSlot(MockWorld level, Object slotRef, int value) {
+        NamedScoreRef ref = (NamedScoreRef) slotRef;
+        setNamedScore(level, ref.holder(), ref.objective(), value);
+    }
+
+    public static boolean setNamedScoreCheckedSlot(MockWorld level, Object slotRef, int value) {
+        NamedScoreRef ref = (NamedScoreRef) slotRef;
+        return setNamedScoreChecked(level, ref.holder(), ref.objective(), value);
+    }
+
+    public static void ensureNamedScorePresentSlot(MockWorld level, Object slotRef) {
+        NamedScoreRef ref = (NamedScoreRef) slotRef;
+        ensureNamedScorePresent(level, ref.holder(), ref.objective());
+    }
+
+    public static int resetNamedScoreSlot(MockWorld level, Object slotRef) {
+        NamedScoreRef ref = (NamedScoreRef) slotRef;
+        return resetNamedScore(level, ref.holder(), ref.objective());
+    }
+
     // ---- Stage 3B: Shadow Spill Frame + callbackSeq Optimistic Reload Guard (Mock World Parity) ----
 
     private static final JitExecState.SpillDrainHook MOCK_DRAIN_HOOK = MockRuntimeOps::drainPendingSpillsForState;
@@ -2027,7 +2062,9 @@ public final class MockRuntimeOps {
 
     @SuppressWarnings("unchecked")
     public static boolean predBiomeMatches(MockWorld level, double x, double y, double z, Object biomeSpecsObj) {
-        return level != null && level.matchesBiomes(x, y, z, (List<String>) biomeSpecsObj);
+        List<String> specs = (biomeSpecsObj instanceof PredicateSpecs.BiomeSetSpec bs)
+                ? bs.biomes() : (List<String>) biomeSpecsObj;
+        return level != null && level.matchesBiomes(x, y, z, specs);
     }
 
     public static boolean predBlockMatches(
@@ -2056,7 +2093,8 @@ public final class MockRuntimeOps {
         return MockWorld.matchesEntityFlags(exec, reqMask, expMask);
     }
 
-    public static boolean predEntityNbt(MockEntity exec, String snbt) {
+    public static boolean predEntityNbt(MockEntity exec, Object specObj) {
+        String snbt = (specObj instanceof PredicateSpecs.EntityNbtSpec spec) ? spec.snbt() : String.valueOf(specObj);
         return MockWorld.matchesEntityNbt(exec, snbt);
     }
 
@@ -2076,7 +2114,9 @@ public final class MockRuntimeOps {
 
     @SuppressWarnings("unchecked")
     public static boolean predEntityEffects(MockEntity exec, Object effectIdsObj) {
-        return MockWorld.matchesEntityEffects(exec, (List<String>) effectIdsObj);
+        List<String> ids = (effectIdsObj instanceof PredicateSpecs.EffectListSpec es)
+                ? es.effectIds() : (List<String>) effectIdsObj;
+        return MockWorld.matchesEntityEffects(exec, ids);
     }
 
     // === STAGE 3C: BUCKET-A NATIVE PREDICATES & DYNAMIC EXECUTE POS/ROT BRIDGE ===

@@ -474,6 +474,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     private volatile ThreadPoolExecutor tier4CompilerExecutor;
     private volatile boolean asyncTier4Enabled = true;
     private final AtomicLong tier4Generation = new AtomicLong(1L);
+    private final Set<String> tier4AssumedDummyObjectives = ConcurrentHashMap.newKeySet();
     private final AtomicInteger pendingAsyncTier4Tasks = new AtomicInteger(0);
     /** Package-private deterministic concurrency test hook invoked inside the Tier-4 compiler worker thread. */
     volatile Runnable tier4AsyncCompileTestHook;
@@ -797,10 +798,11 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             Map<String, ObjectiveKind> snappedObjKinds,
             long t4Gen
     ) {
+        long objSnapStamp = runtime.currentObjectiveChangeStamp();
         return new IrPhase2Compiler() {
             @Override
             public java.lang.invoke.MethodHandle compile(IrFunction irFn) {
-                return compileTier4Phase2(gen, snappedObjKinds, t4Gen, irFn);
+                return compileTier4Phase2(gen, snappedObjKinds, t4Gen, objSnapStamp, irFn);
             }
 
             @Override
@@ -810,7 +812,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                     McArgUnpacker unpacker,
                     int maxRedirectDepth
             ) {
-                return compileTier4SingleClass(gen, snappedObjKinds, t4Gen, lines, irFn, unpacker, maxRedirectDepth, false);
+                return compileTier4SingleClass(
+                        gen, snappedObjKinds, t4Gen, objSnapStamp, lines, irFn, unpacker, maxRedirectDepth, false);
             }
 
             @Override
@@ -822,7 +825,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                     boolean writeBackLastResultToState
             ) {
                 return compileTier4SingleClass(
-                        gen, snappedObjKinds, t4Gen, lines, irFn, unpacker, maxRedirectDepth, writeBackLastResultToState);
+                        gen, snappedObjKinds, t4Gen, objSnapStamp, lines, irFn, unpacker, maxRedirectDepth,
+                        writeBackLastResultToState);
             }
         };
     }
@@ -1036,6 +1040,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     ) {
         return compileTier4SingleClass(
                 this.activeGeneration, snapshotObjectiveKinds(), this.tier4Generation.get(),
+                runtime.currentObjectiveChangeStamp(),
                 lines, irFn, unpacker, maxRedirectDepth, writeBackLastResultToState);
     }
 
@@ -1044,6 +1049,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             ServerGeneration gen,
             Map<String, ObjectiveKind> snappedObjKinds,
             long t4Gen,
+            long objSnapStamp,
             List<FusedMacroGuardCompiler.LineSpec> lines,
             IrFunction irFn,
             McArgUnpacker unpacker,
@@ -1051,7 +1057,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             boolean writeBackLastResultToState
     ) {
         McfBytecodeCompiler.CompiledFusedArtifact art = compileTier4SingleClassArtifact(
-                gen, snappedObjKinds, t4Gen, lines, irFn, unpacker, maxRedirectDepth, writeBackLastResultToState);
+                gen, snappedObjKinds, t4Gen, objSnapStamp, lines, irFn, unpacker, maxRedirectDepth,
+                writeBackLastResultToState);
         if (art == null || isClosed() || this.activeGeneration != gen || this.tier4Generation.get() != t4Gen) {
             return null;
         }
@@ -1092,6 +1099,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     ) {
         return compileTier4SingleClassArtifact(
                 this.activeGeneration, snapshotObjectiveKinds(), this.tier4Generation.get(),
+                runtime.currentObjectiveChangeStamp(),
                 lines, irFn, unpacker, maxRedirectDepth, writeBackLastResultToState);
     }
 
@@ -1100,6 +1108,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             ServerGeneration gen,
             Map<String, ObjectiveKind> objKinds,
             long t4Gen,
+            long objSnapStamp,
             List<FusedMacroGuardCompiler.LineSpec> lines,
             IrFunction irFn,
             McArgUnpacker unpacker,
@@ -1116,6 +1125,13 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             if (isClosed() || this.activeGeneration != gen || this.tier4Generation.get() != t4Gen
                     || Thread.currentThread().isInterrupted()) {
                 return null;
+            }
+            Set<String> assumedDummies = IrTraversal.collectAssumedDummyObjectives(rawPack, irFn.id());
+            if (!assumedDummies.isEmpty()) {
+                tier4AssumedDummyObjectives.addAll(assumedDummies);
+                if (runtime.hasObjectiveChangedSince(assumedDummies, objSnapStamp)) {
+                    return null;
+                }
             }
             boolean verify = isVerifyEnabled();
             IrPack optPack = verify
@@ -1184,7 +1200,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
 
     @Nullable
     java.lang.invoke.MethodHandle compileTier4Phase2(IrFunction irFn) {
-        return compileTier4Phase2(this.activeGeneration, snapshotObjectiveKinds(), this.tier4Generation.get(), irFn);
+        return compileTier4Phase2(this.activeGeneration, snapshotObjectiveKinds(), this.tier4Generation.get(),
+                runtime.currentObjectiveChangeStamp(), irFn);
     }
 
     @Nullable
@@ -1192,6 +1209,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             ServerGeneration gen,
             Map<String, ObjectiveKind> objKinds,
             long t4Gen,
+            long objSnapStamp,
             IrFunction irFn
     ) {
         if (isClosed() || gen == null || this.activeGeneration != gen || this.tier4Generation.get() != t4Gen
@@ -1200,6 +1218,13 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         }
         try {
             IrPack rawPack = buildTier4ClosurePack(gen, irFn, objKinds);
+            Set<String> assumedDummies = IrTraversal.collectAssumedDummyObjectives(rawPack, irFn.id());
+            if (!assumedDummies.isEmpty()) {
+                tier4AssumedDummyObjectives.addAll(assumedDummies);
+                if (runtime.hasObjectiveChangedSince(assumedDummies, objSnapStamp)) {
+                    return null;
+                }
+            }
             boolean verify = isVerifyEnabled();
             IrPack optPack = verify
                     ? com.mcfjit.ir.pass.IrPassPipeline.structuralOnly()
@@ -1313,6 +1338,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
 
         this.activeGeneration = newGen;
         this.tier4Generation.incrementAndGet();
+        tier4AssumedDummyObjectives.clear();
         drainStaleTier4QueuedTasks();
         invalidateObjectiveSnapshotCache();
         this.runtime.reload(new Mc26LazyFunctionProvider(this, newGen));
@@ -1340,24 +1366,45 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
      */
     public void invalidateScoreboardAssumptions(@Nullable String objectiveName, String reason) {
         if (isClosed()) return;
-        this.tier4Generation.incrementAndGet();
-        drainStaleTier4QueuedTasks();
         invalidateObjectiveSnapshotCache();
         this.caches.clearScoreCache();
-        this.runtime.clearMacroInterceptorHandles();
-        ServerGeneration gen = this.activeGeneration;
-        if (gen != null) {
-            gen.dynamicTargets().clear();
+        boolean global = (objectiveName == null || objectiveName.isEmpty());
+        int invCount = this.runtime.invalidateObjectiveAssumption(objectiveName, reason);
+        boolean tier4Affected = global
+                || tier4AssumedDummyObjectives.contains(objectiveName)
+                || anyTier4LineMentions(objectiveName);
+        if (tier4Affected) {
+            this.tier4Generation.incrementAndGet();
+            tier4AssumedDummyObjectives.clear();
+            drainStaleTier4QueuedTasks();
+            this.caches.clearTier4Caches();
         }
-        if (objectiveName == null || objectiveName.isEmpty()) {
+        if (global || invCount != 0 || tier4Affected) {
+            this.runtime.clearMacroInterceptorHandles();
+            ServerGeneration gen = this.activeGeneration;
+            if (gen != null) {
+                gen.dynamicTargets().clear();
+            }
+        }
+        if (global) {
             this.caches.clearPredicateCaches();
             this.predicateFastPathProvider.clearCaches();
             this.plainCmdWarmup.clear();
             this.macroCmdWarmup.clear();
-            this.runtime.invalidateAssumption(reason);
-            return;
         }
-        this.runtime.invalidateObjectiveAssumption(objectiveName, reason);
+    }
+
+    private boolean anyTier4LineMentions(String objectiveName) {
+        for (Tier4FusedMacroLine<Object> line : this.caches.packratTier4Lines.snapshotValues()) {
+            if (line != null && line.template() != null) {
+                for (String seg : line.template().segments()) {
+                    if (seg != null && seg.contains(objectiveName)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -1400,6 +1447,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             Thread.currentThread().interrupt();
         }
         invalidateObjectiveSnapshotCache();
+        tier4AssumedDummyObjectives.clear();
         this.plainCmdWarmup.clear();
         this.macroCmdWarmup.clear();
         this.compiledSlotKeys.clear();

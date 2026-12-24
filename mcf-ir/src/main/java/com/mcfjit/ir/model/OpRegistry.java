@@ -1459,7 +1459,7 @@ public final class OpRegistry {
     public static final OpDesc PRED_ENTITY_NBT = register(OpDesc.builder("pred.entity_nbt", "predEntityNbt")
             .category(OpCategory.QUERY)
             .returnType(ValueType.BOOL)
-            .argKinds(ArgKind.STRING)
+            .argKinds(ArgKind.CONST_OBJ)
             .needsExecutor(true).countsQuota(false).queryCost(20)
             .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
                     EntityEffect.readSelector(-1L, Set.of(), true, -1L, false), false, false, false, false))

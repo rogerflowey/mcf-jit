@@ -261,12 +261,12 @@ class FabricAuditFixesRegressionTest {
 
         JitExecState state = new JitExecState();
         Object sentinel = new Object();
-        state.cachedChunkSection = sentinel;
+        state.cachedBlockChunkSection = sentinel;
         state.cachedSecX = 3;
         state.cachedSecY = 4;
         state.cachedSecZ = 5;
         CommandDispatchRuntimeOps.invokeAnnotatedCommand(state, null, "", false);
-        assertSame(sentinel, state.cachedChunkSection);
+        assertSame(sentinel, state.cachedBlockChunkSection);
         assertEquals(3, state.cachedSecX);
         assertFalse(state.lastSuccess);
     }
@@ -472,13 +472,13 @@ class FabricAuditFixesRegressionTest {
         assertFalse(keepEff.entities().spawnsEntities());
 
         JitExecState state = new JitExecState();
-        state.cachedChunkSection = new Object();
+        state.cachedBlockChunkSection = new Object();
         state.cachedChunkLevel = new Object();
         state.cachedSecX = 11;
         state.cachedSecY = 4;
         state.cachedSecZ = -7;
         CommandDispatchRuntimeOps.invokeAnnotatedCommand(state, null, "", true);
-        assertNull(state.cachedChunkSection);
+        assertNull(state.cachedBlockChunkSection);
         assertNull(state.cachedChunkLevel);
         assertEquals(Integer.MIN_VALUE, state.cachedSecX);
     }
@@ -593,7 +593,7 @@ class FabricAuditFixesRegressionTest {
         assertEquals(50, outer.forkLimit);
 
         // Populate caches on outer so we can verify nested releaseState invalidates parent caches!
-        outer.cachedChunkSection = new Object();
+        outer.cachedBlockChunkSection = new Object();
         outer.cachedCss = new Object();
 
         outer.remainingQuota -= 35;
@@ -610,7 +610,7 @@ class FabricAuditFixesRegressionTest {
         assertEquals(45, outer.remainingQuota);
         assertEquals(28, outer.remainingForks);
         assertEquals(45, enclosing.mcfjit$getCommandQuota());
-        assertNull(outer.cachedChunkSection, "ADR-2/3: nested releaseState MUST invalidate parent block cache");
+        assertNull(outer.cachedBlockChunkSection, "ADR-2/3: nested releaseState MUST invalidate parent block cache");
         assertNull(outer.cachedCss, "ADR-2/3: nested releaseState MUST invalidate parent CSS cache");
 
         outer.remainingQuota -= 15;

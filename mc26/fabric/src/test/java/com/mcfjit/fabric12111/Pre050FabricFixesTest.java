@@ -1767,7 +1767,6 @@ final class Pre050FabricFixesTest {
         JitExecState st = new JitExecState();
         BlockState bs = BlockRuntimeOps.getBlockStateCached(st, lvl, 2, 67, 4);
         assertEquals(Blocks.EMERALD_BLOCK.defaultBlockState(), bs);
-        assertNull(st.cachedChunkSection, "Stage 3 P2-2: Legacy boxed cachedChunkSection must remain unused");
         assertSame(chunk, st.cachedBlockChunk);
         assertSame(sec, st.cachedBlockChunkSection);
         assertEquals(1, cc.getChunkNowCalls.get());

@@ -11,9 +11,9 @@ import java.util.function.BiFunction;
  * <p>
  * Maintains:
  * <ul>
- *   <li>A 16,384-slot linear-probed (max probe 4) generation-tagged table mapping
+ *   <li>A 4,096-slot linear-probed (max probe 4) generation-tagged table mapping
  *       {@code (holderName, objectiveName)} to typed {@code (H, O, S, tracked, readOnly)}.</li>
- *   <li>A 2048-slot 4-way linear-probed generation-tagged objective lookup table mapping
+ *   <li>A 2,048-slot 4-way linear-probed generation-tagged objective lookup table mapping
  *       {@code objectiveName} to {@code O}.</li>
  *   <li>O(1) scoreboard generation bumps without zeroing 330 KB of parallel arrays on every
  *       score reset / mob death, paired with periodic full scrubbing every
@@ -28,14 +28,14 @@ import java.util.function.BiFunction;
  */
 public final class ScoreSlotTable<SB, H, O, S> {
 
-    public static final int CAPACITY = 16384;
+    public static final int CAPACITY = 4096;
     private static final int MASK = CAPACITY - 1;
     private static final int MAX_PROBE = 4;
 
     public static final int OBJECTIVE_CAPACITY = 2048;
     private static final int OBJ_MASK = OBJECTIVE_CAPACITY - 1;
     private static final int OBJ_MAX_PROBE = 4;
-    public static final int GEN_BUMPS_BEFORE_SCRUB = 2048;
+    public static final int GEN_BUMPS_BEFORE_SCRUB = 512;
 
     /** Sentinel returned by {@link #findObjectiveSlotOrAbsent(String)} when objective is confirmed absent. */
     public static final int OBJ_ABSENT = -2;

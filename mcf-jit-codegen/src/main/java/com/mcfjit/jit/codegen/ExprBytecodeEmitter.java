@@ -1428,9 +1428,8 @@ public final class ExprBytecodeEmitter {
         switch (slot.holder()) {
             case ScoreHolder.Named n -> {
                 mv.visitVarInsn(ALOAD, c.levelSlot());
-                emitStringConst(c, n.name());
-                emitStringConst(c, slot.objective());
-                RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.HAS_NAMED_SCORE);
+                emitNamedScoreRef(c, n.name(), slot.objective());
+                RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.HAS_NAMED_SCORE_SLOT);
             }
             case ScoreHolder.SelfEntity ignored -> {
                 mv.visitVarInsn(ALOAD, c.levelSlot());
@@ -1458,9 +1457,8 @@ public final class ExprBytecodeEmitter {
         switch (slot.holder()) {
             case ScoreHolder.Named n -> {
                 mv.visitVarInsn(ALOAD, c.levelSlot());
-                emitStringConst(c, n.name());
-                emitStringConst(c, slot.objective());
-                RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.GET_NAMED_SCORE);
+                emitNamedScoreRef(c, n.name(), slot.objective());
+                RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.GET_NAMED_SCORE_SLOT);
             }
             case ScoreHolder.SelfEntity ignored -> {
                 mv.visitVarInsn(ALOAD, c.levelSlot());
@@ -1539,6 +1537,17 @@ public final class ExprBytecodeEmitter {
             return;
         }
         emitConstDynamic(mv, pool.add(str), "Ljava/lang/String;", classState != null && classState.useIndexedConstPool);
+    }
+
+    public static void emitNamedScoreRef(EmitTargetContext c, String holder, String objective) {
+        emitConst(c, c.pool().add(new com.mcfjit.jit.abi.NamedScoreRef(holder, objective)), "Ljava/lang/Object;");
+    }
+
+    static void emitNamedScoreRef(
+            MethodVisitor mv, ConstPool.Builder pool, ClassEmitState classState, String holder, String objective
+    ) {
+        emitConstDynamic(mv, pool.add(new com.mcfjit.jit.abi.NamedScoreRef(holder, objective)),
+                "Ljava/lang/Object;", classState != null && classState.useIndexedConstPool);
     }
 
     /**

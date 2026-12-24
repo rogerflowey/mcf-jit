@@ -127,6 +127,41 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
             return true;
         }
 
+        SharedState shared = bucket.shared;
+        BitSet active = bucket.activeCriteria;
+        boolean checkBiomeHints = bucket.activeBiomeHintCount > 0;
+        if (bucket.activeGateGroupHighId < 0
+                && !checkBiomeHints
+                && bucket.activePlayerPredCount == 0
+                && shared.ungrouped.size > 0
+                && shared.ungrouped.byDimension.isEmpty()
+                && shared.ungrouped.wildcardDimension.byBiome.isEmpty()
+                && shared.ungrouped.wildcardDimension.structureListeners.isEmpty()) {
+            DenseIdList list = shared.ungrouped.wildcardDimension.otherListeners;
+            int[] ids = list.rawArray();
+            Object[] metas = shared.registry.rawMetadata();
+            int evaluatedCount = 0;
+            List<TriggerEntry<PlayerTrigger.TriggerInstance>> matched = null;
+            for (int i = 0, n = ids.length; i < n; i++) {
+                int id = ids[i];
+                if (!active.get(id)) continue;
+                StaticCriterion sc = (id < metas.length) ? (StaticCriterion) metas[id] : null;
+                if (sc == null) continue;
+                PredicateConstraintExtractor.FastRejectEnvelope env = sc.profile.fastReject();
+                if (env != null && !env.passes(player)) continue;
+                evaluatedCount++;
+                if (matched == null) matched = new java.util.ArrayList<>(2);
+                matched.add(sc.listener);
+            }
+            stats.recordTriggerDispatch(statsSlot(), triggerName(), bucket.totalCount, evaluatedCount);
+            if (matched != null) {
+                for (int i = 0, n = matched.size(); i < n; i++) {
+                    matched.get(i).run(pa);
+                }
+            }
+            return true;
+        }
+
         ServerLevel level = player.level();
         ResourceKey<Level> dimension = level.dimension();
         BlockPos playerBlockPos = player.blockPosition();
@@ -142,9 +177,6 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
         try {
             TriggerEvalCache cache = TriggerEvalCache.current();
             assert cache != null;
-            SharedState shared = bucket.shared;
-            BitSet active = bucket.activeCriteria;
-            boolean checkBiomeHints = bucket.activeBiomeHintCount > 0;
 
             // 1. Evaluate ungrouped active listeners in the shared top-level SpatialBucket
             if (bucket.activeUngroupedCount > 0 && shared.ungrouped.size > 0) {
@@ -619,6 +651,7 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
         int parkedCount;
         int activeUngroupedCount;
         int activeBiomeHintCount;
+        int activePlayerPredCount;
 
         PlayerBucket(SharedState shared) {
             this.shared = shared;
@@ -671,6 +704,9 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
             if (sc.hasBiomeConstraint) {
                 activeBiomeHintCount++;
             }
+            if (sc.hasPlayerPredicate) {
+                activePlayerPredCount++;
+            }
             int gid = sc.gateGroupId;
             if (gid >= 0) {
                 if (activeGateGroupCounts == null) {
@@ -692,6 +728,9 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
             if (sc == null) return;
             if (sc.hasBiomeConstraint) {
                 activeBiomeHintCount--;
+            }
+            if (sc.hasPlayerPredicate) {
+                activePlayerPredCount--;
             }
             int gid = sc.gateGroupId;
             if (gid >= 0) {

@@ -121,6 +121,13 @@ class Phase2Domain1MicroOpsTest {
         public static void setNamedScore(MockWorld l, String h, String o, int v) { MockRuntimeOps.setNamedScore(l, h, o, v); }
         public static boolean setNamedScoreChecked(MockWorld l, String h, String o, int v) { return MockRuntimeOps.setNamedScoreChecked(l, h, o, v); }
         public static void ensureNamedScorePresent(MockWorld l, String h, String o) { MockRuntimeOps.ensureNamedScorePresent(l, h, o); }
+        public static boolean hasNamedScoreSlot(MockWorld l, Object ref) { return MockRuntimeOps.hasNamedScoreSlot(l, ref); }
+        public static int getNamedScoreSlot(MockWorld l, Object ref) { return MockRuntimeOps.getNamedScoreSlot(l, ref); }
+        public static long getNamedScorePackedSlot(MockWorld l, Object ref) { return MockRuntimeOps.getNamedScorePackedSlot(l, ref); }
+        public static void setNamedScoreSlot(MockWorld l, Object ref, int v) { MockRuntimeOps.setNamedScoreSlot(l, ref, v); }
+        public static boolean setNamedScoreCheckedSlot(MockWorld l, Object ref, int v) { return MockRuntimeOps.setNamedScoreCheckedSlot(l, ref, v); }
+        public static void ensureNamedScorePresentSlot(MockWorld l, Object ref) { MockRuntimeOps.ensureNamedScorePresentSlot(l, ref); }
+        public static int resetNamedScoreSlot(MockWorld l, Object ref) { return MockRuntimeOps.resetNamedScoreSlot(l, ref); }
         public static void ensureEntityScorePresent(MockWorld l, MockEntity e, String o) { MockRuntimeOps.ensureEntityScorePresent(l, e, o); }
         public static boolean isObjectiveWritable(MockWorld l, String o) { return MockRuntimeOps.isObjectiveWritable(l, o); }
     }

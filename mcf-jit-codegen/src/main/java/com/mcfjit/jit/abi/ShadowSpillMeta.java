@@ -45,6 +45,8 @@ public final class ShadowSpillMeta {
     public Object cachedBoard;
     public long cachedObjGen = Long.MIN_VALUE;
     public boolean cachedHasNonDummy;
+    /** Adapter-private direct-linked flush slot handles parallel to {@link #flushSlots()}. */
+    public Object[] linkedFlushSlots;
 
     private ShadowSpillMeta(
             PromotedSlot[] flushSlots,

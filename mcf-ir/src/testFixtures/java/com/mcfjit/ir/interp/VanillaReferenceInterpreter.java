@@ -1267,7 +1267,8 @@ public final class VanillaReferenceInterpreter {
                 double bx = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
                 double by = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
                 double bz = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
-                List<String> specs = (List<String>) ((Expr.Const) args.get(4)).value();
+                Object raw = ((Expr.Const) args.get(4)).value();
+                List<String> specs = (raw instanceof PredicateSpecs.BiomeSetSpec bs) ? bs.biomes() : (List<String>) raw;
                 yield lvl != null && lvl.matchesBiomes(bx, by, bz, specs);
             }
             case "pred.block_matches" -> {
@@ -1310,7 +1311,8 @@ public final class VanillaReferenceInterpreter {
                 yield MockWorld.matchesEntityFlags(ctx.executor, req, exp);
             }
             case "pred.entity_nbt" -> {
-                String snbt = String.valueOf(evalExpr(args.get(0), world, ctx, macroArgs));
+                Object raw = evalExpr(args.get(0), world, ctx, macroArgs);
+                String snbt = (raw instanceof PredicateSpecs.EntityNbtSpec spec) ? spec.snbt() : String.valueOf(raw);
                 yield MockWorld.matchesEntityNbt(ctx.executor, snbt);
             }
             case "pred.entity_distance" -> {
@@ -1327,7 +1329,8 @@ public final class VanillaReferenceInterpreter {
                 yield MockWorld.matchesPlayerInput(ctx.executor, req, exp);
             }
             case "pred.entity_effects" -> {
-                List<String> ids = (List<String>) ((Expr.Const) args.get(0)).value();
+                Object raw = ((Expr.Const) args.get(0)).value();
+                List<String> ids = (raw instanceof PredicateSpecs.EffectListSpec es) ? es.effectIds() : (List<String>) raw;
                 yield MockWorld.matchesEntityEffects(ctx.executor, ids);
             }
             case "pred.fluid_matches" -> {
