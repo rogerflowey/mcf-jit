@@ -117,9 +117,12 @@ public final class PredicateRuntimeBridge {
         TL_POS.remove();
     }
 
+    private static final Predicate<Entity> FALSE_ENTITY_PRED = e -> false;
+
     /**
-     * Link-time {@link com.mcfjit.ir.model.ConstPool} mapper pre-resolving predicate block/entity-type
-     * descriptors once into immutable resolved objects embedded directly in hidden-class {@code classData}.
+     * Link-time {@link com.mcfjit.ir.model.ConstPool} mapper pre-resolving predicate block/fluid/biome/
+     * entity-type/effect/NBT descriptors and wrapping {@link PredicateCacheSlot}s into server+epoch-validated
+     * inline slots embedded directly in hidden-class {@code classData} (zero runtime cache-map lookup).
      */
     static Object linkConstPoolEntry(ServerRuntimeCaches caches, Object entry) {
         if (entry instanceof PredicateSpecs.BlockSetSpec spec) {
@@ -131,7 +134,46 @@ public final class PredicateRuntimeBridge {
         if (entry instanceof PredicateSpecs.EntityTypeSpec spec) {
             return resolveEntityTypeSet(caches, spec);
         }
+        if (entry instanceof PredicateSpecs.BiomeSetSpec spec) {
+            return buildResolvedBiomeSet(spec.biomes());
+        }
+        if (entry instanceof PredicateSpecs.EffectListSpec spec) {
+            return buildResolvedEffectList(spec.effectIds());
+        }
+        if (entry instanceof PredicateSpecs.EntityNbtSpec spec) {
+            Predicate<Entity> compiled = SelectorRuntimeOps.compileFastNbtPredicate(spec.snbt());
+            return compiled != null ? compiled : FALSE_ENTITY_PRED;
+        }
+        if (entry instanceof PredicateCacheSlot slot) {
+            return slot.resourceId() != null
+                    ? new LinkedNamedPredicateSlot(slot.resourceId())
+                    : new LinkedInlinePredicateSlot(slot.predicateKey());
+        }
         return entry;
+    }
+
+    /** Per-server+epoch inline slot for compiled named predicates (bypasses {@code namedPredicates} map). */
+    static final class LinkedNamedPredicateSlot {
+        final ResourceId predId;
+        volatile ServerRuntimeCaches cachedOwner;
+        volatile long cachedEpoch;
+        volatile Optional<Holder.Reference<LootItemCondition>> cachedOpt;
+
+        LinkedNamedPredicateSlot(ResourceId predId) {
+            this.predId = predId;
+        }
+    }
+
+    /** Per-server+epoch inline slot for compiled inline residual predicates (bypasses {@code predInlineConds} map). */
+    static final class LinkedInlinePredicateSlot {
+        final String leafJson;
+        volatile ServerRuntimeCaches cachedOwner;
+        volatile long cachedEpoch;
+        volatile Optional<LootItemCondition> cachedOpt;
+
+        LinkedInlinePredicateSlot(String leafJson) {
+            this.leafJson = leafJson;
+        }
     }
 
     /**
@@ -400,24 +442,19 @@ public final class PredicateRuntimeBridge {
             List<TagKey<Biome>> biomeTags
     ) {}
 
-    private static ResolvedBiomeSet resolveBiomeSet(ServerLevel level, List<String> specs) {
-        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
-        ResolvedBiomeSet cached = caches.predBiomeSets.get(specs);
-        if (cached != null) return cached;
-        return caches.predBiomeSets.computeIfAbsent(specs, list -> {
-            Set<ResourceKey<Biome>> keys = new HashSet<>();
-            List<TagKey<Biome>> tags = new ArrayList<>();
-            for (String s : list) {
-                if (s.startsWith("#")) {
-                    Identifier id = Identifier.tryParse(s.substring(1));
-                    if (id != null) tags.add(TagKey.create(Registries.BIOME, id));
-                } else {
-                    Identifier id = Identifier.tryParse(s);
-                    if (id != null) keys.add(ResourceKey.create(Registries.BIOME, id));
-                }
+    private static ResolvedBiomeSet buildResolvedBiomeSet(List<String> specs) {
+        Set<ResourceKey<Biome>> keys = new HashSet<>();
+        List<TagKey<Biome>> tags = new ArrayList<>();
+        for (String s : specs) {
+            if (s.startsWith("#")) {
+                Identifier id = Identifier.tryParse(s.substring(1));
+                if (id != null) tags.add(TagKey.create(Registries.BIOME, id));
+            } else {
+                Identifier id = Identifier.tryParse(s);
+                if (id != null) keys.add(ResourceKey.create(Registries.BIOME, id));
             }
-            return new ResolvedBiomeSet(Set.copyOf(keys), List.copyOf(tags));
-        });
+        }
+        return new ResolvedBiomeSet(Set.copyOf(keys), List.copyOf(tags));
     }
 
     @SuppressWarnings("unchecked")
@@ -433,7 +470,14 @@ public final class PredicateRuntimeBridge {
         Holder<Biome> biome = (cache != null && cache.matchesLevel(level))
                 ? cache.getBiome(level, bp)
                 : level.getBiome(bp);
-        ResolvedBiomeSet set = resolveBiomeSet(level, (List<String>) biomeSpecsObj);
+        ResolvedBiomeSet set;
+        if (biomeSpecsObj instanceof ResolvedBiomeSet linked) {
+            set = linked;
+        } else if (biomeSpecsObj instanceof PredicateSpecs.BiomeSetSpec spec) {
+            set = buildResolvedBiomeSet(spec.biomes());
+        } else {
+            set = buildResolvedBiomeSet((List<String>) biomeSpecsObj);
+        }
         for (ResourceKey<Biome> key : set.biomeKeys()) {
             if (biome.is(key)) return true;
         }
@@ -542,27 +586,23 @@ public final class PredicateRuntimeBridge {
         return resolveBlockSet(ServerRuntimeCaches.forLevel(level), spec);
     }
 
-    static ResolvedBlockSet resolveBlockSet(ServerRuntimeCaches caches, PredicateSpecs.BlockSetSpec spec) {
-        ResolvedBlockSet cached = caches.predBlockSets.get(spec);
-        if (cached != null) return cached;
-        return caches.predBlockSets.computeIfAbsent(spec, s -> {
-            boolean any = s.blockIds().isEmpty() && s.blockTags().isEmpty();
-            Set<Block> blocks = new HashSet<>();
-            for (String idStr : s.blockIds()) {
-                if (idStr == null || idStr.isEmpty()) continue;
-                Identifier id = Identifier.tryParse(idStr);
-                if (id != null) {
-                    BuiltInRegistries.BLOCK.getOptional(id).ifPresent(blocks::add);
-                }
+    static ResolvedBlockSet resolveBlockSet(ServerRuntimeCaches caches, PredicateSpecs.BlockSetSpec s) {
+        boolean any = s.blockIds().isEmpty() && s.blockTags().isEmpty();
+        Set<Block> blocks = new HashSet<>();
+        for (String idStr : s.blockIds()) {
+            if (idStr == null || idStr.isEmpty()) continue;
+            Identifier id = Identifier.tryParse(idStr);
+            if (id != null) {
+                BuiltInRegistries.BLOCK.getOptional(id).ifPresent(blocks::add);
             }
-            List<TagKey<Block>> tags = new ArrayList<>(s.blockTags().size());
-            for (String tagStr : s.blockTags()) {
-                if (tagStr == null || tagStr.isEmpty()) continue;
-                Identifier id = Identifier.tryParse(tagStr);
-                if (id != null) tags.add(TagKey.create(Registries.BLOCK, id));
-            }
-            return new ResolvedBlockSet(any, Set.copyOf(blocks), List.copyOf(tags), s.exactStateProps());
-        });
+        }
+        List<TagKey<Block>> tags = new ArrayList<>(s.blockTags().size());
+        for (String tagStr : s.blockTags()) {
+            if (tagStr == null || tagStr.isEmpty()) continue;
+            Identifier id = Identifier.tryParse(tagStr);
+            if (id != null) tags.add(TagKey.create(Registries.BLOCK, id));
+        }
+        return new ResolvedBlockSet(any, Set.copyOf(blocks), List.copyOf(tags), s.exactStateProps());
     }
 
     private static BlockPropBinding bindBlockProperties(Block block, String[] names, String[] valStrs) {
@@ -761,27 +801,23 @@ public final class PredicateRuntimeBridge {
         }
     }
 
-    static ResolvedFluidSet resolveFluidSet(ServerRuntimeCaches caches, PredicateSpecs.FluidSetSpec spec) {
-        ResolvedFluidSet cached = caches.predFluidSets.get(spec);
-        if (cached != null) return cached;
-        return caches.predFluidSets.computeIfAbsent(spec, s -> {
-            boolean any = s.fluidIds().isEmpty() && s.fluidTags().isEmpty();
-            Set<Fluid> fluids = new HashSet<>();
-            for (String idStr : s.fluidIds()) {
-                if (idStr == null || idStr.isEmpty()) continue;
-                Identifier id = Identifier.tryParse(idStr);
-                if (id != null) {
-                    BuiltInRegistries.FLUID.getOptional(id).ifPresent(fluids::add);
-                }
+    static ResolvedFluidSet resolveFluidSet(ServerRuntimeCaches caches, PredicateSpecs.FluidSetSpec s) {
+        boolean any = s.fluidIds().isEmpty() && s.fluidTags().isEmpty();
+        Set<Fluid> fluids = new HashSet<>();
+        for (String idStr : s.fluidIds()) {
+            if (idStr == null || idStr.isEmpty()) continue;
+            Identifier id = Identifier.tryParse(idStr);
+            if (id != null) {
+                BuiltInRegistries.FLUID.getOptional(id).ifPresent(fluids::add);
             }
-            List<TagKey<Fluid>> tags = new ArrayList<>(s.fluidTags().size());
-            for (String tagStr : s.fluidTags()) {
-                if (tagStr == null || tagStr.isEmpty()) continue;
-                Identifier id = Identifier.tryParse(tagStr);
-                if (id != null) tags.add(TagKey.create(Registries.FLUID, id));
-            }
-            return new ResolvedFluidSet(any, Set.copyOf(fluids), List.copyOf(tags), s.exactStateProps());
-        });
+        }
+        List<TagKey<Fluid>> tags = new ArrayList<>(s.fluidTags().size());
+        for (String tagStr : s.fluidTags()) {
+            if (tagStr == null || tagStr.isEmpty()) continue;
+            Identifier id = Identifier.tryParse(tagStr);
+            if (id != null) tags.add(TagKey.create(Registries.FLUID, id));
+        }
+        return new ResolvedFluidSet(any, Set.copyOf(fluids), List.copyOf(tags), s.exactStateProps());
     }
 
     private static FluidPropBinding bindFluidProperties(Fluid fluid, String[] names, String[] valStrs) {
@@ -889,27 +925,23 @@ public final class PredicateRuntimeBridge {
             List<TagKey<EntityType<?>>> tags
     ) {}
 
-    static ResolvedEntityTypeSet resolveEntityTypeSet(ServerRuntimeCaches caches, PredicateSpecs.EntityTypeSpec spec) {
-        ResolvedEntityTypeSet cached = caches.predEntityTypeSets.get(spec);
-        if (cached != null) return cached;
-        return caches.predEntityTypeSets.computeIfAbsent(spec, s -> {
-            Set<EntityType<?>> types = new HashSet<>();
-            for (String t : s.entityTypes()) {
-                Identifier id = Identifier.tryParse(t);
-                if (id != null) BuiltInRegistries.ENTITY_TYPE.getOptional(id).ifPresent(types::add);
-            }
-            List<TagKey<EntityType<?>>> tags = new ArrayList<>(s.entityTypeTags().size());
-            for (String tag : s.entityTypeTags()) {
-                Identifier id = Identifier.tryParse(tag);
-                if (id != null) tags.add(TagKey.create(Registries.ENTITY_TYPE, id));
-            }
-            Set<EntityType<?>> immutableTypes = Set.copyOf(types);
-            List<TagKey<EntityType<?>>> immutableTags = List.copyOf(tags);
-            EntityType<?> single = (immutableTypes.size() == 1 && immutableTags.isEmpty())
-                    ? immutableTypes.iterator().next()
-                    : null;
-            return new ResolvedEntityTypeSet(single, immutableTypes, immutableTags);
-        });
+    static ResolvedEntityTypeSet resolveEntityTypeSet(ServerRuntimeCaches caches, PredicateSpecs.EntityTypeSpec s) {
+        Set<EntityType<?>> types = new HashSet<>();
+        for (String t : s.entityTypes()) {
+            Identifier id = Identifier.tryParse(t);
+            if (id != null) BuiltInRegistries.ENTITY_TYPE.getOptional(id).ifPresent(types::add);
+        }
+        List<TagKey<EntityType<?>>> tags = new ArrayList<>(s.entityTypeTags().size());
+        for (String tag : s.entityTypeTags()) {
+            Identifier id = Identifier.tryParse(tag);
+            if (id != null) tags.add(TagKey.create(Registries.ENTITY_TYPE, id));
+        }
+        Set<EntityType<?>> immutableTypes = Set.copyOf(types);
+        List<TagKey<EntityType<?>>> immutableTags = List.copyOf(tags);
+        EntityType<?> single = (immutableTypes.size() == 1 && immutableTags.isEmpty())
+                ? immutableTypes.iterator().next()
+                : null;
+        return new ResolvedEntityTypeSet(single, immutableTypes, immutableTags);
     }
 
     public static boolean predEntityType(ServerLevel level, Entity exec, Object specObj) {
@@ -957,15 +989,17 @@ public final class PredicateRuntimeBridge {
         return true;
     }
 
-    public static boolean predEntityNbt(Entity exec, String snbt) {
-        if (exec == null || snbt == null) return false;
-        ServerLevel level = (exec.level() instanceof ServerLevel sl) ? sl : null;
-        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
-        Predicate<Entity> pred = caches.predEntityNbt.get(snbt);
-        if (pred == null) {
-            pred = caches.predEntityNbt.computeIfAbsent(snbt, SelectorRuntimeOps::compileFastNbtPredicate);
+    @SuppressWarnings("unchecked")
+    public static boolean predEntityNbt(Entity exec, Object predObj) {
+        if (exec == null || predObj == null) return false;
+        if (predObj instanceof Predicate<?> linked) {
+            return ((Predicate<Entity>) linked).test(exec);
         }
-        return pred != null && pred.test(exec);
+        String snbt = (predObj instanceof PredicateSpecs.EntityNbtSpec spec)
+                ? spec.snbt()
+                : String.valueOf(predObj);
+        Predicate<Entity> compiled = SelectorRuntimeOps.compileFastNbtPredicate(snbt);
+        return compiled != null && compiled.test(exec);
     }
 
     public static boolean predEntityDistance(Entity exec, double ox, double oy, double oz, Object specObj) {
@@ -1008,27 +1042,30 @@ public final class PredicateRuntimeBridge {
         return true;
     }
 
+    private static Optional<List<Holder<MobEffect>>> buildResolvedEffectList(List<String> list) {
+        List<Holder<MobEffect>> out = new ArrayList<>(list.size());
+        for (String s : list) {
+            Identifier id = Identifier.tryParse(s);
+            Optional<Holder.Reference<MobEffect>> opt =
+                    (id == null) ? Optional.empty() : BuiltInRegistries.MOB_EFFECT.get(id);
+            if (opt.isEmpty()) {
+                return Optional.empty();
+            }
+            out.add(opt.get());
+        }
+        return Optional.of(List.copyOf(out));
+    }
+
     @SuppressWarnings("unchecked")
     public static boolean predEntityEffects(Entity exec, Object effectIdsObj) {
         if (!(exec instanceof LivingEntity le)) return false;
-        List<String> ids = (List<String>) effectIdsObj;
-        ServerLevel level = (exec.level() instanceof ServerLevel sl) ? sl : null;
-        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
-        Optional<List<Holder<MobEffect>>> optHolders = caches.predEffectLists.get(ids);
-        if (optHolders == null) {
-            optHolders = caches.predEffectLists.computeIfAbsent(ids, list -> {
-                List<Holder<MobEffect>> out = new ArrayList<>(list.size());
-                for (String s : list) {
-                    Identifier id = Identifier.tryParse(s);
-                    Optional<Holder.Reference<MobEffect>> opt =
-                            (id == null) ? Optional.empty() : BuiltInRegistries.MOB_EFFECT.get(id);
-                    if (opt.isEmpty()) {
-                        return Optional.empty();
-                    }
-                    out.add(opt.get());
-                }
-                return Optional.of(List.copyOf(out));
-            });
+        Optional<List<Holder<MobEffect>>> optHolders;
+        if (effectIdsObj instanceof Optional<?> linked) {
+            optHolders = (Optional<List<Holder<MobEffect>>>) linked;
+        } else if (effectIdsObj instanceof PredicateSpecs.EffectListSpec spec) {
+            optHolders = buildResolvedEffectList(spec.effectIds());
+        } else {
+            optHolders = buildResolvedEffectList((List<String>) effectIdsObj);
         }
         if (optHolders == null || optHolders.isEmpty()) return false;
         List<Holder<MobEffect>> holders = optHolders.get();
@@ -1106,7 +1143,11 @@ public final class PredicateRuntimeBridge {
             Object predIdObj
     ) {
         ResourceId predId;
-        if (predIdObj instanceof PredicateCacheSlot slot) {
+        LinkedNamedPredicateSlot linkedSlot = null;
+        if (predIdObj instanceof LinkedNamedPredicateSlot ls) {
+            linkedSlot = ls;
+            predId = ls.predId;
+        } else if (predIdObj instanceof PredicateCacheSlot slot) {
             predId = slot.resourceId();
         } else if (predIdObj instanceof ResourceId rid) {
             predId = rid;
@@ -1117,9 +1158,21 @@ public final class PredicateRuntimeBridge {
         ServerRuntimeCaches caches = ServerRuntimeCaches.forStateOrNull(state, level);
         Optional<Holder.Reference<LootItemCondition>> opt;
         if (caches != null) {
-            opt = caches.namedPredicates.get(predId);
-            if (opt == null) {
-                opt = caches.namedPredicates.computeIfAbsent(predId, id -> lookupNamedPredicate(level, id));
+            if (linkedSlot != null) {
+                long epoch = caches.reloadEpoch.get();
+                if (linkedSlot.cachedOwner == caches && linkedSlot.cachedEpoch == epoch && linkedSlot.cachedOpt != null) {
+                    opt = linkedSlot.cachedOpt;
+                } else {
+                    opt = lookupNamedPredicate(level, predId);
+                    linkedSlot.cachedOwner = caches;
+                    linkedSlot.cachedEpoch = epoch;
+                    linkedSlot.cachedOpt = opt;
+                }
+            } else {
+                opt = caches.namedPredicates.get(predId);
+                if (opt == null) {
+                    opt = caches.namedPredicates.computeIfAbsent(predId, id -> lookupNamedPredicate(level, id));
+                }
             }
         } else {
             opt = lookupNamedPredicate(level, predId);
@@ -1152,7 +1205,30 @@ public final class PredicateRuntimeBridge {
             Object predRefOrStr
     ) {
         String leafJson;
-        if (predRefOrStr instanceof PredicateCacheSlot slot) {
+        if (predRefOrStr instanceof LinkedInlinePredicateSlot ls) {
+            if (ls.leafJson == null || ls.leafJson.isEmpty()) return false;
+            ServerRuntimeCaches caches = ServerRuntimeCaches.forStateOrNull(state, level);
+            Optional<LootItemCondition> opt;
+            if (caches != null) {
+                long epoch = caches.reloadEpoch.get();
+                if (ls.cachedOwner == caches && ls.cachedEpoch == epoch && ls.cachedOpt != null) {
+                    opt = ls.cachedOpt;
+                } else {
+                    opt = parseInlineCondition(level, ls.leafJson);
+                    ls.cachedOwner = caches;
+                    ls.cachedEpoch = epoch;
+                    ls.cachedOpt = opt;
+                }
+            } else {
+                opt = parseInlineCondition(level, ls.leafJson);
+            }
+            if (opt == null || opt.isEmpty()) return false;
+            LootItemCondition cond = opt.get();
+            if (state != null && state.lootContext instanceof LootContext passthrough) {
+                return cond.test(passthrough);
+            }
+            return evalLootCondition(state, level, exec, x, y, z, cond, !isNonRecursiveLeaf(cond));
+        } else if (predRefOrStr instanceof PredicateCacheSlot slot) {
             leafJson = slot.predicateKey();
         } else if (predRefOrStr instanceof String s) {
             leafJson = s;

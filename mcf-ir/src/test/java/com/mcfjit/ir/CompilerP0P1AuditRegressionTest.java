@@ -395,7 +395,8 @@ final class CompilerP0P1AuditRegressionTest {
 
     @Test
     void p0_10_predEntityNbtConflictsWithEntityTagWrite() {
-        EffectSummary predEff = OpRegistry.PRED_ENTITY_NBT.computeEffect(List.of(Expr.Const.ofString("{Tags:[\"boss\"]}")), null);
+        EffectSummary predEff = OpRegistry.PRED_ENTITY_NBT.computeEffect(
+                List.of(Expr.Const.ofObj(new PredicateSpecs.EntityNbtSpec("{Tags:[\"boss\"]}"))), null);
         assertTrue(predEff.entities().readAllTags(), "PRED_ENTITY_NBT MUST declare readAllTags=true");
         EffectSummary tagWrite = new StateLoc.EntityTag(EntityRef.SELF, "boss").writeEffect();
         assertTrue(predEff.conflictsWith(tagWrite), "PRED_ENTITY_NBT MUST conflict with tag add/remove");

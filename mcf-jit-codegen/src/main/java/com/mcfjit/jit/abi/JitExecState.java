@@ -103,7 +103,6 @@ public final class JitExecState {
     public int cachedSecX = Integer.MIN_VALUE;
     public int cachedSecY = Integer.MIN_VALUE;
     public int cachedSecZ = Integer.MIN_VALUE;
-    public Object cachedChunkSection;
     // Flat block chunk/section cache fields (Stage 3 P2-2: zero wrapper allocation, cleared on invalidateBlockCache/reset/scrub)
     public Object cachedBlockChunk;
     public Object cachedBlockChunkSection;
@@ -188,7 +187,6 @@ public final class JitExecState {
     }
 
     public void invalidateBlockCache() {
-        this.cachedChunkSection = null;
         this.cachedChunkLevel = null;
         this.cachedSecX = Integer.MIN_VALUE;
         this.cachedSecY = Integer.MIN_VALUE;
@@ -437,8 +435,8 @@ public final class JitExecState {
      * and per-call object references ({@code lootContext}, {@code runtimeHost}, {@code baseSource},
      * {@code executionContext}, materialized context, CSS cache) while intentionally preserving
      * the 16&sup3; {@code LevelChunkSection} cache ({@code cachedChunkLevel}, {@code cachedSecX/Y/Z},
-     * {@code cachedChunkSection}, {@code cachedBlockChunk}, {@code cachedBlockChunkSection},
-     * {@code cachedBlockUnloadEpoch}) across consecutive entities within the same tick.
+     * {@code cachedBlockChunk}, {@code cachedBlockChunkSection}, {@code cachedBlockUnloadEpoch})
+     * across consecutive entities within the same tick.
      * <p>
      * Callers MUST still invalidate the preserved block cache via {@link #invalidateBlockCache()}
      * whenever the target level, server tick, or reload epoch changes, and on server stop / reload.

@@ -600,8 +600,8 @@ class NbtAndPredicatePerfC45Test {
         assertNotNull(observedState.get());
         assertNull(observedState.get().lootContext, "scrubPredicateKeepingBlockCache MUST null lootContext");
         assertNull(observedState.get().runtimeHost, "scrubPredicateKeepingBlockCache MUST null runtimeHost");
-        assertSame(sentinelSection, observedState.get().cachedChunkSection,
-                "16^3 cachedChunkSection MUST be preserved after outermost exit within same tick");
+        assertSame(sentinelSection, observedState.get().cachedBlockChunkSection,
+                "16^3 cachedBlockChunkSection MUST be preserved after outermost exit within same tick");
 
         // Call 2 (tick 10, levelA): consecutive entity in same tick MUST observe preserved 16^3 section cache!
         assertEquals(Boolean.TRUE, provider.tryEvaluate(cond, ctxA));
@@ -619,7 +619,7 @@ class NbtAndPredicatePerfC45Test {
 
         // clearCaches() MUST scrub retained block cache refs cleanly
         provider.clearCaches();
-        assertNull(observedState.get().cachedChunkSection, "clearCaches() MUST scrub cachedChunkSection");
+        assertNull(observedState.get().cachedBlockChunkSection, "clearCaches() MUST scrub cachedBlockChunkSection");
         assertNull(observedState.get().cachedChunkLevel, "clearCaches() MUST scrub cachedChunkLevel");
     }
 
@@ -631,13 +631,13 @@ class NbtAndPredicatePerfC45Test {
             JitExecState state, ServerLevel level, Entity entity,
             double x, double y, double z
     ) {
-        observedBefore.set(state.cachedChunkSection);
+        observedBefore.set(state.cachedBlockChunkSection);
         observedState.set(state);
         state.cachedChunkLevel = level;
         state.cachedSecX = 0;
         state.cachedSecY = 4;
         state.cachedSecZ = 0;
-        state.cachedChunkSection = sentinel;
+        state.cachedBlockChunkSection = sentinel;
         return true;
     }
 

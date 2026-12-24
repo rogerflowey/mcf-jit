@@ -462,10 +462,10 @@ class OrthogonalIrV2EmergentTests {
 
         JitExecState st = new JitExecState();
         st.cachedChunkLevel = new Object();
-        st.cachedChunkSection = new Object();
+        st.cachedBlockChunkSection = new Object();
         st.invalidateBlockCache();
         assertNull(st.cachedChunkLevel);
-        assertNull(st.cachedChunkSection);
+        assertNull(st.cachedBlockChunkSection);
 
         jit.execute(fnId, st, w2, w2.allEntities().get(0), 0, 64, 0, 45.0f, 12.0f);
 

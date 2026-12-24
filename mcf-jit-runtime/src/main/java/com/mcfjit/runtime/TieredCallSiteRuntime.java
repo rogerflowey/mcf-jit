@@ -2018,7 +2018,12 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         return false;
     }
 
-    private boolean hasObjectiveChangedSince(Set<String> assumedDummies, long snapStamp) {
+    /** Current monotonic sequence number for per-objective {@code DUMMY} assumption invalidation. */
+    public long currentObjectiveChangeStamp() {
+        return objectiveChangeSeq.get();
+    }
+
+    public boolean hasObjectiveChangedSince(Set<String> assumedDummies, long snapStamp) {
         if (assumedDummies == null || assumedDummies.isEmpty() || objectiveChangeStamp.isEmpty()) {
             return false;
         }

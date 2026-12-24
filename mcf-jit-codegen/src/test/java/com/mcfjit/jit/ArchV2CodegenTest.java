@@ -75,6 +75,16 @@ public class ArchV2CodegenTest {
         public static boolean setNamedScoreChecked(MockWorld level, String h, String o, int v) { return MockRuntimeOps.setNamedScoreChecked(level, h, o, v); }
         public static void ensureNamedScorePresent(MockWorld level, String h, String o) { MockRuntimeOps.ensureNamedScorePresent(level, h, o); }
         public static int resetNamedScore(MockWorld level, String h, String o) { return MockRuntimeOps.resetNamedScore(level, h, o); }
+        public static boolean hasNamedScoreSlot(MockWorld level, Object ref) { return MockRuntimeOps.hasNamedScoreSlot(level, ref); }
+        public static int getNamedScoreSlot(MockWorld level, Object ref) { return MockRuntimeOps.getNamedScoreSlot(level, ref); }
+        public static long getNamedScorePackedSlot(MockWorld level, Object ref) { return MockRuntimeOps.getNamedScorePackedSlot(level, ref); }
+        public static void setNamedScoreSlot(MockWorld level, Object ref, int v) {
+            SET_NAMED_CALLS.incrementAndGet();
+            MockRuntimeOps.setNamedScoreSlot(level, ref, v);
+        }
+        public static boolean setNamedScoreCheckedSlot(MockWorld level, Object ref, int v) { return MockRuntimeOps.setNamedScoreCheckedSlot(level, ref, v); }
+        public static void ensureNamedScorePresentSlot(MockWorld level, Object ref) { MockRuntimeOps.ensureNamedScorePresentSlot(level, ref); }
+        public static int resetNamedScoreSlot(MockWorld level, Object ref) { return MockRuntimeOps.resetNamedScoreSlot(level, ref); }
         public static int enableNamedTrigger(MockWorld level, String h, String o) { return MockRuntimeOps.enableNamedTrigger(level, h, o); }
         public static boolean hasEntityScore(MockWorld level, MockEntity e, String o) { return MockRuntimeOps.hasEntityScore(level, e, o); }
         public static int getEntityScore(MockWorld level, MockEntity e, String o) { return MockRuntimeOps.getEntityScore(level, e, o); }
@@ -202,7 +212,7 @@ public class ArchV2CodegenTest {
         st.matExecutor = new Object();
         st.matLevel = new Object();
         st.cachedChunkLevel = new Object();
-        st.cachedChunkSection = new Object();
+        st.cachedBlockChunkSection = new Object();
         st.cachedSecX = 5;
         st.cachedCss = new Object();
         st.cachedCssLevel = new Object();
@@ -220,7 +230,7 @@ public class ArchV2CodegenTest {
         assertNull(st.matExecutor);
         assertNull(st.matLevel);
         assertNull(st.cachedChunkLevel);
-        assertNull(st.cachedChunkSection);
+        assertNull(st.cachedBlockChunkSection);
         assertNull(st.cachedCss);
         assertNull(st.cachedCssLevel);
         assertNull(st.cachedCssExec);

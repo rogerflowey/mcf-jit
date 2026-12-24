@@ -425,7 +425,7 @@ final class BuiltInPredicateHandlers {
                         ctx.markNativeLeaf();
                     } else {
                         acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_BIOME_MATCHES,
-                                List.of(levelExpr, lx, ly, lz, Expr.Const.ofObj(biomes))));
+                                List.of(levelExpr, lx, ly, lz, Expr.Const.ofObj(new PredicateSpecs.BiomeSetSpec(biomes)))));
                         ctx.markNativeLeaf();
                     }
                 }
@@ -711,7 +711,7 @@ final class BuiltInPredicateHandlers {
                     String snbt = asStringOrNull(val);
                     if (snbt != null) {
                         acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_NBT,
-                                List.of(Expr.Const.ofString(snbt))));
+                                List.of(Expr.Const.ofObj(new PredicateSpecs.EntityNbtSpec(snbt)))));
                         ctx.markNativeLeaf();
                     } else {
                         residualPred.put(key, PredJsonNode.toJavaObject(val));
@@ -857,7 +857,7 @@ final class BuiltInPredicateHandlers {
                     }
                     if (!simpleEffects.isEmpty()) {
                         acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_EFFECTS,
-                                List.of(Expr.Const.ofObj(List.copyOf(simpleEffects)))));
+                                List.of(Expr.Const.ofObj(new PredicateSpecs.EffectListSpec(simpleEffects)))));
                         ctx.markNativeLeaf();
                     } else if (complexEffects == null) {
                         ctx.markNativeLeaf();

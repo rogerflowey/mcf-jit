@@ -12,6 +12,7 @@ import com.mcfjit.ir.model.ScoreSlot;
 import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.model.StateLoc;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.NamedScoreRef;
 import com.mcfjit.jit.abi.ShadowSpillMeta;
 import com.mcfjit.runtime.ScoreSlotTable;
 import com.mojang.brigadier.StringReader;
@@ -67,10 +68,53 @@ public final class ScoreRuntimeOps {
 
     private ScoreRuntimeOps() {}
 
-    /** Links a {@link ShadowSpillMeta} ConstPool entry into a server-isolated copy for O(1) objective criteria caching. */
+    /** Immutable per-slot binding snapshot for lock-free/JMM-safe direct {@link Score} access. */
+    private record ScoreBinding(
+            ServerScoreboard board,
+            long objGen,
+            long absentEpoch,
+            @Nullable Objective obj,
+            boolean objTracked,
+            boolean objReadOnly,
+            @Nullable ScoreHolder holder,
+            @Nullable Score score,
+            boolean objAbsent,
+            boolean scoreAbsent
+    ) {}
+
+    /**
+     * Direct-linked static named score slot stored inside hidden-class {@code classData}:
+     * bypasses the 16K-slot {@link ScoreSlotTable} Murmur3 hash and string equality entirely on hit,
+     * validated strictly against scoreboard identity, {@code objectiveGeneration},
+     * {@link TrackableScore#mcfjit$isRemoved()}, and {@code nonUuidScoreInsertEpoch}.
+     */
+    static final class LinkedNamedScoreSlot {
+        final String holderName;
+        final String objectiveName;
+        final boolean trackAbsentEpoch;
+        volatile ScoreBinding binding;
+
+        LinkedNamedScoreSlot(String holderName, String objectiveName) {
+            this.holderName = holderName;
+            this.objectiveName = objectiveName;
+            this.trackAbsentEpoch = holderName.length() != 36;
+        }
+    }
+
+    /** Links {@link NamedScoreRef} and {@link ShadowSpillMeta} ConstPool entries into direct-linked slot handles. */
     public static Object linkConstPoolEntry(Object entry) {
+        if (entry instanceof NamedScoreRef ref) {
+            return new LinkedNamedScoreSlot(ref.holder(), ref.objective());
+        }
         if (entry instanceof ShadowSpillMeta meta) {
-            return meta.copyForLinking();
+            ShadowSpillMeta copy = meta.copyForLinking();
+            PromotedSlot[] flush = copy.flushSlots();
+            Object[] linked = new Object[flush.length];
+            for (int i = 0; i < flush.length; i++) {
+                linked[i] = new LinkedNamedScoreSlot(flush[i].holderName(), flush[i].objective());
+            }
+            copy.linkedFlushSlots = linked;
+            return copy;
         }
         return entry;
     }
@@ -323,15 +367,26 @@ public final class ScoreRuntimeOps {
             }
             PromotedSlot[] slots = meta.flushSlots();
             int[] slotIndices = meta.flushSlotIndices();
+            Object[] linkedSlots = meta.linkedFlushSlots;
             for (int j = 0; j < slots.length; j++) {
                 long bit = 1L << slotIndices[j];
                 if ((dirty0 & bit) == 0L) continue;
-                PromotedSlot ps = slots[j];
+                Object ls = (linkedSlots != null && j < linkedSlots.length) ? linkedSlots[j] : null;
                 if ((present0 & bit) != 0L) {
                     int val = (valsCopy != null && j < valsCopy.length) ? valsCopy[j] : 0;
-                    setNamedScore(level, ps.holderName(), ps.objective(), val);
+                    if (ls != null) {
+                        setNamedScoreSlot(level, ls, val);
+                    } else {
+                        PromotedSlot ps = slots[j];
+                        setNamedScore(level, ps.holderName(), ps.objective(), val);
+                    }
                 } else {
-                    resetNamedScore(level, ps.holderName(), ps.objective());
+                    if (ls != null) {
+                        resetNamedScoreSlot(level, ls);
+                    } else {
+                        PromotedSlot ps = slots[j];
+                        resetNamedScore(level, ps.holderName(), ps.objective());
+                    }
                 }
             }
             return;
@@ -411,15 +466,26 @@ public final class ScoreRuntimeOps {
             int base = bases[d];
             PromotedSlot[] slots = meta.flushSlots();
             int[] slotIndices = meta.flushSlotIndices();
+            Object[] linkedSlots = meta.linkedFlushSlots;
             for (int j = 0; j < slots.length; j++) {
                 long bit = 1L << slotIndices[j];
                 if ((dirty & bit) == 0L) continue;
-                PromotedSlot ps = slots[j];
+                Object ls = (linkedSlots != null && j < linkedSlots.length) ? linkedSlots[j] : null;
                 if ((present & bit) != 0L) {
                     int val = (valsCopy != null && base + j < valsCopy.length) ? valsCopy[base + j] : 0;
-                    setNamedScore(level, ps.holderName(), ps.objective(), val);
+                    if (ls != null) {
+                        setNamedScoreSlot(level, ls, val);
+                    } else {
+                        PromotedSlot ps = slots[j];
+                        setNamedScore(level, ps.holderName(), ps.objective(), val);
+                    }
                 } else {
-                    resetNamedScore(level, ps.holderName(), ps.objective());
+                    if (ls != null) {
+                        resetNamedScoreSlot(level, ls);
+                    } else {
+                        PromotedSlot ps = slots[j];
+                        resetNamedScore(level, ps.holderName(), ps.objective());
+                    }
                 }
             }
         }
@@ -855,6 +921,275 @@ public final class ScoreRuntimeOps {
         if (obj == null) return 0;
         sb.resetSinglePlayerScore(ServerRuntimeCaches.forLevel(level).holderForName(holder), obj);
         return 1;
+    }
+
+    // ---- Direct-linked static NamedScoreRef slot entrypoints (zero ScoreSlotTable hash on hit!) ----
+
+    private static ScoreBinding resolveNamedScoreBinding(
+            ServerLevel level, ServerScoreboard sb, CachedServerScoreboard csb,
+            LinkedNamedScoreSlot slot, long objGen, long absentEpoch
+    ) {
+        ScoreBinding prev = slot.binding;
+        Objective obj;
+        boolean objTracked;
+        boolean objReadOnly;
+        ScoreHolder sh;
+        if (prev != null && prev.board == sb && prev.objGen == objGen) {
+            if (prev.objAbsent) return prev;
+            obj = prev.obj;
+            objTracked = prev.objTracked;
+            objReadOnly = prev.objReadOnly;
+            sh = prev.holder != null ? prev.holder : ServerRuntimeCaches.forLevel(level).holderForName(slot.holderName);
+        } else {
+            obj = sb.getObjective(slot.objectiveName);
+            if (obj == null) {
+                ScoreBinding abs = new ScoreBinding(sb, objGen, 0L, null, false, false, null, null, true, false);
+                slot.binding = abs;
+                return abs;
+            }
+            objTracked = csb.mcfjit$isTracked(obj);
+            objReadOnly = obj.getCriteria().isReadOnly();
+            sh = ServerRuntimeCaches.forLevel(level).holderForName(slot.holderName);
+        }
+        ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
+        if (info == null) {
+            ScoreBinding abs = new ScoreBinding(
+                    sb, objGen, absentEpoch, obj, objTracked, objReadOnly, sh, null, false, slot.trackAbsentEpoch);
+            slot.binding = abs;
+            return abs;
+        }
+        Score score = info instanceof Score s ? s : null;
+        ScoreBinding bound = new ScoreBinding(
+                sb, objGen, 0L, obj, objTracked, objReadOnly, sh, score, false, false);
+        if (score != null) {
+            slot.binding = bound;
+        }
+        return bound;
+    }
+
+    public static int getNamedScoreSlot(ServerLevel level, Object slotObj) {
+        if (slotObj instanceof LinkedNamedScoreSlot slot) {
+            ServerScoreboard sb = level.getScoreboard();
+            drainIfActive(sb);
+            if (sb instanceof CachedServerScoreboard csb) {
+                long objGen = csb.mcfjit$getObjectiveGeneration();
+                long absentEpoch = slot.trackAbsentEpoch ? csb.mcfjit$getNonUuidScoreInsertEpoch() : 0L;
+                ScoreBinding b = slot.binding;
+                if (b != null && b.board == sb && b.objGen == objGen) {
+                    if (b.objAbsent) return 0;
+                    if (b.scoreAbsent && slot.trackAbsentEpoch && b.absentEpoch == absentEpoch) return 0;
+                    Score s = b.score;
+                    if (s != null && (!(s instanceof TrackableScore ts) || !ts.mcfjit$isRemoved())) {
+                        return s.value();
+                    }
+                }
+                ScoreBinding r = resolveNamedScoreBinding(level, sb, csb, slot, objGen, absentEpoch);
+                return r.score != null ? r.score.value() : 0;
+            }
+            return getNamedScore(level, slot.holderName, slot.objectiveName);
+        }
+        NamedScoreRef ref = (NamedScoreRef) slotObj;
+        return getNamedScore(level, ref.holder(), ref.objective());
+    }
+
+    public static boolean hasNamedScoreSlot(ServerLevel level, Object slotObj) {
+        if (slotObj instanceof LinkedNamedScoreSlot slot) {
+            ServerScoreboard sb = level.getScoreboard();
+            drainIfActive(sb);
+            if (sb instanceof CachedServerScoreboard csb) {
+                long objGen = csb.mcfjit$getObjectiveGeneration();
+                long absentEpoch = slot.trackAbsentEpoch ? csb.mcfjit$getNonUuidScoreInsertEpoch() : 0L;
+                ScoreBinding b = slot.binding;
+                if (b != null && b.board == sb && b.objGen == objGen) {
+                    if (b.objAbsent) return false;
+                    if (b.scoreAbsent && slot.trackAbsentEpoch && b.absentEpoch == absentEpoch) return false;
+                    Score s = b.score;
+                    if (s != null && (!(s instanceof TrackableScore ts) || !ts.mcfjit$isRemoved())) {
+                        return true;
+                    }
+                }
+                ScoreBinding r = resolveNamedScoreBinding(level, sb, csb, slot, objGen, absentEpoch);
+                return r.score != null;
+            }
+            return hasNamedScore(level, slot.holderName, slot.objectiveName);
+        }
+        NamedScoreRef ref = (NamedScoreRef) slotObj;
+        return hasNamedScore(level, ref.holder(), ref.objective());
+    }
+
+    public static long getNamedScorePackedSlot(ServerLevel level, Object slotObj) {
+        if (slotObj instanceof LinkedNamedScoreSlot slot) {
+            ServerScoreboard sb = level.getScoreboard();
+            drainIfActive(sb);
+            if (sb instanceof CachedServerScoreboard csb) {
+                long objGen = csb.mcfjit$getObjectiveGeneration();
+                long absentEpoch = slot.trackAbsentEpoch ? csb.mcfjit$getNonUuidScoreInsertEpoch() : 0L;
+                ScoreBinding b = slot.binding;
+                if (b != null && b.board == sb && b.objGen == objGen) {
+                    if (b.objAbsent) return 0L;
+                    if (b.scoreAbsent && slot.trackAbsentEpoch && b.absentEpoch == absentEpoch) return 0L;
+                    Score s = b.score;
+                    if (s != null && (!(s instanceof TrackableScore ts) || !ts.mcfjit$isRemoved())) {
+                        return (1L << 32) | (s.value() & 0xFFFFFFFFL);
+                    }
+                }
+                ScoreBinding r = resolveNamedScoreBinding(level, sb, csb, slot, objGen, absentEpoch);
+                return r.score != null ? ((1L << 32) | (r.score.value() & 0xFFFFFFFFL)) : 0L;
+            }
+            return getNamedScorePacked(level, slot.holderName, slot.objectiveName);
+        }
+        NamedScoreRef ref = (NamedScoreRef) slotObj;
+        return getNamedScorePacked(level, ref.holder(), ref.objective());
+    }
+
+    public static void setNamedScoreSlot(ServerLevel level, Object slotObj, int value) {
+        setNamedScoreCheckedSlot(level, slotObj, value);
+    }
+
+    public static boolean setNamedScoreCheckedSlot(ServerLevel level, Object slotObj, int value) {
+        if (slotObj instanceof LinkedNamedScoreSlot slot) {
+            ServerScoreboard sb = level.getScoreboard();
+            drainIfActive(sb);
+            if (sb instanceof CachedServerScoreboard csb) {
+                long objGen = csb.mcfjit$getObjectiveGeneration();
+                ScoreBinding b = slot.binding;
+                if (b != null && b.board == sb && b.objGen == objGen) {
+                    if (b.objAbsent || b.objReadOnly) return false;
+                    Score s = b.score;
+                    if (s != null && (!(s instanceof TrackableScore ts) || !ts.mcfjit$isRemoved())) {
+                        if (s.value() != value) {
+                            s.value(value);
+                            if (b.objTracked) {
+                                csb.mcfjit$notifyScoreChanged(b.holder, b.obj, s);
+                            } else {
+                                csb.mcfjit$markDirty();
+                            }
+                        }
+                        return true;
+                    }
+                }
+                Objective obj;
+                boolean objTracked;
+                boolean objReadOnly;
+                ScoreHolder sh;
+                if (b != null && b.board == sb && b.objGen == objGen && b.obj != null) {
+                    obj = b.obj;
+                    objTracked = b.objTracked;
+                    objReadOnly = b.objReadOnly;
+                    sh = b.holder != null ? b.holder : ServerRuntimeCaches.forLevel(level).holderForName(slot.holderName);
+                } else {
+                    obj = sb.getObjective(slot.objectiveName);
+                    if (obj == null) {
+                        slot.binding = new ScoreBinding(sb, objGen, 0L, null, false, false, null, null, true, false);
+                        return false;
+                    }
+                    objTracked = csb.mcfjit$isTracked(obj);
+                    objReadOnly = obj.getCriteria().isReadOnly();
+                    sh = ServerRuntimeCaches.forLevel(level).holderForName(slot.holderName);
+                    if (objReadOnly) {
+                        slot.binding = new ScoreBinding(sb, objGen, 0L, obj, objTracked, true, sh, null, false, false);
+                        return false;
+                    }
+                }
+                sb.getOrCreatePlayerScore(sh, obj).set(value);
+                ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
+                if (info instanceof Score score) {
+                    slot.binding = new ScoreBinding(sb, objGen, 0L, obj, objTracked, false, sh, score, false, false);
+                }
+                return true;
+            }
+            return setNamedScoreChecked(level, slot.holderName, slot.objectiveName, value);
+        }
+        NamedScoreRef ref = (NamedScoreRef) slotObj;
+        return setNamedScoreChecked(level, ref.holder(), ref.objective(), value);
+    }
+
+    public static void ensureNamedScorePresentSlot(ServerLevel level, Object slotObj) {
+        if (slotObj instanceof LinkedNamedScoreSlot slot) {
+            ServerScoreboard sb = level.getScoreboard();
+            drainIfActive(sb);
+            if (sb instanceof CachedServerScoreboard csb) {
+                long objGen = csb.mcfjit$getObjectiveGeneration();
+                ScoreBinding b = slot.binding;
+                if (b != null && b.board == sb && b.objGen == objGen) {
+                    if (b.objAbsent) return;
+                    Score s = b.score;
+                    if (s != null && (!(s instanceof TrackableScore ts) || !ts.mcfjit$isRemoved())) {
+                        return;
+                    }
+                }
+                Objective obj;
+                boolean objTracked;
+                boolean objReadOnly;
+                ScoreHolder sh;
+                if (b != null && b.board == sb && b.objGen == objGen && b.obj != null) {
+                    obj = b.obj;
+                    objTracked = b.objTracked;
+                    objReadOnly = b.objReadOnly;
+                    sh = b.holder != null ? b.holder : ServerRuntimeCaches.forLevel(level).holderForName(slot.holderName);
+                } else {
+                    obj = sb.getObjective(slot.objectiveName);
+                    if (obj == null) {
+                        slot.binding = new ScoreBinding(sb, objGen, 0L, null, false, false, null, null, true, false);
+                        return;
+                    }
+                    objTracked = csb.mcfjit$isTracked(obj);
+                    objReadOnly = obj.getCriteria().isReadOnly();
+                    sh = ServerRuntimeCaches.forLevel(level).holderForName(slot.holderName);
+                }
+                if (sb.getPlayerScoreInfo(sh, obj) == null) {
+                    sb.getOrCreatePlayerScore(sh, obj, false);
+                }
+                ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
+                if (info instanceof Score score) {
+                    slot.binding = new ScoreBinding(sb, objGen, 0L, obj, objTracked, objReadOnly, sh, score, false, false);
+                }
+                return;
+            }
+            ensureNamedScorePresent(level, slot.holderName, slot.objectiveName);
+            return;
+        }
+        NamedScoreRef ref = (NamedScoreRef) slotObj;
+        ensureNamedScorePresent(level, ref.holder(), ref.objective());
+    }
+
+    public static int resetNamedScoreSlot(ServerLevel level, Object slotObj) {
+        if (slotObj instanceof LinkedNamedScoreSlot slot) {
+            ServerScoreboard sb = level.getScoreboard();
+            drainIfActive(sb);
+            if (sb instanceof CachedServerScoreboard csb) {
+                long objGen = csb.mcfjit$getObjectiveGeneration();
+                ScoreBinding b = slot.binding;
+                Objective obj;
+                boolean objTracked;
+                boolean objReadOnly;
+                ScoreHolder sh;
+                if (b != null && b.board == sb && b.objGen == objGen) {
+                    if (b.objAbsent) return 0;
+                    obj = b.obj;
+                    objTracked = b.objTracked;
+                    objReadOnly = b.objReadOnly;
+                    sh = b.holder != null ? b.holder : ServerRuntimeCaches.forLevel(level).holderForName(slot.holderName);
+                } else {
+                    obj = sb.getObjective(slot.objectiveName);
+                    if (obj == null) {
+                        slot.binding = new ScoreBinding(sb, objGen, 0L, null, false, false, null, null, true, false);
+                        return 0;
+                    }
+                    objTracked = csb.mcfjit$isTracked(obj);
+                    objReadOnly = obj.getCriteria().isReadOnly();
+                    sh = ServerRuntimeCaches.forLevel(level).holderForName(slot.holderName);
+                }
+                sb.resetSinglePlayerScore(sh, obj);
+                long postEpoch = slot.trackAbsentEpoch ? csb.mcfjit$getNonUuidScoreInsertEpoch() : 0L;
+                slot.binding = new ScoreBinding(
+                        sb, objGen, postEpoch, obj, objTracked, objReadOnly, sh, null, false, slot.trackAbsentEpoch);
+                return 1;
+            }
+            return resetNamedScore(level, slot.holderName, slot.objectiveName);
+        }
+        NamedScoreRef ref = (NamedScoreRef) slotObj;
+        return resetNamedScore(level, ref.holder(), ref.objective());
     }
 
     public static int getEntityScore(ServerLevel level, Entity entity, String objective) {

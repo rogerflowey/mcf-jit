@@ -116,6 +116,27 @@ public final class PredicateSpecs {
         }
     }
 
+    /** Pure-Java descriptor for {@code LocationPredicate.biomes} (enables unambiguous link-time embedding). */
+    public record BiomeSetSpec(List<String> biomes) {
+        public BiomeSetSpec {
+            biomes = List.copyOf(biomes == null ? List.of() : biomes);
+        }
+    }
+
+    /** Pure-Java descriptor for simple {@code entity_properties.effects} presence checks (enables link-time embedding). */
+    public record EffectListSpec(List<String> effectIds) {
+        public EffectListSpec {
+            effectIds = List.copyOf(effectIds == null ? List.of() : effectIds);
+        }
+    }
+
+    /** Pure-Java descriptor for {@code entity_properties.nbt} SNBT checks (enables link-time predicate compilation into {@code classData}). */
+    public record EntityNbtSpec(String snbt) {
+        public EntityNbtSpec {
+            snbt = snbt == null ? "" : snbt;
+        }
+    }
+
     /**
      * Pure-Java descriptor for {@code DistancePredicate} using primitive {@code double} fields
      * ({@link Double#NaN} represents an unbounded side) with exact Vanilla MC float-cast matching.

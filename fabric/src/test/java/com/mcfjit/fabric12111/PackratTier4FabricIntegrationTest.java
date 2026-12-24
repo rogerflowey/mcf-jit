@@ -460,11 +460,15 @@ class PackratTier4FabricIntegrationTest {
                 "Tier-4 Mode-1 HoleSliceCache MUST avoid re-parsing unchanged CustomModArg!");
         assertEquals(30, NbtRuntimeOps.tagInt((IntTag) lastModTag.get().get("hot")));
 
-        // /reload and scoreboard assumption invalidation cleanly evict Tier-4 caches!
+        // Score cache clear is decoupled from Tier-4 caches; explicit clearTier4Caches / global assumption clear evicts them.
         ServerRuntimeCaches caches = mgr.caches();
         assertTrue(caches.packratTier4Lines.size() > 0);
         caches.clearScoreCache();
-        assertEquals(0, caches.packratTier4Lines.size(), "Scoreboard assumption clear must evict Tier-4 lines");
+        assertTrue(caches.packratTier4Lines.size() > 0, "clearScoreCache must not evict unrelated Tier-4 lines");
+        mgr.onScoreboardObjectiveAssumptionChanged("unrelated_obj");
+        assertTrue(caches.packratTier4Lines.size() > 0, "Unrelated objective change must not evict Tier-4 lines");
+        mgr.onScoreboardObjectiveAssumptionChanged(null);
+        assertEquals(0, caches.packratTier4Lines.size(), "Global scoreboard assumption clear must evict Tier-4 lines");
 
         // Wave R3 proof: inspect ACTUAL compiled single-class HiddenClass artifact for real MC scoreboard macro!
         BrigadierIncrementalMacroEngine<CommandSourceStack> engine =

@@ -582,7 +582,7 @@ class NbtAndPredicatePerfC45Test {
         assertNotNull(observedState.get());
         assertNull(observedState.get().lootContext);
         assertNull(observedState.get().runtimeHost);
-        assertSame(sentinelSection, observedState.get().cachedChunkSection);
+        assertSame(sentinelSection, observedState.get().cachedBlockChunkSection);
 
         // Call 2 (tick 10, levelA): consecutive entity in same tick reuses 16^3 cache!
         assertEquals(Boolean.TRUE, provider.tryEvaluate(cond, ctxA));
@@ -598,7 +598,7 @@ class NbtAndPredicatePerfC45Test {
         assertNull(observedBefore.get());
 
         provider.clearCaches();
-        assertNull(observedState.get().cachedChunkSection);
+        assertNull(observedState.get().cachedBlockChunkSection);
         assertNull(observedState.get().cachedChunkLevel);
     }
 
@@ -610,13 +610,13 @@ class NbtAndPredicatePerfC45Test {
             JitExecState state, ServerLevel level, Entity entity,
             double x, double y, double z
     ) {
-        observedBefore.set(state.cachedChunkSection);
+        observedBefore.set(state.cachedBlockChunkSection);
         observedState.set(state);
         state.cachedChunkLevel = level;
         state.cachedSecX = 0;
         state.cachedSecY = 4;
         state.cachedSecZ = 0;
-        state.cachedChunkSection = sentinel;
+        state.cachedBlockChunkSection = sentinel;
         return true;
     }
 

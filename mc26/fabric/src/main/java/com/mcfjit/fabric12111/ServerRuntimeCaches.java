@@ -16,6 +16,7 @@ import com.mcfjit.ir.model.PredicateSpecs;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.runtime.BoundedIdentityCache;
 import com.mcfjit.runtime.BoundedReadCache;
+import com.mcfjit.runtime.CompactBoundedCache;
 import com.mcfjit.runtime.ScoreSlotTable;
 import com.mcfjit.runtime.TieredCallSiteRuntime;
 import com.mojang.math.Transformation;
@@ -45,7 +46,6 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.List;
 import java.util.Optional;
-import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 
@@ -71,26 +71,24 @@ final class ServerRuntimeCaches {
     final AtomicLong reloadEpoch = new AtomicLong(1L);
 
     // Score & Identifier caches
-    final BoundedReadCache<String, ScoreHolder> scoreHolders = new BoundedReadCache<>(4096);
+    final CompactBoundedCache<String, ScoreHolder> scoreHolders = new CompactBoundedCache<>(1024);
     final BoundedReadCache<ResourceId, Identifier> resourceIds = new BoundedReadCache<>(4096);
     final BoundedReadCache<String, Optional<Identifier>> stringIds = new BoundedReadCache<>(4096);
-    final BoundedReadCache<String, ResourceId> parsedResourceIds = new BoundedReadCache<>(4096);
+    final CompactBoundedCache<String, ResourceId> parsedResourceIds = new CompactBoundedCache<>(1024);
 
     // Selector & Entity caches
-    final BoundedReadCache<String, Optional<UUID>> uuidParse = new BoundedReadCache<>(2048);
     final BoundedReadCache<ResourceId, Optional<EntityType<?>>> entityTypes = new BoundedReadCache<>(512);
     final BoundedReadCache<SelectorPlan, SelectorRuntimeOps.CompiledSelector> selectors = new BoundedReadCache<>(4096);
-    final BoundedReadCache<NbtValue, Optional<Transformation>> transformations = new BoundedReadCache<>(2048);
+    final CompactBoundedCache<NbtValue, Optional<Transformation>> transformations = new CompactBoundedCache<>(512);
     final BoundedIdentityCache<NbtValue, Optional<Transformation>> transformationsByIdentity = new BoundedIdentityCache<>(2048);
-    final BoundedReadCache<String, Optional<ItemInput>> itemSpecs = new BoundedReadCache<>(2048);
-    final BoundedReadCache<String, Predicate<ItemStack>> itemPredicates = new BoundedReadCache<>(2048);
+    final CompactBoundedCache<String, Optional<ItemInput>> itemSpecs = new CompactBoundedCache<>(512);
+    final CompactBoundedCache<String, Predicate<ItemStack>> itemPredicates = new CompactBoundedCache<>(512);
 
     // Block & Biome caches
-    final BoundedReadCache<BlockMatcher, BlockRuntimeOps.ResolvedBlockMatcher> blockMatchers = new BoundedReadCache<>(2048);
-    final BoundedReadCache<String, BlockRuntimeOps.ResolvedBlockMatcher> dynamicBlockMatchers = new BoundedReadCache<>(2048);
+    final CompactBoundedCache<String, BlockRuntimeOps.ResolvedBlockMatcher> dynamicBlockMatchers = new CompactBoundedCache<>(512);
     final BoundedIdentityCache<Object, Optional<BlockRuntimeOps.ResolvedBlockMatcher>> blockPredicateMatchers = new BoundedIdentityCache<>(2048);
-    final BoundedReadCache<String, Optional<TagKey<Biome>>> biomeTags = new BoundedReadCache<>(512);
-    final BoundedReadCache<String, Optional<ResourceKey<Biome>>> biomeKeys = new BoundedReadCache<>(512);
+    final CompactBoundedCache<String, Optional<TagKey<Biome>>> biomeTags = new CompactBoundedCache<>(256);
+    final CompactBoundedCache<String, Optional<ResourceKey<Biome>>> biomeKeys = new CompactBoundedCache<>(256);
 
     // NBT Path & Literal caches
     final BoundedReadCache<String, NbtPathArgument.NbtPath> nbtPaths = new BoundedReadCache<>(4096);
@@ -98,12 +96,12 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<NbtValue, Tag> literalNbtTags = new BoundedReadCache<>(2048);
 
     // Command Dispatch & Macro caches
-    final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> opaqueCommands = new BoundedReadCache<>(4096);
-    final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> macroCommands = new BoundedReadCache<>(4096);
+    final CompactBoundedCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> opaqueCommands = new CompactBoundedCache<>(1024);
+    final CompactBoundedCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> macroCommands = new CompactBoundedCache<>(1024);
     final BoundedReadCache<Object, Tier4FusedMacroLine<Object>> packratTier4Lines = new BoundedReadCache<>(512);
     final BoundedReadCache<ResourceId, Optional<Tier4FusedMacroFunction<Object>>> packratTier4Functions = new BoundedReadCache<>(256);
-    final BoundedReadCache<VanillaCommandPayload, CommandDispatchRuntimeOps.LinkedVanillaAction> actionMetaCache = new BoundedReadCache<>(2048);
-    final BoundedReadCache<CommandCacheSlot, CommandDispatchRuntimeOps.CachedCommandEntry> cmdSlotCache = new BoundedReadCache<>(2048);
+    final CompactBoundedCache<VanillaCommandPayload, CommandDispatchRuntimeOps.LinkedVanillaAction> actionMetaCache = new CompactBoundedCache<>(512);
+    final CompactBoundedCache<CommandCacheSlot, CommandDispatchRuntimeOps.CachedCommandEntry> cmdSlotCache = new CompactBoundedCache<>(512);
 
     // Cached function-compilation CommandSourceStack (keyed by ServerFunctionManager + permissions
     // so real MC, where getGameLoopSender() allocates fresh every call, hits with 0 allocations!)
@@ -151,14 +149,9 @@ final class ServerRuntimeCaches {
         }
     }
 
-    // Predicate caches
+    // Predicate caches (static BlockSet/FluidSet/EntityType/BiomeSet/EffectList/EntityNbt specs link directly into classData;
+    // namedPredicates and predInlineConds remain strictly as unlinked/test fallbacks while compiled sites use inline slots).
     final BoundedReadCache<ResourceId, Optional<Holder.Reference<LootItemCondition>>> namedPredicates = new BoundedReadCache<>(2048);
-    final BoundedReadCache<List<String>, PredicateRuntimeBridge.ResolvedBiomeSet> predBiomeSets = new BoundedReadCache<>(512);
-    final BoundedReadCache<PredicateSpecs.BlockSetSpec, PredicateRuntimeBridge.ResolvedBlockSet> predBlockSets = new BoundedReadCache<>(1024);
-    final BoundedReadCache<PredicateSpecs.FluidSetSpec, PredicateRuntimeBridge.ResolvedFluidSet> predFluidSets = new BoundedReadCache<>(512);
-    final BoundedReadCache<PredicateSpecs.EntityTypeSpec, PredicateRuntimeBridge.ResolvedEntityTypeSet> predEntityTypeSets = new BoundedReadCache<>(512);
-    final BoundedReadCache<String, Predicate<Entity>> predEntityNbt = new BoundedReadCache<>(2048);
-    final BoundedReadCache<List<String>, Optional<List<Holder<MobEffect>>>> predEffectLists = new BoundedReadCache<>(512);
     final BoundedReadCache<String, Optional<LootItemCondition>> predInlineConds = new BoundedReadCache<>(2048);
     final BoundedReadCache<ResourceId, PredicateRuntimeBridge.CompiledNamedPredicate> selectorPredicates = new BoundedReadCache<>(2048);
 
@@ -284,6 +277,10 @@ final class ServerRuntimeCaches {
             tl.clearAll();
         }
         tlScoreCache.remove();
+    }
+
+    /** Clears Packrat Tier-4 line and function caches explicitly (decoupled from {@link #clearScoreCache()}). */
+    void clearTier4Caches() {
         packratTier4Lines.clear();
         packratTier4Functions.clear();
     }
@@ -294,7 +291,6 @@ final class ServerRuntimeCaches {
         clearScoreCache();
         entityTypes.clear();
         selectors.clear();
-        blockMatchers.clear();
         dynamicBlockMatchers.clear();
         blockPredicateMatchers.clear();
         biomeTags.clear();
@@ -305,8 +301,7 @@ final class ServerRuntimeCaches {
         itemPredicates.clear();
         opaqueCommands.clear();
         macroCommands.clear();
-        packratTier4Lines.clear();
-        packratTier4Functions.clear();
+        clearTier4Caches();
         cachedFnComp = null;
         synchronized (packratEngineLock) {
             packratEngine = null;
@@ -320,12 +315,6 @@ final class ServerRuntimeCaches {
     void clearPredicateCaches() {
         reloadEpoch.incrementAndGet();
         namedPredicates.clear();
-        predBiomeSets.clear();
-        predBlockSets.clear();
-        predFluidSets.clear();
-        predEntityTypeSets.clear();
-        predEntityNbt.clear();
-        predEffectLists.clear();
         predInlineConds.clear();
         selectorPredicates.clear();
     }
@@ -337,7 +326,6 @@ final class ServerRuntimeCaches {
         resourceIds.clear();
         stringIds.clear();
         parsedResourceIds.clear();
-        uuidParse.clear();
         transformations.clear();
         transformationsByIdentity.clear();
         literalNbtTags.clear();

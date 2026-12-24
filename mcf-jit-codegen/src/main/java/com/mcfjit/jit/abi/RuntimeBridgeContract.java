@@ -85,6 +85,22 @@ public final class RuntimeBridgeContract {
     public static final MethodSpec ENABLE_NAMED_TRIGGER = register(BridgeDomain.SCORE, "enableNamedTrigger",
             abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;)I");
 
+    // Direct-linked static NamedScoreRef slot overloads (bypass ScoreSlotTable Murmur3 hash on hot path)
+    public static final MethodSpec HAS_NAMED_SCORE_SLOT = register(BridgeDomain.SCORE, "hasNamedScoreSlot",
+            abi -> "(" + abi.levelDesc() + "Ljava/lang/Object;)Z");
+    public static final MethodSpec GET_NAMED_SCORE_SLOT = register(BridgeDomain.SCORE, "getNamedScoreSlot",
+            abi -> "(" + abi.levelDesc() + "Ljava/lang/Object;)I");
+    public static final MethodSpec GET_NAMED_SCORE_PACKED_SLOT = register(BridgeDomain.SCORE, "getNamedScorePackedSlot",
+            abi -> "(" + abi.levelDesc() + "Ljava/lang/Object;)J");
+    public static final MethodSpec SET_NAMED_SCORE_SLOT = register(BridgeDomain.SCORE, "setNamedScoreSlot",
+            abi -> "(" + abi.levelDesc() + "Ljava/lang/Object;I)V");
+    public static final MethodSpec SET_NAMED_SCORE_CHECKED_SLOT = register(BridgeDomain.SCORE, "setNamedScoreCheckedSlot",
+            abi -> "(" + abi.levelDesc() + "Ljava/lang/Object;I)Z");
+    public static final MethodSpec ENSURE_NAMED_SCORE_PRESENT_SLOT = register(BridgeDomain.SCORE, "ensureNamedScorePresentSlot",
+            abi -> "(" + abi.levelDesc() + "Ljava/lang/Object;)V");
+    public static final MethodSpec RESET_NAMED_SCORE_SLOT = register(BridgeDomain.SCORE, "resetNamedScoreSlot",
+            abi -> "(" + abi.levelDesc() + "Ljava/lang/Object;)I");
+
     public static final MethodSpec HAS_ENTITY_SCORE = register(BridgeDomain.SCORE, "hasEntityScore",
             abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/String;)Z");
     public static final MethodSpec GET_ENTITY_SCORE = register(BridgeDomain.SCORE, "getEntityScore",

@@ -348,7 +348,7 @@ final class Wave3Mc26P1FixesTest {
             JitExecState state, ServerLevel level, Entity entity, double x, double y, double z
     ) {
         state.cachedChunkLevel = level;
-        state.cachedChunkSection = new Object();
+        state.cachedBlockChunkSection = new Object();
         return true;
     }
 

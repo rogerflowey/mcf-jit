@@ -822,30 +822,27 @@ final class CfgMethodOutliner {
                 mv.visitJumpInsn(IFEQ, doReset);
 
                 mv.visitVarInsn(ALOAD, 0);
-                ExprBytecodeEmitter.emitStringConst(mv, pool, classState, ps.holderName());
-                ExprBytecodeEmitter.emitStringConst(mv, pool, classState, ps.objective());
+                ExprBytecodeEmitter.emitNamedScoreRef(mv, pool, classState, ps.holderName(), ps.objective());
                 mv.visitVarInsn(ALOAD, 1);
                 ExprBytecodeEmitter.pushInt(mv, pIdx);
                 mv.visitInsn(LALOAD);
                 mv.visitInsn(L2I);
-                RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_NAMED_SCORE);
+                RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_NAMED_SCORE_SLOT);
                 mv.visitJumpInsn(GOTO, skip);
 
                 mv.visitLabel(doReset);
                 mv.visitVarInsn(ALOAD, 0);
-                ExprBytecodeEmitter.emitStringConst(mv, pool, classState, ps.holderName());
-                ExprBytecodeEmitter.emitStringConst(mv, pool, classState, ps.objective());
-                RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.RESET_NAMED_SCORE);
+                ExprBytecodeEmitter.emitNamedScoreRef(mv, pool, classState, ps.holderName(), ps.objective());
+                RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.RESET_NAMED_SCORE_SLOT);
                 mv.visitInsn(POP);
             } else {
                 mv.visitVarInsn(ALOAD, 0);
-                ExprBytecodeEmitter.emitStringConst(mv, pool, classState, ps.holderName());
-                ExprBytecodeEmitter.emitStringConst(mv, pool, classState, ps.objective());
+                ExprBytecodeEmitter.emitNamedScoreRef(mv, pool, classState, ps.holderName(), ps.objective());
                 mv.visitVarInsn(ALOAD, 1);
                 ExprBytecodeEmitter.pushInt(mv, pIdx);
                 mv.visitInsn(LALOAD);
                 mv.visitInsn(L2I);
-                RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_NAMED_SCORE);
+                RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_NAMED_SCORE_SLOT);
             }
 
             mv.visitLabel(skip);

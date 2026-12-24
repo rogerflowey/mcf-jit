@@ -372,7 +372,7 @@ class ParametricMacroFabricIntegrationTest {
             level.entitiesByUuid.put(targetUuid, dummyEntity);
 
             assertSame(dummyEntity, SelectorRuntimeOps.findByNameOrUuid(level, targetUuid.toString()));
-            assertTrue(mgr.caches().uuidParse.get(targetUuid.toString()).isPresent());
+            assertSame(dummyEntity, SelectorRuntimeOps.findByNameOrUuid(level, targetUuid.toString().toUpperCase(java.util.Locale.ROOT)));
             assertSame(dummyEntity, SelectorRuntimeOps.findByNameOrUuid(level, targetUuid.toString()));
 
             for (String evil : List.of(
@@ -387,13 +387,8 @@ class ParametricMacroFabricIntegrationTest {
                     "@e[limit=1]\0")) {
                 assertNull(SelectorRuntimeOps.findByNameOrUuid(level, evil),
                         "Control-char entity lookup must fail closed: " + evil);
-                assertNull(mgr.caches().uuidParse.get(evil),
-                        "Control-char input must never pollute uuidParse cache");
             }
-
-            String preCachedEvil = "bad-name\ninjected";
-            mgr.caches().uuidParse.put(preCachedEvil, Optional.empty());
-            assertNull(SelectorRuntimeOps.findByNameOrUuid(level, preCachedEvil));
+            assertNull(SelectorRuntimeOps.findByNameOrUuid(level, "bad-name\ninjected"));
         } finally {
             ServerJitManager.shutdown(level.stubServer);
         }

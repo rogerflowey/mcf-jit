@@ -923,4 +923,106 @@ class ScoreboardPerfC1Test {
             }
         }
     }
+
+    @Test
+    void deCache_linkedNamedScoreSlotAndConstPoolLinking() {
+        StubServer server = newStubServer();
+        MockC1Scoreboard sb = new MockC1Scoreboard(server);
+        StubLevel level = newStubLevel(server, sb);
+        ServerJitManager mgr = ServerJitManager.getOrCreate(server);
+        try {
+            // 1. LinkedNamedScoreSlot handles absent objective -> present -> update -> removal -> re-add -> fake-player negative cache
+            Object linked = ScoreRuntimeOps.linkConstPoolEntry(new com.mcfjit.jit.abi.NamedScoreRef("#hero", "pts"));
+            assertTrue(linked instanceof ScoreRuntimeOps.LinkedNamedScoreSlot);
+            assertFalse(ScoreRuntimeOps.hasNamedScoreSlot(level, linked));
+            assertEquals(0, ScoreRuntimeOps.getNamedScoreSlot(level, linked));
+            assertEquals(0L, ScoreRuntimeOps.getNamedScorePackedSlot(level, linked));
+            assertFalse(ScoreRuntimeOps.setNamedScoreCheckedSlot(level, linked, 42));
+            assertEquals(0, ScoreRuntimeOps.resetNamedScoreSlot(level, linked));
+
+            Objective pts = sb.addObjective("pts", ObjectiveCriteria.DUMMY, Component.literal("pts"),
+                    ObjectiveCriteria.RenderType.INTEGER, false, null);
+            assertFalse(ScoreRuntimeOps.hasNamedScoreSlot(level, linked));
+            assertEquals(0, ScoreRuntimeOps.getNamedScoreSlot(level, linked));
+
+            // Writing directly through slot populates binding and tracks mutations without ScoreSlotTable
+            assertTrue(ScoreRuntimeOps.setNamedScoreCheckedSlot(level, linked, 17));
+            assertTrue(ScoreRuntimeOps.hasNamedScoreSlot(level, linked));
+            assertEquals(17, ScoreRuntimeOps.getNamedScoreSlot(level, linked));
+            assertEquals((1L << 32) | 17L, ScoreRuntimeOps.getNamedScorePackedSlot(level, linked));
+
+            assertTrue(ScoreRuntimeOps.setNamedScoreCheckedSlot(level, linked, 99));
+            assertEquals(99, ScoreRuntimeOps.getNamedScoreSlot(level, linked));
+
+            // Reset invalidates via nonUuidInsertEpoch negative cache; re-setting via sb invalidates negative cache
+            assertEquals(1, ScoreRuntimeOps.resetNamedScoreSlot(level, linked));
+            assertFalse(ScoreRuntimeOps.hasNamedScoreSlot(level, linked));
+            assertEquals(0L, ScoreRuntimeOps.getNamedScorePackedSlot(level, linked));
+
+            // Single-score removal marks TrackableScore removed -> slot detects immediately
+            assertTrue(ScoreRuntimeOps.setNamedScoreCheckedSlot(level, linked, 55));
+            assertEquals(55, ScoreRuntimeOps.getNamedScoreSlot(level, linked));
+            sb.resetSinglePlayerScore(ScoreHolder.forNameOnly("#hero"), pts);
+            assertFalse(ScoreRuntimeOps.hasNamedScoreSlot(level, linked));
+            assertEquals(0, ScoreRuntimeOps.getNamedScoreSlot(level, linked));
+
+            // ensureNamedScorePresentSlot materializes 0
+            ScoreRuntimeOps.ensureNamedScorePresentSlot(level, linked);
+            assertTrue(ScoreRuntimeOps.hasNamedScoreSlot(level, linked));
+            assertEquals(0, ScoreRuntimeOps.getNamedScoreSlot(level, linked));
+
+            // Objective removal bumps objGen -> slot falls back to objAbsent cleanly
+            sb.removeObjective(pts);
+            assertFalse(ScoreRuntimeOps.hasNamedScoreSlot(level, linked));
+            assertEquals(0, ScoreRuntimeOps.getNamedScoreSlot(level, linked));
+
+            // Read-only objective (HEALTH) refuses writes
+            Objective ro = sb.addObjective("ro_health", ObjectiveCriteria.HEALTH, Component.literal("ro"),
+                    ObjectiveCriteria.RenderType.INTEGER, false, null);
+            Object roLinked = ScoreRuntimeOps.linkConstPoolEntry(new com.mcfjit.jit.abi.NamedScoreRef("#hero", "ro_health"));
+            assertFalse(ScoreRuntimeOps.setNamedScoreCheckedSlot(level, roLinked, 5));
+            ScoreRuntimeOps.ensureNamedScorePresentSlot(level, roLinked);
+            assertTrue(ScoreRuntimeOps.hasNamedScoreSlot(level, roLinked));
+            assertEquals(0, ScoreRuntimeOps.getNamedScoreSlot(level, roLinked));
+            sb.removeObjective(ro);
+
+            // 2. ShadowSpillMeta.copyForLinking attaches direct-linked flush slot handles
+            var ps = new com.mcfjit.ir.lower.PromotedSlot(
+                    0, new ScoreSlot(new com.mcfjit.ir.model.ScoreHolder.Named("#s"), "pts", true), "#s", "pts");
+            var rawMeta = com.mcfjit.jit.abi.ShadowSpillMeta.create(List.of(ps), 1L, 1L);
+            var linkedMeta = (com.mcfjit.jit.abi.ShadowSpillMeta) ScoreRuntimeOps.linkConstPoolEntry(rawMeta);
+            assertNotSame(rawMeta, linkedMeta);
+            assertNull(rawMeta.linkedFlushSlots);
+            assertNotNull(linkedMeta.linkedFlushSlots);
+            assertEquals(1, linkedMeta.linkedFlushSlots.length);
+            assertTrue(linkedMeta.linkedFlushSlots[0] instanceof ScoreRuntimeOps.LinkedNamedScoreSlot);
+
+            // 3. PredicateRuntimeBridge & BlockRuntimeOps embed constant specs directly in classData
+            ServerRuntimeCaches caches = mgr.caches();
+            Object biomeLinked = PredicateRuntimeBridge.linkConstPoolEntry(
+                    caches, new com.mcfjit.ir.model.PredicateSpecs.BiomeSetSpec(List.of("minecraft:plains")));
+            assertTrue(biomeLinked instanceof PredicateRuntimeBridge.ResolvedBiomeSet);
+            Object effLinked = PredicateRuntimeBridge.linkConstPoolEntry(
+                    caches, new com.mcfjit.ir.model.PredicateSpecs.EffectListSpec(List.of("minecraft:speed")));
+            assertTrue(effLinked instanceof Optional<?>);
+            Object blockLinked = PredicateRuntimeBridge.linkConstPoolEntry(
+                    caches, new com.mcfjit.ir.model.PredicateSpecs.BlockSetSpec(List.of("minecraft:stone"), List.of(), Map.of()));
+            assertTrue(blockLinked instanceof PredicateRuntimeBridge.ResolvedBlockSet);
+            Object namedPredSlot = PredicateRuntimeBridge.linkConstPoolEntry(
+                    caches, new com.mcfjit.ir.model.PredicateCacheSlot(ResourceId.parse("ns:p")));
+            assertTrue(namedPredSlot instanceof PredicateRuntimeBridge.LinkedNamedPredicateSlot);
+            Object inlinePredSlot = PredicateRuntimeBridge.linkConstPoolEntry(
+                    caches, new com.mcfjit.ir.model.PredicateCacheSlot("{\"condition\":\"minecraft:weather_check\",\"raining\":true}"));
+            assertTrue(inlinePredSlot instanceof PredicateRuntimeBridge.LinkedInlinePredicateSlot);
+            Object matcherLinked = BlockRuntimeOps.linkConstPoolEntry(
+                    caches, com.mcfjit.ir.model.BlockMatcher.parse("minecraft:stone"));
+            assertTrue(matcherLinked instanceof BlockRuntimeOps.ResolvedBlockMatcher);
+            Object nbtPredLinked = PredicateRuntimeBridge.linkConstPoolEntry(
+                    caches, new com.mcfjit.ir.model.PredicateSpecs.EntityNbtSpec("{Tags:[\"boss\"]}"));
+            assertTrue(nbtPredLinked instanceof java.util.function.Predicate<?>);
+            assertFalse(PredicateRuntimeBridge.predEntityNbt(null, nbtPredLinked));
+        } finally {
+            ServerJitManager.shutdown(server);
+        }
+    }
 }

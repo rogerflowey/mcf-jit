@@ -115,9 +115,9 @@ class PerfAndScalingCodegenTest {
                     return new MethodVisitor(Opcodes.ASM9) {
                         @Override
                         public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean itf) {
-                            if ("getNamedScorePacked".equals(mName)) packedCalls.incrementAndGet();
-                            else if ("hasNamedScore".equals(mName)) legacyHasCalls.incrementAndGet();
-                            else if ("getNamedScore".equals(mName)) legacyGetCalls.incrementAndGet();
+                            if ("getNamedScorePackedSlot".equals(mName)) packedCalls.incrementAndGet();
+                            else if ("hasNamedScore".equals(mName) || "hasNamedScoreSlot".equals(mName)) legacyHasCalls.incrementAndGet();
+                            else if ("getNamedScore".equals(mName) || "getNamedScoreSlot".equals(mName)) legacyGetCalls.incrementAndGet();
                         }
 
                         @Override
@@ -130,7 +130,7 @@ class PerfAndScalingCodegenTest {
                 }
             }, 0);
 
-            assertTrue(packedCalls.get() >= 4, "All 4 promoted SlotLoads must emit getNamedScorePacked, got: " + packedCalls.get());
+            assertTrue(packedCalls.get() >= 4, "All 4 promoted SlotLoads must emit getNamedScorePackedSlot, got: " + packedCalls.get());
             assertEquals(0, legacyHasCalls.get(), "Promoted SlotLoad must NOT emit hasNamedScore");
             assertEquals(0, legacyGetCalls.get(), "Promoted SlotLoad must NOT emit getNamedScore");
             assertTrue(quotaReads.get() <= 1, "Single QuotaCheck must emit at most 1 GETFIELD remainingQuota, got: " + quotaReads.get());
@@ -500,10 +500,10 @@ class PerfAndScalingCodegenTest {
                 null);
         HiddenClassLoader.verifyBytecode(art.bytecode());
 
-        assertEquals(0, countBootstrapMethodsAttribute(art.bytecode()),
-                "5,200 plain String constants MUST emit direct LDC with ZERO BootstrapMethods entries!");
-        assertTrue(art.constPool().size() <= 4,
-                "Plain Strings must NOT bloat ConstPool, got size=" + art.constPool().size());
+        assertEquals(1, countBootstrapMethodsAttribute(art.bytecode()),
+                "5,200 direct-linked NamedScoreRef entries MUST share a single classData BootstrapMethods entry!");
+        assertTrue(art.constPool().size() >= count && art.constPool().size() <= count + 2,
+                "Each distinct static NamedScoreRef maps 1:1 into classData for zero-hash slot linking, got size=" + art.constPool().size());
 
         MethodHandle mh = HiddenClassLoader.defineHidden(
                 art.bytecode(), art.constPool(), art.entryMethodName(), abi.plainMethodType()).entryHandle();

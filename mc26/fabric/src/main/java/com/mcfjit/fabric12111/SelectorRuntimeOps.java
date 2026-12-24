@@ -4364,29 +4364,23 @@ public final class SelectorRuntimeOps {
 
     static Entity findByNameOrUuid(ServerLevel level, String nameOrUuid) {
         if (level == null || nameOrUuid == null || nameOrUuid.isEmpty()) return null;
-        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
-        // Fast path: check uuidParse cache BEFORE scanning control chars.
-        // Any cached present UUID is already validated and cannot contain control chars or whitespace.
-        Optional<UUID> cachedUuid = caches.uuidParse.get(nameOrUuid);
-        if (cachedUuid != null && cachedUuid.isPresent()) {
-            return lookupEntityByUuid(level, cachedUuid.get());
+        // Fast zero-alloc canonical lowercase UUID parse (rejects any non-[0-9a-f-] char and wrong length).
+        UUID parsedUuid = HolderBucketIndex.tryParseUuid(nameOrUuid);
+        if (parsedUuid != null) {
+            return lookupEntityByUuid(level, parsedUuid);
         }
-        // Fail-closed control-char guard on cache miss or cached Optional.empty()
-        // BEFORE parsing UUID, looking up players, or parsing selectors.
+        // Fail-closed control-char guard BEFORE uppercase UUID fallback, player lookup, or selector parse.
         for (int i = 0; i < nameOrUuid.length(); i++) {
             char c = nameOrUuid.charAt(i);
             if (c == '\n' || c == '\r' || c == '\0') return null;
         }
-        if (cachedUuid == null && nameOrUuid.indexOf('-') > 0) {
-            Optional<UUID> optUuid = caches.uuidParse.computeIfAbsent(nameOrUuid, s -> {
-                try {
-                    return Optional.of(UUID.fromString(s));
-                } catch (IllegalArgumentException e) {
-                    return Optional.empty();
-                }
-            });
-            if (optUuid != null && optUuid.isPresent()) {
-                return lookupEntityByUuid(level, optUuid.get());
+        if (nameOrUuid.length() == 36
+                && nameOrUuid.charAt(8) == '-' && nameOrUuid.charAt(13) == '-'
+                && nameOrUuid.charAt(18) == '-' && nameOrUuid.charAt(23) == '-') {
+            try {
+                return lookupEntityByUuid(level, UUID.fromString(nameOrUuid));
+            } catch (IllegalArgumentException ignored) {
+                // Not a valid UUID; fall through to player name lookup
             }
         }
         MinecraftServer server = level.getServer();
