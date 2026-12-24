@@ -17,19 +17,22 @@ MCF-JIT & Datapack Turbo is designed around two strict engineering principles:
   .mcfunction /          │                                                   │
   Predicate JSON/SNBT ──▶│  :mcf-ir (Orthogonal IR v2 — 10 fixed IrOps)      │
                          │   • Table-driven OpRegistry + ANNOTATED_OPAQUE_CMD│
+                         │   • Unified PredicateTreeLowerer + PredicateSpecs │
                          │   • Mem2Reg+DSE, LICM, RedundantFenceElim,        │
                          │     CfgGvnCse, CfgDse, ShadowSpillPolicy          │
                          │                        │                          │
                          │                        ▼                          │
-                         │  :mcf-brigadier-frontend (Incremental Packrat)    │
-                         │   • Mode-1/Mode-2 Tier-4 fused macro compiler     │
+                         │  :mcf-brigadier-frontend (0 MC, 0 ASM)            │
+                         │   • Incremental Packrat spine extractor           │
                          │   • SNBT structural splitter (SnbtHostOps)        │
+                         │   • Brigadier-to-IR lifter & JSON pred adapter    │
                          │                        │                          │
                          │                        ▼                          │
                          │  :mcf-jit-codegen + :mcf-jit-runtime (Java 21)    │
                          │   • Unloadable HiddenClasses (no STRONG)          │
+                         │   • Tier-4 fused macro compiler (Parse+IR ASM)    │
                          │   • INVOKEDYNAMIC + MutableCallSite + SwitchPoint │
-                         │   • Automatic CfgMethodOutliner + Shadow Spill    │
+                         │   • CfgMethodOutliner + LegacyIrSplitter + Spill  │
                          │   • Lock-free TieredCallSiteRuntime + ScoreSlot   │
                          └────────────────────────┬──────────────────────────┘
                                                   │ Static ABI Bridge (reflection-verified)
@@ -92,13 +95,13 @@ MCF-JIT & Datapack Turbo is designed around two strict engineering principles:
 
 | Module | Bytecode / MC Deps | Role |
 |---|---|---|
-| `:mcf-ir` | Java 21 (0 MC deps) | Parser (`.mcfunction`, `pack.mcmeta` overlays, Predicate JSON/SNBT), 10-op Orthogonal IR v2, declarative `OpRegistry`, effect/alias analyses, Layer-1 & Layer-2 CFG optimization passes (`Mem2Reg`, `LICM`, `CfgGvnCse`, `CfgDse`, `ShadowSpillPolicy`) |
-| `:mcf-brigadier-frontend` | Java 21 (0 MC deps) | Universal Incremental Packrat macro engine, Mode-1/Mode-2 fused macro guard compiler (`Tier4FusedMacroLine`/`Function`), SNBT structural splitter (`SnbtHostOps`), Brigadier-to-IR lifter, and JSON predicate lowerer |
-| `:mcf-jit-codegen` | Java 21 + ASM (0 MC deps) | Unloadable HiddenClass bytecode emitter (`McfBytecodeCompiler`, `PredicateBytecodeCompiler`, `CfgMethodOutliner`), single-class Parse+IR macro fusion, Shadow Spill Frame lowering, async `TieredJitEngine` |
-| `:mcf-jit-runtime` | Java 21 (0 MC deps) | Lock-free `TieredCallSiteRuntime`, `ScoreSlotTable` (2048-slot 4-way Murmur3 objective cache + 16K score slot table), `BoundedReadCache` |
-| `:datapack-turbo-common` | Java 21 (0 MC deps) | Shared zero-MC `datapack-turbo` core data structures and telemetry |
-| `:datapack-turbo` *(Stonecutter)* | Java 21 / MC `1.21.1`–`1.21.11` | Shared source tree producing 4 MC `1.21.x` standalone zero-JIT JARs |
-| `:fabric` *(Stonecutter)* | Java 21 / MC `1.21.1`–`1.21.11` | Shared source tree producing 4 MC `1.21.x` JIT JARs (each JiJ-bundling all 4 core JARs + matching `datapack-turbo`) |
+| `:mcf-ir` | Java 21 (0 MC deps) | Parser (`.mcfunction`, `pack.mcmeta` overlays, Predicate JSON/SNBT), unified `PredicateTreeLowerer` & `PredicateSpecs`, 10-op Orthogonal IR v2, declarative `OpRegistry`, effect/alias/flow analyses (`ExprFolder`, `RegionFlowUtils`, `PromotedSlotAnalyzer`), Layer-1 & Layer-2 CFG passes (`Mem2Reg`, `LICM`, `CfgGvnCse`, `CfgDse`, `ShadowSpillPolicy`), and `IrVerifier` |
+| `:mcf-brigadier-frontend` | Java 21 (0 MC, 0 ASM deps) | Universal Incremental Packrat spine extractor, SNBT structural splitter (`SnbtHostOps`), Brigadier-to-IR lifter, and Gson-backed `JsonPredicateLowerer` adapter |
+| `:mcf-jit-codegen` | Java 21 + ASM (0 MC deps) | Unloadable HiddenClass bytecode emitter (`McfBytecodeCompiler`, `LegacyIrSplitter`, `PredicateBytecodeCompiler`, `CfgMethodOutliner`), Tier-4 Parse+IR fused macro compiler (`AbstractTier4MacroController`, `Tier4FusedMacroLine`/`Function`, `FusedMacroGuardCompiler`), and Shadow Spill Frame lowering |
+| `:mcf-jit-runtime` | Java 21 (0 MC deps) | Lock-free `TieredCallSiteRuntime`, `ScoreSlotTable` (2048-slot 4-way Murmur3 objective cache + 16K score slot table), `HolderBucketIndex`, `DirectLeafCommandPolicy`, `MacroFormatUtil`, and `BoundedReadCache` |
+| `:datapack-turbo-common` | Java 21 (0 MC deps) | Shared zero-MC `datapack-turbo` core data structures (`AbstractTriggerIndex`, `DenseIdList`, `SharedHolderSetIndex`) and telemetry |
+| `:datapack-turbo` *(Stonecutter)* | Java 21 / MC `1.21.1`–`1.21.11` | Shared source tree producing 4 MC `1.21.x` standalone zero-JIT JARs (harnesses isolated in `test`) |
+| `:fabric` *(Stonecutter)* | Java 21 / MC `1.21.1`–`1.21.11` | Shared source tree producing 4 MC `1.21.x` JIT JARs (each JiJ-bundling all 4 core JARs + matching `datapack-turbo`; harnesses isolated in `test`) |
 | `mc26/:datapack-turbo` *(Stonecutter)* | Java 25 / MC `26.1.2`–`26.4.1` | Unobfuscated Gradle 9 + Loom `1.20.2` shared source tree producing 3 MC `26.x` standalone zero-JIT JARs |
 | `mc26/:fabric` *(Stonecutter)* | Java 25 / MC `26.1.2`–`26.4.1` | Unobfuscated MC `26.x` JIT JARs mounting shared core modules directly |
 
@@ -106,7 +109,7 @@ MCF-JIT & Datapack Turbo is designed around two strict engineering principles:
 
 ## Automated Verification & Building from Source
 
-The repository ships **2,165 JUnit 5 tests** across **2 JDKs × 7 active Minecraft versions** (JDK 21 `1,464/1,464` + JDK 25 `701/701`), including reflection-based `OpRegistry` ABI completeness verification on every MC version and OW2 ASM `CheckClassAdapter` validation.
+The repository ships **2,783 passing JUnit 5 test executions** across **2 JDKs × 7 active Minecraft versions** (JDK 21 `1,495` + JDK 25 `1,288`, plus 4 opt-in benchmark tests), including reflection-based `OpRegistry` ABI completeness verification on every MC version, OW2 ASM `CheckClassAdapter` validation, compiler differential fuzzing, concurrency/unload stress tests, real-Mixin headless conformance (`1.21.1`, `1.21.11`, `26.4.1` with `-Dmcfjit.verify=true -Dmcfjit.verify.failFast=true`), and automated JAR hygiene gates (zero MC deps in core JARs, zero ASM in frontend, zero JIT classes in standalone Turbo, zero test fixtures or harnesses in production JARs).
 
 ### 1. MC `1.21.1` / `1.21.4` / `1.21.8` / `1.21.11` (Root Gradle `8.14.3` + JDK 21)
 
@@ -126,6 +129,6 @@ cd mc26
 ./gradlew :mcf-ir:test :mcf-brigadier-frontend:test :mcf-jit-codegen:test :mcf-jit-runtime:test :datapack-turbo-common:test :datapack-turbo:chiseledTest :fabric:chiseledTest :datapack-turbo:chiseledJar :fabric:chiseledJar
 ```
 
-### Output JAR Locations (14 active `v0.5.0` JARs)
+### Output JAR Locations (14 active `v0.5.1` JARs)
 - **MC `1.21.1` / `.4` / `.8` / `.11` (Java 21)**: `datapack-turbo/versions/<ver>/build/libs/*.jar`, `fabric/versions/<ver>/build/libs/*.jar`
 - **MC `26.1.2` / `26.3` / `26.4.1` (Java 25)**: `mc26/datapack-turbo/versions/<ver>/build/libs/*.jar`, `mc26/fabric/versions/<ver>/build/libs/*.jar`

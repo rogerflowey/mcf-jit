@@ -2,15 +2,15 @@
 
 # MCF-JIT & Datapack Turbo
 
-**Run heavy Minecraft datapacks at native JVM speed — without breaking a single tick of vanilla behavior.**
+**A native JVM bytecode JIT compiler and data-structure accelerator for Minecraft datapacks — with 100% bit-exact vanilla parity.**
 
 [![CI](https://github.com/rogerflowey/mcf-jit/actions/workflows/ci.yml/badge.svg)](https://github.com/rogerflowey/mcf-jit/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/rogerflowey/mcf-jit?include_prereleases&style=flat&color=2ea043)](https://github.com/rogerflowey/mcf-jit/releases)
-[![Minecraft](https://img.shields.io/badge/Minecraft-1.20.1%20%E2%80%93%2026.4.1-blue?style=flat)](docs/ARCHITECTURE.md#supported-version-matrix--module-breakdown)
+[![Minecraft](https://img.shields.io/badge/Minecraft-1.21.1%E2%80%931.21.11%20%7C%2026.1.2%E2%80%9326.4.1-blue?style=flat)](docs/ARCHITECTURE.md#supported-version-matrix--module-breakdown)
 [![Fabric](https://img.shields.io/badge/Loader-Fabric-dbd0b4?style=flat)](https://fabricmc.net/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat)](LICENSE)
 
-[**Quick Start**](#quick-start) · [**Performance**](#performance-at-a-glance) · [**Which Mod?**](#two-mods-one-suite) · [**Compatibility**](#compatibility--safety) · [**Benchmarks**](docs/BENCHMARKS.md) · [**Architecture**](docs/ARCHITECTURE.md) · [**简体中文**](README_zh.md)
+[**Quick Start**](#quick-start) · [**Benchmarks**](#performance-highlights) · [**Safety & Compatibility**](#compatibility--safety) · [**Commands**](#in-game-commands) · [**Verify Your Pack**](#verify-your-datapack--build-from-source) · [**Architecture**](docs/ARCHITECTURE.md) · [**简体中文**](README_zh.md)
 
 </div>
 
@@ -18,122 +18,160 @@
 
 ## Why MCF-JIT?
 
-Large RPG/CTM adventure maps, Animated Java rigs, massive advancement packs (like BACAP), and mechanics-heavy datapacks can tank server TPS — and general performance mods like Lithium or Moonrise leave Minecraft's datapack execution layer untouched.
+Heavy datapacks — large RPG/CTM adventure maps, Animated Java rigs, massive advancement suites (like BACAP), and command-driven mechanics — spend substantial tick time inside Minecraft's interpreted `.mcfunction` execution, unindexed `@e` selector scans, advancement listener sweeps, and full-entity NBT serialization. General server performance mods like Lithium, Moonrise, FerriteCore, and Krypton do not optimize this layer.
 
-**MCF-JIT & Datapack Turbo** fills that gap for Fabric servers and singleplayer worlds:
+**MCF-JIT & Datapack Turbo** targets that exact bottleneck for Fabric servers and singleplayer worlds:
 
-- **Massive Real-World Speedups** — **5×–29× faster** on heavy `.mcfunction` workloads, **10×–250× faster** on advancement triggers, and **16%–32% lower whole-server MSPT** on real multiplayer CTM/RPG maps (*Apiary CTM*, *Across The Time II*, *Ascension: Aftertide*).
-- **100% Bit-Exact Vanilla Parity** — Verified across 40,000+ real-world functions and live multiplayer sessions. Zero semantic drift, safe `/reload`, and an instant in-game toggle.
-- **Server-Side Only** — Drop it on your Fabric server and vanilla clients can join with nothing to install (also works seamlessly in singleplayer).
-- **Drop-In Modpack Compatibility** — **Zero `@Overwrite` and zero `@Redirect` Mixins** across all active Minecraft versions; tested conflict-free alongside **Lithium** and **Moonrise**.
-- **Broad Version Coverage** — Active `v0.5.x` builds for **MC `1.21.1`, `1.21.4`, `1.21.8`, `1.21.11`** (Java 21+) and **`26.1.2`, `26.3`, `26.4.1`** (Java 25+), with **MC `1.20.1`** (Java 17) maintained on [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1) (`v0.3.0-alpha.1`).
-
----
-
-## Two Mods, One Suite
-
-Choose the level of optimization that fits your server:
-
-| Mod | JAR to Install | What It Does | Best For |
-|---|---|---|---|
-| **MCF-JIT** *(Recommended)* | `mcf-jit-fabric-<mc>-*.jar` | Compiles hot `.mcfunction`s and predicates to native JVM bytecode at runtime **and** automatically bundles **Datapack Turbo** via Jar-in-Jar. | Most servers, RPG/CTM maps, Animated Java, heavy datapacks. |
-| **Datapack Turbo** *(Standalone)* | `datapack-turbo-<mc>-*.jar` | **Zero-JIT** pure data-structure optimizations: live entity `tag`/`type` indices, advancement trigger inverted indices, and selective entity NBT serialization. | Minimalist setups or servers that only want zero-JIT vanilla data-structure speedups. |
-
-> **Note:** Do not install both JARs together — `mcf-jit-fabric` already embeds the matching version of `datapack-turbo`.
-
----
-
-## Performance at a Glance
-
-Measured on real headless Fabric Dedicated Servers with bit-exact scoreboard, entity, and advancement verification:
-
-| Scenario | Workload | Vanilla | **MCF-JIT + Turbo** | Improvement |
-|---|---|---:|---:|---:|
-| **Animated Java Rigs** | *Stellarity* — 36 live Empress of Light rigs (`1.21.11`) | 11.04 ms | **0.38 ms** | **29.1× faster** |
-| **Heavy Scoreboard Logic** | *Pool & Billiards* — 6,108-cmd neural network (`1.21.11`) | 9.99 ms | **1.05 ms** | **9.6× faster** |
-| **Raycasting & Macros** | Raycasts + dynamic macros + loops (`1.21.11`) | 9.13 ms | **1.03 ms** | **8.9× faster** |
-| **Advancement Packs** | *BACAP* (1,288 advs) `LOCATION` trigger (`1.21.11`) | 563.3 ms | **7.04 ms** | **80.1× faster** |
-| **Live CTM Map (1.21.8)** | *Ascension: Aftertide* — 1,580 fns, 215 macros (`async-profiler`) | 6.13 ms MSPT | **4.29 ms MSPT** | **-30.0% MSPT** *(Cmd CPU 1.63×)* |
-| **Live Mega RPG Map** | *Across The Time II* — 40,205 functions, 3,502 advs (`1.21.11`) | 11.92 ms MSPT | **9.51 ms MSPT** | **-20.2% MSPT** *(Idle -48%)* |
-| **Stacked w/ Performance Mods** | *Apiary CTM* on `Lithium + Moonrise + FerriteCore + Krypton` (`1.21.11`) | 7.33 ms *(Opt Stack)* | **6.04 ms** *(+ MCF-JIT)* | **-17.7% extra MSPT** *(Selectors -95.2%)* |
-
-On **MC `26.3`** (OpenJDK 25), direct same-server benchmarks against **Bellows `1.1.3`** show an **8.97× geomean** over Vanilla (vs Bellows `1.18×`, standalone Turbo `1.05×` — and **8.67× faster than Bellows** on `stellarity_aj`). On **MC `1.20.1`** (JDK 17), `MCF-JIT + Turbo` delivers **7.69×** on compute suites and **-35% datapack+advancement CPU** on live 6-pack SMP (vs Radon `0.6.13` `1.02×`).
-
-→ **See full multi-version benchmarks, head-to-head comparisons & profiling details in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).**
+- **Real Speedups, Dramatically Less GC** — **5×–27× faster** on heavy `.mcfunction` workloads, **36×–250× faster** on advancement triggers, **~100× less server-thread heap allocation**, and **16%–30% lower whole-server MSPT** on real multiplayer maps.
+- **100% Bit-Exact Vanilla Parity** — Verified across 40,000+ real-world functions, differential fuzzing, and live multiplayer sessions, with safe `/reload` and transparent Vanilla fallback for modded commands.
+- **Server-Side Only & Drop-In Safe** — Vanilla clients connect with zero client mods required. **Zero `@Overwrite` and zero `@Redirect` Mixins** across all active versions; stacks super-additively with **Lithium + Moonrise + FerriteCore + Krypton**.
+- **Self-Verifiable** — Ships built-in `/mcfjit audit` and `/dpturbo audit` commands, plus a one-command harness to diff-test **any** datapack against pure Vanilla.
 
 ---
 
 ## Quick Start
 
-### 1. Requirements
+### 1. Choose Your Mod
 
-- **Fabric Loader** (`>=0.18.0` for `1.20.1`/`1.21.x`; `>=0.19.0` for `26.x`) + matching **Fabric API**
-- **Supported Minecraft & Java versions:**
-  - **Java 21+**: `1.21.1`, `1.21.4`, `1.21.8`, `1.21.11`
-  - **Java 25+**: `26.1.2`, `26.3`, `26.4.1`
-  - **Java 17+** *(legacy)*: `1.20.1` on [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1) (`v0.3.0-alpha.1`)
+| Mod | File to Download | What It Does | Best For |
+|---|---|---|---|
+| **MCF-JIT** *(Recommended)* | `mcf-jit-fabric-<mc>-<ver>.jar` | Compiles hot `.mcfunction`s, macros, and predicates to native JVM bytecode at runtime **and** bundles **Datapack Turbo** via Jar-in-Jar. | Most servers, RPG/CTM maps, Animated Java rigs, heavy datapacks. |
+| **Datapack Turbo** *(Standalone)* | `datapack-turbo-<mc>-<ver>.jar` | **Zero-JIT** data-structure & serialization speedups: live entity `tag`/`type` indices, advancement trigger inverted indices, and selective entity NBT serialization. | Minimalist setups that only want pure vanilla data-structure optimizations without JIT compilation. |
 
-### 2. Install
+> **Important:** Install **only one** of the two JARs. `mcf-jit-fabric` already embeds the matching version of `datapack-turbo`.
+
+### 2. Supported Versions & Requirements
+
+| Minecraft Versions | Java | Loader & Dependencies | Branch / Release Line |
+|---|:---:|---|---|
+| **`1.21.1`**, **`1.21.4`**, **`1.21.8`**, **`1.21.11`** | **Java 21+** | Fabric Loader `>=0.18.0` + Fabric API | `main` (`v0.5.x`) |
+| **`26.1.2`**, **`26.3`**, **`26.4.1`** | **Java 25+** | Fabric Loader `>=0.19.0` + Fabric API | `main` (`v0.5.x`) |
+| **`1.20.1`** *(legacy)* | **Java 17+** | Fabric Loader `>=0.18.0` + Fabric API | [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1) (`v0.3.0-alpha.1`) |
+
+### 3. Install
 
 1. Download the JAR matching your Minecraft version from [**GitHub Releases**](https://github.com/rogerflowey/mcf-jit/releases).
-2. Drop **`mcf-jit-fabric-<mc>-*.jar`** (or standalone **`datapack-turbo-<mc>-*.jar`**) into your server's `mods/` folder.
-3. Start the server — hot functions and predicates compile automatically in the background with no configuration required.
+2. Drop it into your server's (or singleplayer instance's) `mods/` directory.
+3. Start the server — hot functions, macros, and predicates compile automatically in the background with zero configuration.
 
-### 3. In-Game Commands
+---
 
-Both mods include live status reporting and instant kill-switches (require OP):
+## Performance Highlights
 
-```mcfunction
-# MCF-JIT
-/mcfjit status              # Show compilation counts and engine state
-/mcfjit stats               # Detailed runtime hit/fallback statistics
-/mcfjit enable | disable    # Toggle JIT execution live without restarting
+All measurements come from real headless Fabric Dedicated Servers with bit-exact scoreboard, entity, and advancement verification.
 
-# Datapack Turbo
-/dpturbo status             # Show active subsystems (entity index, advancements, NBT)
-/dpturbo stats              # Show index skip rates and selective NBT savings
-/dpturbo enable | disable   # Toggle all Turbo optimizations live
-/dpturbo entity|advancement|nbt on|off   # Toggle individual subsystems
-```
+### Live Multiplayer Maps & Modpack Stacking (`async-profiler`)
+
+| Workload | Scale | Baseline MSPT | **MCF-JIT + Turbo** | Improvement |
+|---|---|---:|---:|---:|
+| **Ascension: Aftertide** (`1.21.8`) | 1,580 fns, 215 macros, 54 predicates | 6.13 ms *(Vanilla)* | **4.29 ms** *(P99 -38.1%)* | **-30.0% MSPT** *(Cmd CPU 1.63×)* |
+| **Across The Time II** (`1.21.11`, 2p) | 40,205 fns, 3,502 advs, 827 predicates | 11.92 ms *(Vanilla)* | **9.51 ms** *(Idle -48.1%)* | **-20.2% MSPT** *(NBT/Pred 2.28×)* |
+| **Apiary CTM** (`1.21.11`, 4p) | 24 datapacks, 662 fns, 114 advs | 8.02 ms *(Vanilla)* | **6.70 ms** | **-16.5% MSPT** *(Cmd CPU 1.61×)* |
+| **Apiary CTM + Opt Stack** (`1.21.11`, 4p) | Stacked on `Lithium + Moonrise + FerriteCore + Krypton` | 7.33 ms *(Opt Stack)* | **6.04 ms** *(+ MCF-JIT)* | **-17.7% extra MSPT** *(Selectors -95.2%)* |
+
+### Datapack & Advancement Workloads (`MC 1.21.11`, 100% Bit-Exact)
+
+| Workload | Description | Vanilla | **MCF-JIT + Turbo** | Speedup |
+|---|---|---:|---:|---:|
+| **Stellarity** | 36 live Empress of Light Animated Java macro rigs | 11.04 ms | **0.41 ms** | **26.9×** |
+| **Microbench** | 30× 200-step raycast + 180× dynamic macros + loops | 9.13 ms | **0.84 ms** | **10.8×** |
+| **Pool & Billiards** | 6,108-command scoreboard neural network ×8/tick | 9.99 ms | **1.05 ms** | **9.6×** |
+| **Guns++** | 60× 256-way score switch + 40× 30-step projectiles | 10.30 ms | **1.30 ms** | **7.9×** |
+| **BACAP Advancements** | 1,288 advs — `LOCATION` / `INVENTORY_CHANGED` (per 1k) | 563.3 / 278.5 ms | **7.04 / 7.62 ms** | **80.1× / 36.5×** |
+| **6 Unseen Modrinth Packs** | Blind anti-overfitting holdout (*DnT*, *Titans*, *Doors*, etc.) | `1.00×` | — | **3.45× geomean** *(6/6 exact)* |
+
+- **Cross-version & head-to-head**: On **MC `26.3`** (JDK 25), `MCF-JIT + Turbo` achieves an **8.97× geomean** across 5 real packs vs **Bellows `1.1.3`** (`1.18×`) and standalone Turbo (`1.05×`). On **MC `1.20.1`** (JDK 17), it hits **7.69×** on compute suites and cuts live 6-pack SMP datapack+advancement CPU by **-35%** (vs **Radon `0.6.13`** `1.02×`).
+- **Allocation reduction**: On the checked-in reproducible evaluation suite (`evaluation/datapack/`), `MCF-JIT + Turbo` cuts server-thread heap allocations by **111.8×** on `1.21.11` and **107.7×** on `26.4.1` (10/10 bit-exact).
+
+→ **Full multi-version benchmarks, head-to-head tables & profiler breakdowns: [docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
 
 ---
 
 ## Compatibility & Safety
 
-- **Zero `@Overwrite` / `@Redirect` Mixins & Super-Additive Synergy**: Verified conflict-free alongside **Lithium `0.21.4` + Moonrise `0.9.0-beta.4` + FerriteCore `8.2.0` + Krypton `0.2.10`** with **23/23 exact entity-index parity** after active chunk-crossing gameplay — cutting MSPT an extra **-17.7%** on top of the full optimization stack (**1.81× super-additive** vs standalone gains).
-- **Zero Metaspace Leaks on `/reload`**: Compiled functions use unloadable JVM `HiddenClass`es invalidated via `SwitchPoint`, so reloading datapacks cleanly frees old bytecode.
-- **No Reload Lag Spikes**: Large functions compile asynchronously off the tick thread while Vanilla handles initial calls seamlessly.
-- **Graceful Fallback**: Any unsupported command or modded command syntax transparently falls back to Vanilla Brigadier dispatch with exact semantics.
+- **Zero `@Overwrite` / `@Redirect` Mixins**: Tested conflict-free alongside **Lithium `0.21.4` + Moonrise `0.9.0-beta.4` + FerriteCore `8.2.0` + Krypton `0.2.10`**, with **23/23 exact entity-index parity** under Moonrise and **1.81× super-additive** MSPT gains (avoiding Moonrise's heavier unindexed `@e` scans).
+- **Zero Memory or Metaspace Leaks**: Compiled code uses non-`STRONG` unloadable JVM `HiddenClass`es linked via `SwitchPoint`. `/reload`, world close, and server shutdown deterministically detach old bytecode and clear entity indices, NBT filter caches, and execution state pools.
+- **No Reload Lag Spikes**: Large functions and Tier-4 macros compile asynchronously off the tick thread while Vanilla handles initial calls seamlessly.
+- **Graceful Modded Command Fallback**: Any unsupported or third-party modded command transparently falls back to cached Vanilla Brigadier dispatch with exact semantics.
+- **Clean Production Artifacts**: CI verifies on every push that all 5 core modules have zero `net.minecraft.*` imports, standalone `datapack-turbo` JARs contain zero JIT classes, and no test fixtures or dev harnesses leak into release JARs.
+
+---
+
+## In-Game Commands
+
+Both mods expose live telemetry, built-in runtime self-audits, and instant kill-switches (OP level 2+):
+
+```mcfunction
+# MCF-JIT
+/mcfjit status                          # Engine state, compiled/pending counts, hit & fallback totals
+/mcfjit stats                           # Top hot compiled functions & Tier-4 macro statistics
+/mcfjit enable | disable                # Toggle JIT execution live without restarting
+/mcfjit audit                           # Run an in-game JIT runtime integrity & parity audit
+
+# Datapack Turbo
+/dpturbo status                         # Active subsystems, tracked entities & advancement index coverage
+/dpturbo stats                          # Selector hit rates, advancement skip % & NBT filter savings
+/dpturbo reset_stats                    # Reset telemetry counters
+/dpturbo enable | disable               # Toggle all Turbo optimizations live
+/dpturbo entity|advancement|nbt on|off  # Toggle individual Turbo subsystems
+/dpturbo audit [quick]                  # Verify live entity index & selective NBT parity against Vanilla
+```
 
 ---
 
 ## How It Works
 
 ```
-.mcfunction / Predicate JSON
+.mcfunction / Macro / Predicate JSON
         │
         ▼
-  Orthogonal IR v2      ──  Unified Brigadier frontend + version-independent IR (0 MC imports) + Layer-2 SSA/CFG
+  Orthogonal IR v2 + Frontend   ──  Zero-MC, zero-ASM Brigadier/Packrat frontend + 10-op IR + Layer-2 CFG/SSA
         │
         ▼
-  JVM Bytecode JIT      ──  Unloadable JVM HiddenClasses, async Tier-1, CFG chunk outliner, 7-domain runtime ABI
+  JVM Bytecode JIT + Runtime    ──  Unloadable HiddenClasses, Tier-4 Parse+IR macro fusion, Shadow Spill, ScoreSlotTable
         │
         ▼
-  Fabric + Turbo Layer  ──  Live entity & advancement indices + general selective NBT serialization
+  Fabric + Datapack Turbo       ──  Zero-@Overwrite Mixins, live entity & advancement indices, selective entity NBT
 ```
 
-→ **Read the full technical deep dive, module breakdown & version matrix in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).**
+All 7 active Minecraft targets (`1.21.1`–`1.21.11` on JDK 21 and `26.1.2`–`26.4.1` on JDK 25) share one version-independent Java 21 core with zero `net.minecraft.*` imports.
+
+→ **Deep dive into modules, IR passes & version matrix: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
+
+---
+
+## Verify Your Datapack & Build from Source
+
+<details>
+<summary><strong>Verify Any Datapack Against Pure Vanilla (One Command)</strong></summary>
+
+You can differentially test **any** `.zip` or directory datapack (plus optional world saves or recorded/fuzzed player input traces) on real-Mixin headless Vanilla vs. MCF-JIT servers:
+
+```bash
+# Diff-test any datapack against pure Vanilla (with 2x-Vanilla RNG auto-masking)
+./scripts/verify-datapack.sh 1.21.11 /path/to/datapack.zip --ticks 100 --auto-mask-rng --require-jit
+
+# Run the built-in real-Mixin conformance suite (-Dmcfjit.verify=true + failFast)
+./scripts/run-conformance.sh 1.21.11
+./scripts/run-conformance.sh 26.4.1
+
+# Run the reproducible 3-way ablation benchmark (Vanilla vs Turbo vs MCF-JIT+Turbo)
+./scripts/run-eval.sh 1.21.11 --compare-baseline evaluation/baselines/1.21.11.json
+./scripts/run-eval.sh 26.4.1 --compare-baseline evaluation/baselines/26.4.1.json
+```
+
+</details>
 
 <details>
 <summary><strong>Building from Source</strong></summary>
 
-#### MC `1.21.x` (Gradle 8 + JDK 21)
+#### MC `1.21.1` / `1.21.4` / `1.21.8` / `1.21.11` (Gradle 8 + JDK 21)
 
 ```bash
-# Run all JUnit 5 tests across all 5 shared cores + MC 1.21.1 / .4 / .8 / .11
+# Run full JUnit 5 suite across all 5 shared cores + all 4 MC 1.21.x versions
 ./gradlew :mcf-ir:test :mcf-brigadier-frontend:test :mcf-jit-codegen:test :mcf-jit-runtime:test :datapack-turbo-common:test :datapack-turbo:chiseledTest :fabric:chiseledTest
 
-# Build all 8 production Fabric JARs (1.21.1 / .4 / .8 / .11)
+# Build all 8 remapped production Fabric JARs
 ./gradlew :datapack-turbo:chiseledRemapJar :fabric:chiseledRemapJar
 ```
 
@@ -144,7 +182,7 @@ cd mc26
 ./gradlew :mcf-ir:test :mcf-brigadier-frontend:test :mcf-jit-codegen:test :mcf-jit-runtime:test :datapack-turbo-common:test :datapack-turbo:chiseledTest :fabric:chiseledTest :datapack-turbo:chiseledJar :fabric:chiseledJar
 ```
 
-For MC `1.20.1` (JDK 17), check out the [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1) branch. See [docs/ARCHITECTURE.md#automated-verification--building-from-source](docs/ARCHITECTURE.md#automated-verification--building-from-source) for output JAR paths.
+For MC `1.20.1` (JDK 17), check out [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#automated-verification--building-from-source) for output JAR paths.
 
 </details>
 
@@ -152,4 +190,4 @@ For MC `1.20.1` (JDK 17), check out the [`legacy/mc-1.20.1`](https://github.com/
 
 ## License
 
-Released under the [MIT License](LICENSE). Issues, bug reports with reproducible datapacks, and pull requests are welcome!
+Released under the [MIT License](LICENSE). Bug reports (especially with a minimal reproducing datapack) and pull requests are welcome!
