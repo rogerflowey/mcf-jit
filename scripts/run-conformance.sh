@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Automated real-Mixin headless Fabric Dedicated Server conformance E2E runner.
 # Usage: scripts/run-conformance.sh <mc-version>
-#   Supported versions: 1.21.1 | 1.21.4 | 1.21.8 | 1.21.11 | 26.1.2 | 26.3 | 26.4.1
+#   Supported versions: 1.20.4 | 1.21.1 | 1.21.4 | 1.21.8 | 1.21.11 | 26.1.2 | 26.3 | 26.4.1
 
 if [[ $# -lt 1 ]]; then
   echo "Usage: $0 <mc-version> (e.g. 1.21.11 or 26.4.1)" >&2
@@ -15,30 +15,41 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DP_SRC="$ROOT_DIR/conformance/datapack"
 
 case "$MC_VER" in
+  1.20.4)
+    GRADLE_ROOT="$ROOT_DIR"
+    RUN_DIR="$ROOT_DIR/fabric/versions/$MC_VER/run"
+    PACK_META='{"pack":{"pack_format":26,"description":"MCF-JIT Semantic Conformance Suite"}}'
+    REQUIRED_JAVA_MAJOR=21
+    ;;
   1.21.1)
     GRADLE_ROOT="$ROOT_DIR"
     RUN_DIR="$ROOT_DIR/fabric/versions/$MC_VER/run"
     PACK_META='{"pack":{"pack_format":48,"description":"MCF-JIT Semantic Conformance Suite"}}'
+    REQUIRED_JAVA_MAJOR=21
     ;;
   1.21.4)
     GRADLE_ROOT="$ROOT_DIR"
     RUN_DIR="$ROOT_DIR/fabric/versions/$MC_VER/run"
     PACK_META='{"pack":{"pack_format":61,"description":"MCF-JIT Semantic Conformance Suite"}}'
+    REQUIRED_JAVA_MAJOR=21
     ;;
   1.21.8)
     GRADLE_ROOT="$ROOT_DIR"
     RUN_DIR="$ROOT_DIR/fabric/versions/$MC_VER/run"
     PACK_META='{"pack":{"pack_format":81,"description":"MCF-JIT Semantic Conformance Suite"}}'
+    REQUIRED_JAVA_MAJOR=21
     ;;
   1.21.11)
     GRADLE_ROOT="$ROOT_DIR"
     RUN_DIR="$ROOT_DIR/fabric/versions/$MC_VER/run"
     PACK_META='{"pack":{"pack_format":94,"min_format":94,"max_format":94,"description":"MCF-JIT Semantic Conformance Suite"}}'
+    REQUIRED_JAVA_MAJOR=21
     ;;
   26.1.2|26.3|26.4.1)
     GRADLE_ROOT="$ROOT_DIR/mc26"
     RUN_DIR="$ROOT_DIR/mc26/fabric/versions/$MC_VER/run"
     PACK_META='{"pack":{"pack_format":101,"min_format":94,"max_format":999,"description":"MCF-JIT Semantic Conformance Suite"}}'
+    REQUIRED_JAVA_MAJOR=25
     ;;
   *)
     echo "Unsupported MC version: $MC_VER" >&2
@@ -46,10 +57,51 @@ case "$MC_VER" in
     ;;
 esac
 
+if [[ -z "${JAVA_HOME:-}" ]]; then
+  for cand in "${GRADLE_USER_HOME:-$HOME/.gradle}"/jdks/* /usr/lib/jvm/*; do
+    if [[ -x "$cand/bin/java" ]]; then
+      ver=$("$cand/bin/java" -version 2>&1 | head -n1 | sed -nE 's/.*"([0-9]+).*/\1/p')
+      if [[ "$ver" == "$REQUIRED_JAVA_MAJOR" ]]; then
+        export JAVA_HOME="$cand"
+        break
+      fi
+    fi
+  done
+fi
+
 echo "=== Preparing isolated real-Mixin headless conformance server for MC $MC_VER ==="
 rm -rf "$RUN_DIR/world" "$RUN_DIR/conformance-result.json" "$RUN_DIR/logs"
 mkdir -p "$RUN_DIR/world/datapacks/mcfjit_conformance"
 cp -R "$DP_SRC/." "$RUN_DIR/world/datapacks/mcfjit_conformance/"
+if [[ "$MC_VER" == 1.20.* ]]; then
+  # MC 1.20.4 (pack_format 26) uses plural datapack folders and requires JSON array for BlockPredicate "blocks".
+  mv "$RUN_DIR/world/datapacks/mcfjit_conformance/data/conf/function" \
+     "$RUN_DIR/world/datapacks/mcfjit_conformance/data/conf/functions"
+  mv "$RUN_DIR/world/datapacks/mcfjit_conformance/data/conf/predicate" \
+     "$RUN_DIR/world/datapacks/mcfjit_conformance/data/conf/predicates"
+  mv "$RUN_DIR/world/datapacks/mcfjit_conformance/data/conf/tags/function" \
+     "$RUN_DIR/world/datapacks/mcfjit_conformance/data/conf/tags/functions"
+  python3 - "$RUN_DIR/world/datapacks/mcfjit_conformance/data/conf/predicates" <<'PY'
+import glob, json, os, sys
+
+def convert(node):
+    if isinstance(node, list):
+        return [convert(x) for x in node]
+    if isinstance(node, dict):
+        out = {}
+        for k, v in node.items():
+            if k == "blocks" and isinstance(v, str):
+                out[k] = [v]
+            else:
+                out[k] = convert(v)
+        return out
+    return node
+
+for p in glob.glob(os.path.join(sys.argv[1], "*.json")):
+    data = json.load(open(p, "r", encoding="utf-8"))
+    json.dump(convert(data), open(p, "w", encoding="utf-8"), indent=2)
+PY
+fi
 if [[ "$MC_VER" == 26.3* || "$MC_VER" == 26.4* ]]; then
   # MC 26.3+ renamed LootItemCondition discriminator key from "condition" to "type"
   # and replaced minecraft:reference with direct Holder string references.

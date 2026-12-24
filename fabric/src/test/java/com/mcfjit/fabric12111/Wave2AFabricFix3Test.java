@@ -158,8 +158,13 @@ class Wave2AFabricFix3Test {
         ServerFunctionLibrary lib = alloc(ServerFunctionLibrary.class);
         CommandFunction<CommandSourceStack> stubFn = new CommandFunction<>() {
             @Override public net.minecraft.resources.Identifier id() { return mcId; }
+            //? if >=1.20.5 {
             @Override public InstantiatedFunction<CommandSourceStack> instantiate(
                     CompoundTag args, CommandDispatcher<CommandSourceStack> d) { return null; }
+            //? } else {
+            //@Override public InstantiatedFunction<CommandSourceStack> instantiate(
+            //        CompoundTag args, CommandDispatcher<CommandSourceStack> d, CommandSourceStack s) { return null; }
+            //? }
         };
         setField(lib, ServerFunctionLibrary.class, "functions", Map.of(mcId, stubFn));
         setField(lib, ServerFunctionLibrary.class, "tags", Map.of());

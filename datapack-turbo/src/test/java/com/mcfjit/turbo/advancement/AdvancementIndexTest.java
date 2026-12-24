@@ -16,7 +16,7 @@ import net.minecraft.advancements.criterion.DataComponentMatchers;
 import net.minecraft.core.component.predicates.DataComponentPredicates;
 import net.minecraft.core.component.predicates.EnchantmentsPredicate;
 import net.minecraft.core.component.predicates.TrimPredicate;
-//? } else {
+//? } else if >=1.20.5 {
 //import net.minecraft.advancements.criterion.ItemEnchantmentsPredicate;
 //import net.minecraft.advancements.criterion.ItemSubPredicates;
 //import net.minecraft.advancements.criterion.ItemTrimPredicate;
@@ -44,7 +44,9 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.PlayerAdvancements;
+//? if >=1.20.5 {
 import net.minecraft.tags.EnchantmentTags;
+//? }
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.item.Item;
@@ -54,11 +56,18 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.item.crafting.Recipe;
 //? }
 import net.minecraft.world.item.enchantment.Enchantment;
+//? if >=1.20.5 {
 import net.minecraft.world.item.enchantment.LevelBasedValue;
+//? }
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.storage.loot.IntRange;
 import net.minecraft.world.level.storage.loot.LootContext;
+//? if <1.20.5 {
+//import net.minecraft.world.level.storage.loot.LootDataId;
+//import net.minecraft.world.level.storage.loot.LootDataResolver;
+//import net.minecraft.world.level.storage.loot.LootDataType;
+//? }
 import net.minecraft.world.level.storage.loot.predicates.AllOfCondition;
 import net.minecraft.world.level.storage.loot.predicates.ConditionReference;
 import net.minecraft.world.level.storage.loot.predicates.LocationCheck;
@@ -67,9 +76,11 @@ import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import net.minecraft.world.level.storage.loot.predicates.LootItemRandomChanceCondition;
 import net.minecraft.world.level.storage.loot.predicates.MatchTool;
 import net.minecraft.world.level.storage.loot.predicates.ValueCheckCondition;
+//? if >=1.20.5 {
 import net.minecraft.world.level.storage.loot.providers.number.EnchantmentLevelProvider;
-import net.minecraft.world.level.storage.loot.providers.number.ScoreboardValue;
 import net.minecraft.world.level.storage.loot.providers.number.StorageValue;
+//? }
+import net.minecraft.world.level.storage.loot.providers.number.ScoreboardValue;
 import net.minecraft.world.level.storage.loot.providers.number.UniformGenerator;
 import net.minecraft.world.level.storage.loot.providers.score.LootScoreProviderType;
 import net.minecraft.world.level.storage.loot.providers.score.ScoreboardNameProvider;
@@ -102,6 +113,14 @@ class AdvancementIndexTest {
     private static Unsafe UNSAFE;
     private static AdvancementHolder DUMMY_ADV;
 
+    private static net.minecraft.resources.Identifier parseId(String raw) {
+        //? if >=1.21 {
+        return net.minecraft.resources.Identifier.parse(raw);
+        //? } else {
+        //return new net.minecraft.resources.Identifier(raw);
+        //? }
+    }
+
     @BeforeAll
     static void initBootstrap() throws Exception {
         SharedConstants.tryDetectVersion();
@@ -111,8 +130,8 @@ class AdvancementIndexTest {
         UNSAFE = (Unsafe) uf.get(null);
 
         Advancement adv = Advancement.Builder.advancement()
-                .build(net.minecraft.resources.Identifier.parse("test:dummy")).value();
-        DUMMY_ADV = new AdvancementHolder(net.minecraft.resources.Identifier.parse("test:dummy"), adv);
+                .build(parseId("test:dummy")).value();
+        DUMMY_ADV = new AdvancementHolder(parseId("test:dummy"), adv);
     }
 
     private static PlayerAdvancements stubPA() {
@@ -132,8 +151,10 @@ class AdvancementIndexTest {
     private static ItemPredicate itemPred(Optional<HolderSet<Item>> items, MinMaxBounds.Ints count) {
         //? if >=1.21.5 {
         return new ItemPredicate(items, count, DataComponentMatchers.ANY);
-        //? } else {
+        //? } else if >=1.20.5 {
         //return new ItemPredicate(items, count, DataComponentPredicate.EMPTY, Map.of());
+        //? } else {
+        //return new ItemPredicate(Optional.empty(), items, count, MinMaxBounds.Ints.ANY, List.of(), List.of(), Optional.empty(), Optional.empty());
         //? }
     }
 
@@ -228,12 +249,23 @@ class AdvancementIndexTest {
                 .partial(DataComponentPredicates.ARMOR_TRIM, new TrimPredicate(Optional.empty(), Optional.empty()))
                 .build();
         ItemPredicate trimPred = new ItemPredicate(Optional.empty(), MinMaxBounds.Ints.ANY, trimMatchers);
-        //? } else {
+        //? } else if >=1.20.5 {
         //ItemPredicate trimPred = new ItemPredicate(
         //        Optional.empty(),
         //        MinMaxBounds.Ints.ANY,
         //        DataComponentPredicate.EMPTY,
         //        Map.of(ItemSubPredicates.ARMOR_TRIM, new ItemTrimPredicate(Optional.empty(), Optional.empty()))
+        //);
+        //? } else {
+        //ItemPredicate trimPred = new ItemPredicate(
+        //        Optional.empty(),
+        //        Optional.empty(),
+        //        MinMaxBounds.Ints.ANY,
+        //        MinMaxBounds.Ints.ANY,
+        //        List.of(new EnchantmentPredicate(Optional.empty(), MinMaxBounds.Ints.ANY)),
+        //        List.of(),
+        //        Optional.empty(),
+        //        Optional.empty()
         //);
         //? }
         var lTrim = listener(new InventoryChangeTrigger.TriggerInstance(
@@ -326,11 +358,11 @@ class AdvancementIndexTest {
         PlayerAdvancements pa = stubPA();
 
         //? if >=1.21.2 {
-        ResourceKey<Recipe<?>> r1 = ResourceKey.create(Registries.RECIPE, net.minecraft.resources.Identifier.parse("minecraft:torch"));
-        ResourceKey<Recipe<?>> r2 = ResourceKey.create(Registries.RECIPE, net.minecraft.resources.Identifier.parse("minecraft:bread"));
+        ResourceKey<Recipe<?>> r1 = ResourceKey.create(Registries.RECIPE, parseId("minecraft:torch"));
+        ResourceKey<Recipe<?>> r2 = ResourceKey.create(Registries.RECIPE, parseId("minecraft:bread"));
         //? } else {
-        //net.minecraft.resources.Identifier r1 = net.minecraft.resources.Identifier.parse("minecraft:torch");
-        //net.minecraft.resources.Identifier r2 = net.minecraft.resources.Identifier.parse("minecraft:bread");
+        //net.minecraft.resources.Identifier r1 = parseId("minecraft:torch");
+        //net.minecraft.resources.Identifier r2 = parseId("minecraft:bread");
         //? }
 
         var l1 = listener(new RecipeCraftedTrigger.TriggerInstance(Optional.empty(), r1, List.of()), "torch");
@@ -354,8 +386,8 @@ class AdvancementIndexTest {
         PlayerTriggerIndex idx = new PlayerTriggerIndex("location", (pa, advId) -> completed.contains(advId));
         PlayerAdvancements pa = stubPA();
 
-        net.minecraft.resources.Identifier prereqA = net.minecraft.resources.Identifier.parse("test:prereq_a");
-        net.minecraft.resources.Identifier prereqB = net.minecraft.resources.Identifier.parse("test:prereq_b");
+        net.minecraft.resources.Identifier prereqA = parseId("test:prereq_a");
+        net.minecraft.resources.Identifier prereqB = parseId("test:prereq_b");
 
         EntityPredicate epAdv = EntityPredicate.Builder.entity()
                 .subPredicate(PlayerPredicate.Builder.player()
@@ -365,11 +397,17 @@ class AdvancementIndexTest {
                 .build();
         var lAdv = listener(new PlayerTrigger.TriggerInstance(Optional.of(EntityPredicate.wrap(epAdv))), "meta_adv");
 
+        //? if >=1.20.5 {
         ResourceKey<LootItemCondition> refKey = ResourceKey.create(
-                Registries.PREDICATE, net.minecraft.resources.Identifier.parse("vr:setting/biome"));
+                Registries.PREDICATE, parseId("vr:setting/biome"));
         ContextAwarePredicate capRef = ContextAwarePredicate.create(
                 ConditionReference.conditionReference(refKey).build()
         );
+        //? } else {
+        //ContextAwarePredicate capRef = ContextAwarePredicate.create(
+        //        ConditionReference.conditionReference(parseId("vr:setting/biome")).build()
+        //);
+        //? }
         var lRef = listener(new PlayerTrigger.TriggerInstance(Optional.of(capRef)), "ref_gated");
 
         ContextAwarePredicate capVal = ContextAwarePredicate.create(
@@ -580,7 +618,11 @@ class AdvancementIndexTest {
                 Optional.empty(),
                 InventoryChangeTrigger.TriggerInstance.Slots.ANY,
                 List.of(
+                        //? if >=1.20.5 {
                         itemPred(Optional.of(HolderSet.empty()), MinMaxBounds.Ints.ANY),
+                        //? } else {
+                        //itemPred(Optional.of(HolderSet.direct(List.of())), MinMaxBounds.Ints.ANY),
+                        //? }
                         itemPred(Items.EMERALD)
                 )
         ), "empty_holderset_multi");
@@ -627,7 +669,11 @@ class AdvancementIndexTest {
     void testEmptyStackMatchesAirIndexedCriteriaAcrossTriggers() {
         PlayerAdvancements pa = stubPA();
         ItemPredicate airPred = itemPred(Items.AIR);
+        //? if >=1.20.5 {
         assertTrue(airPred.test(ItemStack.EMPTY), "Vanilla ItemPredicate(minecraft:air) matches ItemStack.EMPTY");
+        //? } else {
+        //assertTrue(airPred.matches(ItemStack.EMPTY), "Vanilla ItemPredicate(minecraft:air) matches ItemStack.EMPTY");
+        //? }
 
         EntityEventTriggerIndex<PlayerInteractTrigger.TriggerInstance> interactIdx = new EntityEventTriggerIndex<>(
                 "player_interacted_with_entity",
@@ -754,7 +800,8 @@ class AdvancementIndexTest {
 
     @Test
     void testStorageValueCanonicalizationAndProviderDeterminismGuards() throws Exception {
-        net.minecraft.resources.Identifier storageId = net.minecraft.resources.Identifier.parse("test:my_storage");
+        //? if >=1.20.5 {
+        net.minecraft.resources.Identifier storageId = parseId("test:my_storage");
         NbtPathArgument.NbtPath path1 = NbtPathArgument.NbtPath.of("a.b[0].val");
         NbtPathArgument.NbtPath path2 = NbtPathArgument.NbtPath.of("a.b[0].val");
         assertNotEquals(path1, path2, "Vanilla NbtPath uses reference equality");
@@ -774,6 +821,7 @@ class AdvancementIndexTest {
         assertNotNull(key1);
         assertEquals(key1, key2, "StorageValue keys with identical storage+path string must canonicalize equally");
         assertEquals(key1.hashCode(), key2.hashCode());
+        //? }
 
         ScoreboardNameProvider customModTarget = new ScoreboardNameProvider() {
             @Override
@@ -805,6 +853,7 @@ class AdvancementIndexTest {
         assertFalse(PredicateDeterminism.isDeterministic(modScoreTarget, null));
         assertNull(PredicateDeterminism.canonicalValueCheckKey(modScoreTarget));
 
+        //? if >=1.20.5 {
         ValueCheckCondition vanillaEnchLvl = (ValueCheckCondition) ValueCheckCondition.hasValue(
                 EnchantmentLevelProvider.forEnchantmentLevel(LevelBasedValue.perLevel(2.0f)),
                 IntRange.exact(4)
@@ -820,18 +869,26 @@ class AdvancementIndexTest {
                 IntRange.exact(4)
         ).build();
         assertFalse(PredicateDeterminism.isDeterministic(modEnchLvl, null));
+        //? }
     }
 
     @Test
     void testNestedConditionReferenceCachingAndCyclicRefNonDeterminism() throws Exception {
+        //? if >=1.20.5 {
         ResourceKey<LootItemCondition> keyA = ResourceKey.create(
-                Registries.PREDICATE, net.minecraft.resources.Identifier.parse("test:outer_a"));
+                Registries.PREDICATE, parseId("test:outer_a"));
         ResourceKey<LootItemCondition> keyB = ResourceKey.create(
-                Registries.PREDICATE, net.minecraft.resources.Identifier.parse("test:inner_b"));
+                Registries.PREDICATE, parseId("test:inner_b"));
         ResourceKey<LootItemCondition> keyCycA = ResourceKey.create(
-                Registries.PREDICATE, net.minecraft.resources.Identifier.parse("test:cyc_a"));
+                Registries.PREDICATE, parseId("test:cyc_a"));
         ResourceKey<LootItemCondition> keyCycB = ResourceKey.create(
-                Registries.PREDICATE, net.minecraft.resources.Identifier.parse("test:cyc_b"));
+                Registries.PREDICATE, parseId("test:cyc_b"));
+        //? } else {
+        //net.minecraft.resources.Identifier keyA = parseId("test:outer_a");
+        //net.minecraft.resources.Identifier keyB = parseId("test:inner_b");
+        //net.minecraft.resources.Identifier keyCycA = parseId("test:cyc_a");
+        //net.minecraft.resources.Identifier keyCycB = parseId("test:cyc_b");
+        //? }
 
         ConditionReference refA = (ConditionReference) ConditionReference.conditionReference(keyA).build();
         ConditionReference refB = (ConditionReference) ConditionReference.conditionReference(keyB).build();
@@ -839,6 +896,7 @@ class AdvancementIndexTest {
         ConditionReference refCycB = (ConditionReference) ConditionReference.conditionReference(keyCycB).build();
 
         LootItemCondition leafB = net.minecraft.world.level.storage.loot.predicates.WeatherCheck.weather().build();
+        //? if >=1.21.2 {
         Map<ResourceKey<LootItemCondition>, Holder.Reference<LootItemCondition>> table = new HashMap<>();
         Method bindValue = Holder.Reference.class.getDeclaredMethod("bindValue", Object.class);
         bindValue.setAccessible(true);
@@ -864,23 +922,65 @@ class AdvancementIndexTest {
                 return Optional.empty();
             }
 
-            //? if >=1.21.2 {
             @Override
             @SuppressWarnings("unchecked")
             public <T> Optional<Holder.Reference<T>> get(ResourceKey<T> key) {
                 return Optional.ofNullable((Holder.Reference<T>) table.get(key));
             }
-            //? } else {
-            //@Override
-            //@SuppressWarnings("unchecked")
-            //public <T> Optional<Holder.Reference<T>> get(
-            //        ResourceKey<? extends net.minecraft.core.Registry<? extends T>> registryKey,
-            //        ResourceKey<T> key
-            //) {
-            //    return Optional.ofNullable((Holder.Reference<T>) table.get(key));
-            //}
-            //? }
         };
+        //? } else if >=1.20.5 {
+        //Map<ResourceKey<LootItemCondition>, Holder.Reference<LootItemCondition>> table = new HashMap<>();
+        //Method bindValue = Holder.Reference.class.getDeclaredMethod("bindValue", Object.class);
+        //bindValue.setAccessible(true);
+        //
+        //Holder.Reference<LootItemCondition> hA = Holder.Reference.createStandAlone(null, keyA);
+        //Holder.Reference<LootItemCondition> hB = Holder.Reference.createStandAlone(null, keyB);
+        //Holder.Reference<LootItemCondition> hCycA = Holder.Reference.createStandAlone(null, keyCycA);
+        //Holder.Reference<LootItemCondition> hCycB = Holder.Reference.createStandAlone(null, keyCycB);
+        //bindValue.invoke(hB, leafB);
+        //bindValue.invoke(hA, AllOfCondition.allOf(List.of(refB)));
+        //bindValue.invoke(hCycA, AllOfCondition.allOf(List.of(refCycB)));
+        //bindValue.invoke(hCycB, AllOfCondition.allOf(List.of(refCycA)));
+        //table.put(keyA, hA);
+        //table.put(keyB, hB);
+        //table.put(keyCycA, hCycA);
+        //table.put(keyCycB, hCycB);
+        //
+        //HolderGetter.Provider resolver = new HolderGetter.Provider() {
+        //    @Override
+        //    public <T> Optional<HolderGetter<T>> lookup(
+        //            ResourceKey<? extends net.minecraft.core.Registry<? extends T>> key
+        //    ) {
+        //        return Optional.empty();
+        //    }
+        //
+        //    @Override
+        //    @SuppressWarnings("unchecked")
+        //    public <T> Optional<Holder.Reference<T>> get(
+        //            ResourceKey<? extends net.minecraft.core.Registry<? extends T>> registryKey,
+        //            ResourceKey<T> key
+        //    ) {
+        //        return Optional.ofNullable((Holder.Reference<T>) table.get(key));
+        //    }
+        //};
+        //? } else {
+        //Map<net.minecraft.resources.Identifier, LootItemCondition> table = new HashMap<>();
+        //table.put(keyB, leafB);
+        //table.put(keyA, AllOfCondition.allOf(List.of(refB)));
+        //table.put(keyCycA, AllOfCondition.allOf(List.of(refCycB)));
+        //table.put(keyCycB, AllOfCondition.allOf(List.of(refCycA)));
+        //
+        //LootDataResolver resolver = new LootDataResolver() {
+        //    @Override
+        //    @SuppressWarnings("unchecked")
+        //    public <T> T getElement(LootDataId<T> id) {
+        //        if (id.type() == LootDataType.PREDICATE) {
+        //            return (T) table.get(id.location());
+        //        }
+        //        return null;
+        //    }
+        //};
+        //? }
 
         assertTrue(PredicateDeterminism.isDeterministic(refA, resolver));
         assertFalse(PredicateDeterminism.isDeterministic(refCycA, resolver),
@@ -925,19 +1025,29 @@ class AdvancementIndexTest {
         InventoryChangeTriggerIndex idx = new InventoryChangeTriggerIndex("inv_static_unbound");
         PlayerAdvancements pa = stubPA();
 
+        //? if >=1.21.5 {
         HolderSet.Named<Enchantment> unboundEnchTag = HolderSet.emptyNamed(null, EnchantmentTags.TREASURE);
         EnchantmentPredicate epUnbound = new EnchantmentPredicate(Optional.of(unboundEnchTag), MinMaxBounds.Ints.ANY);
-        //? if >=1.21.5 {
         DataComponentMatchers enchMatchers = DataComponentMatchers.Builder.components()
                 .partial(DataComponentPredicates.ENCHANTMENTS, EnchantmentsPredicate.enchantments(List.of(epUnbound)))
                 .build();
         ItemPredicate enchItemPred = new ItemPredicate(Optional.empty(), MinMaxBounds.Ints.ANY, enchMatchers);
-        //? } else {
+        //? } else if >=1.20.5 {
+        //HolderSet.Named<Enchantment> unboundEnchTag = HolderSet.emptyNamed(null, EnchantmentTags.TREASURE);
+        //EnchantmentPredicate epUnbound = new EnchantmentPredicate(Optional.of(unboundEnchTag), MinMaxBounds.Ints.ANY);
         //ItemPredicate enchItemPred = new ItemPredicate(
         //        Optional.empty(),
         //        MinMaxBounds.Ints.ANY,
         //        DataComponentPredicate.EMPTY,
         //        Map.of(ItemSubPredicates.ENCHANTMENTS, ItemEnchantmentsPredicate.enchantments(List.of(epUnbound)))
+        //);
+        //? } else {
+        //Holder.Reference<Enchantment> unboundEnchRef = Holder.Reference.createStandAlone(
+        //        null, ResourceKey.create(Registries.ENCHANTMENT, parseId("minecraft:sharpness")));
+        //EnchantmentPredicate epUnbound = new EnchantmentPredicate(Optional.of(unboundEnchRef), MinMaxBounds.Ints.ANY);
+        //ItemPredicate enchItemPred = new ItemPredicate(
+        //        Optional.empty(), Optional.empty(), MinMaxBounds.Ints.ANY, MinMaxBounds.Ints.ANY,
+        //        List.of(epUnbound), List.of(), Optional.empty(), Optional.empty()
         //);
         //? }
         var lUnboundEnch = listener(new InventoryChangeTrigger.TriggerInstance(
@@ -960,11 +1070,19 @@ class AdvancementIndexTest {
                 ).build())
                 .build();
         EntityPredicate epWithUnboundEquip = EntityPredicate.Builder.entity()
+                //? if >=1.20.5 {
                 .equipment(new EntityEquipmentPredicate(
                         Optional.of(unboundHeadPred),
                         Optional.empty(), Optional.empty(), Optional.empty(),
                         Optional.empty(), Optional.empty(), Optional.empty()
                 ))
+                //? } else {
+                //.equipment(new EntityEquipmentPredicate(
+                //        Optional.of(unboundHeadPred),
+                //        Optional.empty(), Optional.empty(), Optional.empty(),
+                //        Optional.empty(), Optional.empty()
+                //))
+                //? }
                 .build();
         var lUnboundEquip = listener(new InventoryChangeTrigger.TriggerInstance(
                 Optional.of(EntityPredicate.wrap(epWithUnboundEquip)),
@@ -1000,16 +1118,30 @@ class AdvancementIndexTest {
 
         //? if >=1.21.6 {
         assertFalse(plugin.isPre1216(), "MC >=1.21.6 has ValueOutput and must disable pre-1.21.6 mixins");
-        assertEquals(List.of("MixinPlayerValueOutputFilterGuard"), plugin.getMixins());
+        assertEquals(List.of(
+                "MixinPlayerValueOutputFilterGuard",
+                "AccessorEntityCustomData",
+                "AccessorEnchantmentsPredicate",
+                "AccessorCustomDataTag"), plugin.getMixins());
         assertFalse(plugin.shouldApplyMixin(
                 "net.minecraft.world.entity.player.Player",
                 "com.mcfjit.turbo.mixin.MixinPlayerFilterGuard"));
         assertTrue(plugin.shouldApplyMixin(
                 "net.minecraft.world.entity.player.Player",
                 "com.mcfjit.turbo.mixin.MixinPlayerValueOutputFilterGuard"));
+        //? } else if >=1.20.5 {
+        //assertTrue(plugin.isPre1216(), "MC <1.21.6 lacks ValueOutput and must enable MixinPlayerFilterGuard");
+        //assertEquals(List.of(
+        //        "MixinPlayerFilterGuard",
+        //        "AccessorMarkerData",
+        //        "AccessorEnchantmentsPredicate",
+        //        "AccessorCustomDataTag"), plugin.getMixins());
+        //assertTrue(plugin.shouldApplyMixin(
+        //        "net.minecraft.world.entity.player.Player",
+        //        "com.mcfjit.turbo.mixin.MixinPlayerFilterGuard"));
         //? } else {
         //assertTrue(plugin.isPre1216(), "MC <1.21.6 lacks ValueOutput and must enable MixinPlayerFilterGuard");
-        //assertEquals(List.of("MixinPlayerFilterGuard"), plugin.getMixins());
+        //assertEquals(List.of("MixinPlayerFilterGuard", "AccessorMarkerData"), plugin.getMixins());
         //assertTrue(plugin.shouldApplyMixin(
         //        "net.minecraft.world.entity.player.Player",
         //        "com.mcfjit.turbo.mixin.MixinPlayerFilterGuard"));
@@ -1053,15 +1185,20 @@ class AdvancementIndexTest {
             Set<net.minecraft.resources.Identifier> s = completedByPlayer.get(pa);
             return s != null && s.contains(advId);
         });
-        net.minecraft.resources.Identifier prereq = net.minecraft.resources.Identifier.parse("test:prereq_200p");
+        net.minecraft.resources.Identifier prereq = parseId("test:prereq_200p");
         var lParked = listener(new PlayerTrigger.TriggerInstance(Optional.of(EntityPredicate.wrap(
                 EntityPredicate.Builder.entity()
                         .subPredicate(PlayerPredicate.Builder.player().checkAdvancementDone(prereq, true).build())
                         .build()))), "parked_200");
+        //? if >=1.20.5 {
         ResourceKey<LootItemCondition> refKey = ResourceKey.create(
-                Registries.PREDICATE, net.minecraft.resources.Identifier.parse("test:gate_200"));
+                Registries.PREDICATE, parseId("test:gate_200"));
         var lGated = listener(new PlayerTrigger.TriggerInstance(Optional.of(
                 ContextAwarePredicate.create(ConditionReference.conditionReference(refKey).build()))), "gated_200");
+        //? } else {
+        //var lGated = listener(new PlayerTrigger.TriggerInstance(Optional.of(
+        //        ContextAwarePredicate.create(ConditionReference.conditionReference(parseId("test:gate_200")).build()))), "gated_200");
+        //? }
         var lNether = listener(new PlayerTrigger.TriggerInstance(Optional.of(EntityPredicate.wrap(
                 EntityPredicate.Builder.entity().located(LocationPredicate.Builder.inDimension(Level.NETHER)).build()))), "nether_200");
 
@@ -1104,9 +1241,9 @@ class AdvancementIndexTest {
 
         RecipeCraftedTriggerIndex recipeIdx = new RecipeCraftedTriggerIndex("recipe_200p");
         //? if >=1.21.2 {
-        ResourceKey<Recipe<?>> rTorch = ResourceKey.create(Registries.RECIPE, net.minecraft.resources.Identifier.parse("minecraft:torch"));
+        ResourceKey<Recipe<?>> rTorch = ResourceKey.create(Registries.RECIPE, parseId("minecraft:torch"));
         //? } else {
-        //net.minecraft.resources.Identifier rTorch = net.minecraft.resources.Identifier.parse("minecraft:torch");
+        //net.minecraft.resources.Identifier rTorch = parseId("minecraft:torch");
         //? }
         var lTorch = listener(new RecipeCraftedTrigger.TriggerInstance(Optional.empty(), rTorch, List.of()), "torch_200");
 
@@ -1155,8 +1292,8 @@ class AdvancementIndexTest {
 
         // Per-player isolation: different AdvancementHolder instances with same ID must NOT alias!
         Advancement reloadedAdv = Advancement.Builder.advancement()
-                .build(net.minecraft.resources.Identifier.parse("test:dummy")).value();
-        AdvancementHolder reloadedHolder = new AdvancementHolder(net.minecraft.resources.Identifier.parse("test:dummy"), reloadedAdv);
+                .build(parseId("test:dummy")).value();
+        AdvancementHolder reloadedHolder = new AdvancementHolder(parseId("test:dummy"), reloadedAdv);
         assertEquals(DUMMY_ADV, reloadedHolder);
         assertNotSame(DUMMY_ADV, reloadedHolder);
         var lReloadedApple = new CriterionTrigger.Listener<>(lApple.trigger(), reloadedHolder, "apple_200");

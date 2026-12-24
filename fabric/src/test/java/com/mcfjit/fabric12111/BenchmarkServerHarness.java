@@ -377,7 +377,7 @@ final class BenchmarkServerHarness {
     private void resolveTickFunction(MinecraftServer server, WorkloadSpec wl) {
         this.cachedGameLoopSender = server.getFunctions().getGameLoopSender();
         this.cachedTickFn = server.getFunctions()
-                .get(net.minecraft.resources.Identifier.parse(wl.tickFn()))
+                .get(McIds.parse(wl.tickFn()))
                 .orElseThrow(() -> new IllegalStateException("Missing eval function: " + wl.tickFn()));
     }
 

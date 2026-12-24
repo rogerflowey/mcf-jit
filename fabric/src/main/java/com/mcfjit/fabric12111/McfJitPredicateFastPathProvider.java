@@ -27,6 +27,10 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.storage.loot.LootContext;
+//? if <1.20.5 {
+//import net.minecraft.world.level.storage.loot.LootDataResolver;
+//import net.minecraft.world.level.storage.loot.LootDataType;
+//? }
 import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import net.minecraft.world.phys.Vec3;
@@ -384,7 +388,11 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
                 return;
             }
 
+            //? if >=1.20.5 {
             HolderGetter.Provider resolverProvider = context.getResolver();
+            //? } else {
+            //LootDataResolver resolverProvider = context.getResolver();
+            //? }
             ServerJitManager mgr = owner != null
                     ? owner
                     : (level != null ? ServerJitManager.get(level.getServer()) : null);
@@ -525,7 +533,7 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     @Nullable
     static JsonElement encodeConditionToJsonElement(LootItemCondition condition, DynamicOps<JsonElement> ops) {
         try {
-            DataResult<JsonElement> res = LootItemCondition.DIRECT_CODEC.encodeStart(ops, condition);
+            DataResult<JsonElement> res = PredicateRuntimeBridge.conditionCodec().encodeStart(ops, condition);
             return res.result().orElse(null);
         } catch (RuntimeException ex) {
             return null;
@@ -543,7 +551,11 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     private static JsonPredicateLowerer.ResolvedPredicate resolveRefPredicate(
             ResourceId predId,
             @Nullable ServerJitManager mgr,
+            //? if >=1.20.5 {
             @Nullable HolderGetter.Provider resolverProvider,
+            //? } else {
+            //@Nullable LootDataResolver resolverProvider,
+            //? }
             DynamicOps<JsonElement> ops
     ) {
         if (mgr != null) {
@@ -554,14 +566,20 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         try {
             var mcId = McIds.tryBuild(predId.namespace(), predId.path());
             if (mcId == null) return null;
-            ResourceKey<LootItemCondition> key = ResourceKey.create(Registries.PREDICATE, mcId);
             //? if >=1.21.2 {
+            ResourceKey<LootItemCondition> key = ResourceKey.create(Registries.PREDICATE, mcId);
             Optional<Holder.Reference<LootItemCondition>> opt = resolverProvider.get(key);
-            //? } else {
-            //Optional<Holder.Reference<LootItemCondition>> opt = resolverProvider.get(Registries.PREDICATE, key);
-            //? }
             if (opt.isEmpty()) return null;
             LootItemCondition cond = opt.get().value();
+            //? } else if >=1.20.5 {
+            //ResourceKey<LootItemCondition> key = ResourceKey.create(Registries.PREDICATE, mcId);
+            //Optional<Holder.Reference<LootItemCondition>> opt = resolverProvider.get(Registries.PREDICATE, key);
+            //if (opt.isEmpty()) return null;
+            //LootItemCondition cond = opt.get().value();
+            //? } else {
+            //LootItemCondition cond = resolverProvider.getElement(LootDataType.PREDICATE, mcId);
+            //if (cond == null) return null;
+            //? }
             JsonElement json = encodeConditionToJsonElement(cond, ops);
             return json != null ? JsonPredicateLowerer.ResolvedPredicate.of(json, cond) : null;
         } catch (RuntimeException ex) {

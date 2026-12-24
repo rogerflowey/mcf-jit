@@ -58,6 +58,7 @@ public final class ScoreSlotTable<SB, H, O, S> {
 
     private final long[] slotGen = new long[CAPACITY];
     private final long[] absentSlotEpoch = new long[CAPACITY];
+    private final int[] slotHash = new int[CAPACITY];
     private final String[] holderStrs = new String[CAPACITY];
     private final String[] objStrs = new String[CAPACITY];
     private final Object[] holders = new Object[CAPACITY];
@@ -67,9 +68,16 @@ public final class ScoreSlotTable<SB, H, O, S> {
     private final boolean[] readOnly = new boolean[CAPACITY];
 
     private final long[] objSlotGen = new long[OBJECTIVE_CAPACITY];
+    private final int[] objSlotHash = new int[OBJECTIVE_CAPACITY];
     private final String[] objCacheNames = new String[OBJECTIVE_CAPACITY];
     private final Object[] objCacheVals = new Object[OBJECTIVE_CAPACITY];
     private final byte[] objCacheFlags = new byte[OBJECTIVE_CAPACITY];
+
+    private String lastObjName;
+    private int lastObjIdx = -1;
+    private String lastPairHolder;
+    private String lastPairObj;
+    private int lastPairIdx = -1;
 
     public ScoreSlotTable() {
         this(new AtomicLong(1L));
@@ -128,6 +136,11 @@ public final class ScoreSlotTable<SB, H, O, S> {
         Arrays.fill(slotGen, Long.MIN_VALUE);
         Arrays.fill(absentSlotEpoch, 0L);
         Arrays.fill(objSlotGen, Long.MIN_VALUE);
+        this.lastObjName = null;
+        this.lastObjIdx = -1;
+        this.lastPairHolder = null;
+        this.lastPairObj = null;
+        this.lastPairIdx = -1;
         this.genBumpsSinceScrub = 0;
         this.lastSb = null;
         this.lastGen = Long.MIN_VALUE;
@@ -153,7 +166,8 @@ public final class ScoreSlotTable<SB, H, O, S> {
     /** Caches a non-null objective at the current generation, preserving valid metadata if identical. */
     public void putObjective(String objName, O obj) {
         if (obj != null) {
-            int target = findObjectiveInsertSlot(objName);
+            int rawHash = objName.hashCode();
+            int target = findObjectiveInsertSlot(objName, rawHash);
             String prevName = objCacheNames[target];
             boolean preserveMeta = objSlotGen[target] == this.lastGen
                     && objCacheVals[target] == obj
@@ -161,10 +175,13 @@ public final class ScoreSlotTable<SB, H, O, S> {
                     && (objCacheFlags[target] & OBJ_FLAG_META_VALID) != 0;
             objCacheNames[target] = objName;
             objCacheVals[target] = obj;
+            objSlotHash[target] = rawHash;
             if (!preserveMeta) {
                 objCacheFlags[target] = 0;
             }
             objSlotGen[target] = this.lastGen;
+            this.lastObjName = objName;
+            this.lastObjIdx = target;
         }
     }
 
@@ -174,14 +191,18 @@ public final class ScoreSlotTable<SB, H, O, S> {
      */
     public int putObjective(String objName, O obj, boolean isTracked, boolean isReadOnly) {
         if (obj == null) return -1;
-        int target = findObjectiveInsertSlot(objName);
+        int rawHash = objName.hashCode();
+        int target = findObjectiveInsertSlot(objName, rawHash);
         objCacheNames[target] = objName;
         objCacheVals[target] = obj;
+        objSlotHash[target] = rawHash;
         byte flags = OBJ_FLAG_META_VALID;
         if (isTracked) flags |= OBJ_FLAG_TRACKED;
         if (isReadOnly) flags |= OBJ_FLAG_READ_ONLY;
         objCacheFlags[target] = flags;
         objSlotGen[target] = this.lastGen;
+        this.lastObjName = objName;
+        this.lastObjIdx = target;
         return target;
     }
 
@@ -191,15 +212,23 @@ public final class ScoreSlotTable<SB, H, O, S> {
      */
     public void putAbsentObjective(String objName) {
         if (objName == null) return;
-        int target = findObjectiveInsertSlot(objName);
+        int rawHash = objName.hashCode();
+        int target = findObjectiveInsertSlot(objName, rawHash);
         objCacheNames[target] = objName;
         objCacheVals[target] = null;
+        objSlotHash[target] = rawHash;
         objCacheFlags[target] = OBJ_FLAG_ABSENT;
         objSlotGen[target] = this.lastGen;
+        this.lastObjName = objName;
+        this.lastObjIdx = target;
     }
 
     private int findObjectiveInsertSlot(String objName) {
-        int base = mix(objName.hashCode());
+        return findObjectiveInsertSlot(objName, objName.hashCode());
+    }
+
+    private int findObjectiveInsertSlot(String objName, int rawHash) {
+        int base = mix(rawHash);
         long curGen = this.lastGen;
         int firstEmpty = -1;
         for (int p = 0; p < OBJ_MAX_PROBE; p++) {
@@ -209,7 +238,7 @@ public final class ScoreSlotTable<SB, H, O, S> {
                 continue;
             }
             String k = objCacheNames[idx];
-            if (k == objName || k.equals(objName)) {
+            if (k == objName || (objSlotHash[idx] == rawHash && k.equals(objName))) {
                 return idx;
             }
         }
@@ -231,18 +260,29 @@ public final class ScoreSlotTable<SB, H, O, S> {
      * current {@code objectiveGeneration}, or {@code -1} on cache miss.
      */
     public int findObjectiveSlotOrAbsent(String objName) {
-        int base = mix(objName.hashCode());
         long curGen = this.lastGen;
+        int mru = this.lastObjIdx;
+        if (mru >= 0 && this.lastObjName == objName && objSlotGen[mru] == curGen) {
+            byte flags = objCacheFlags[mru];
+            if ((flags & OBJ_FLAG_ABSENT) != 0) return OBJ_ABSENT;
+            if ((flags & OBJ_FLAG_META_VALID) != 0 && objCacheVals[mru] != null) return mru;
+        }
+        int rawHash = objName.hashCode();
+        int base = mix(rawHash);
         for (int p = 0; p < OBJ_MAX_PROBE; p++) {
             int idx = (base + p) & OBJ_MASK;
             if (objSlotGen[idx] != curGen) continue;
             String k = objCacheNames[idx];
-            if (k != null && (k == objName || k.equals(objName))) {
+            if (k != null && (k == objName || (objSlotHash[idx] == rawHash && k.equals(objName)))) {
                 byte flags = objCacheFlags[idx];
                 if ((flags & OBJ_FLAG_ABSENT) != 0) {
+                    this.lastObjName = objName;
+                    this.lastObjIdx = idx;
                     return OBJ_ABSENT;
                 }
                 if ((flags & OBJ_FLAG_META_VALID) != 0 && objCacheVals[idx] != null) {
+                    this.lastObjName = objName;
+                    this.lastObjIdx = idx;
                     return idx;
                 }
                 return -1;
@@ -302,8 +342,16 @@ public final class ScoreSlotTable<SB, H, O, S> {
      * {@link #invalidateSlotAt(int)} never break linear probe chains.
      */
     public int findSlot(String holder, String obj) {
-        int base = mix(holder.hashCode() * 31 + obj.hashCode());
         long curGen = this.lastGen;
+        int mru = this.lastPairIdx;
+        if (mru >= 0 && this.lastPairHolder == holder && this.lastPairObj == obj && slotGen[mru] == curGen) {
+            Object sc = scores[mru];
+            if (sc != null && sc != ABSENT_SCORE_SENTINEL) {
+                return mru;
+            }
+        }
+        int rawHash = holder.hashCode() * 31 + obj.hashCode();
+        int base = mix(rawHash);
         for (int p = 0; p < MAX_PROBE; p++) {
             int idx = (base + p) & MASK;
             Object sc = scores[idx];
@@ -312,7 +360,11 @@ public final class ScoreSlotTable<SB, H, O, S> {
             }
             String hs = holderStrs[idx];
             String os = objStrs[idx];
-            if ((hs == holder || hs.equals(holder)) && (os == obj || os.equals(obj))) {
+            if ((hs == holder && os == obj)
+                    || (slotHash[idx] == rawHash && (hs == holder || hs.equals(holder)) && (os == obj || os.equals(obj)))) {
+                this.lastPairHolder = holder;
+                this.lastPairObj = obj;
+                this.lastPairIdx = idx;
                 return idx;
             }
         }
@@ -325,8 +377,19 @@ public final class ScoreSlotTable<SB, H, O, S> {
      * absent at {@code nonUuidInsertEpoch}, or {@code -1} on cache miss.
      */
     public int findSlotWithAbsent(String holder, String obj, long nonUuidInsertEpoch) {
-        int base = mix(holder.hashCode() * 31 + obj.hashCode());
         long curGen = this.lastGen;
+        int mru = this.lastPairIdx;
+        if (mru >= 0 && this.lastPairHolder == holder && this.lastPairObj == obj && slotGen[mru] == curGen) {
+            Object sc = scores[mru];
+            if (sc != null) {
+                if (sc == ABSENT_SCORE_SENTINEL) {
+                    return absentSlotEpoch[mru] == nonUuidInsertEpoch ? SLOT_ABSENT : -1;
+                }
+                return mru;
+            }
+        }
+        int rawHash = holder.hashCode() * 31 + obj.hashCode();
+        int base = mix(rawHash);
         for (int p = 0; p < MAX_PROBE; p++) {
             int idx = (base + p) & MASK;
             Object sc = scores[idx];
@@ -335,7 +398,11 @@ public final class ScoreSlotTable<SB, H, O, S> {
             }
             String hs = holderStrs[idx];
             String os = objStrs[idx];
-            if ((hs == holder || hs.equals(holder)) && (os == obj || os.equals(obj))) {
+            if ((hs == holder && os == obj)
+                    || (slotHash[idx] == rawHash && (hs == holder || hs.equals(holder)) && (os == obj || os.equals(obj)))) {
+                this.lastPairHolder = holder;
+                this.lastPairObj = obj;
+                this.lastPairIdx = idx;
                 if (sc == ABSENT_SCORE_SENTINEL) {
                     return absentSlotEpoch[idx] == nonUuidInsertEpoch ? SLOT_ABSENT : -1;
                 }
@@ -351,7 +418,8 @@ public final class ScoreSlotTable<SB, H, O, S> {
      * {@code Scoreboard.playerScores}.
      */
     public void putAbsent(String holderStr, String objStr, long nonUuidInsertEpoch) {
-        int base = mix(holderStr.hashCode() * 31 + objStr.hashCode());
+        int rawHash = holderStr.hashCode() * 31 + objStr.hashCode();
+        int base = mix(rawHash);
         int firstEmpty = -1;
         int firstAbsent = -1;
         int target = -1;
@@ -365,7 +433,8 @@ public final class ScoreSlotTable<SB, H, O, S> {
             }
             String hs = holderStrs[idx];
             String os = objStrs[idx];
-            if ((hs == holderStr || hs.equals(holderStr)) && (os == objStr || os.equals(objStr))) {
+            if ((hs == holderStr && os == objStr)
+                    || (slotHash[idx] == rawHash && (hs == holderStr || hs.equals(holderStr)) && (os == objStr || os.equals(objStr)))) {
                 target = idx;
                 break;
             }
@@ -380,6 +449,7 @@ public final class ScoreSlotTable<SB, H, O, S> {
         if (target < 0) {
             target = firstEmpty >= 0 ? firstEmpty : (firstAbsent >= 0 ? firstAbsent : (base & MASK));
         }
+        slotHash[target] = rawHash;
         holderStrs[target] = holderStr;
         objStrs[target] = objStr;
         holders[target] = null;
@@ -389,6 +459,9 @@ public final class ScoreSlotTable<SB, H, O, S> {
         readOnly[target] = false;
         slotGen[target] = curGen;
         absentSlotEpoch[target] = nonUuidInsertEpoch;
+        this.lastPairHolder = holderStr;
+        this.lastPairObj = objStr;
+        this.lastPairIdx = target;
     }
 
     /**
@@ -398,6 +471,7 @@ public final class ScoreSlotTable<SB, H, O, S> {
     public void invalidateSlotAt(int idx) {
         slotGen[idx] = Long.MIN_VALUE;
         absentSlotEpoch[idx] = 0L;
+        slotHash[idx] = 0;
         holderStrs[idx] = null;
         objStrs[idx] = null;
         holders[idx] = null;
@@ -405,6 +479,11 @@ public final class ScoreSlotTable<SB, H, O, S> {
         scores[idx] = null;
         tracked[idx] = false;
         readOnly[idx] = false;
+        if (this.lastPairIdx == idx) {
+            this.lastPairHolder = null;
+            this.lastPairObj = null;
+            this.lastPairIdx = -1;
+        }
     }
 
     /** Inserts or updates a score slot tagged with the current generation without creating duplicates. */
@@ -417,7 +496,8 @@ public final class ScoreSlotTable<SB, H, O, S> {
             boolean isTracked,
             boolean isReadOnly
     ) {
-        int base = mix(holderStr.hashCode() * 31 + objStr.hashCode());
+        int rawHash = holderStr.hashCode() * 31 + objStr.hashCode();
+        int base = mix(rawHash);
         int firstEmpty = -1;
         int firstAbsent = -1;
         int target = -1;
@@ -431,7 +511,8 @@ public final class ScoreSlotTable<SB, H, O, S> {
             }
             String hs = holderStrs[idx];
             String os = objStrs[idx];
-            if ((hs == holderStr || hs.equals(holderStr)) && (os == objStr || os.equals(objStr))) {
+            if ((hs == holderStr && os == objStr)
+                    || (slotHash[idx] == rawHash && (hs == holderStr || hs.equals(holderStr)) && (os == objStr || os.equals(objStr)))) {
                 target = idx;
                 break;
             }
@@ -444,6 +525,7 @@ public final class ScoreSlotTable<SB, H, O, S> {
         if (target < 0) {
             target = firstEmpty >= 0 ? firstEmpty : (firstAbsent >= 0 ? firstAbsent : (base & MASK));
         }
+        slotHash[target] = rawHash;
         holderStrs[target] = holderStr;
         objStrs[target] = objStr;
         holders[target] = holder;
@@ -453,6 +535,9 @@ public final class ScoreSlotTable<SB, H, O, S> {
         readOnly[target] = isReadOnly;
         slotGen[target] = curGen;
         absentSlotEpoch[target] = 0L;
+        this.lastPairHolder = holderStr;
+        this.lastPairObj = objStr;
+        this.lastPairIdx = target;
     }
 
     @SuppressWarnings("unchecked")

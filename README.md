@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/rogerflowey/mcf-jit/actions/workflows/ci.yml/badge.svg)](https://github.com/rogerflowey/mcf-jit/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/rogerflowey/mcf-jit?include_prereleases&style=flat&color=2ea043)](https://github.com/rogerflowey/mcf-jit/releases)
-[![Minecraft](https://img.shields.io/badge/Minecraft-1.21.1%E2%80%931.21.11%20%7C%2026.1.2%E2%80%9326.4.1-blue?style=flat)](docs/ARCHITECTURE.md#supported-version-matrix--module-breakdown)
+[![Minecraft](https://img.shields.io/badge/Minecraft-1.20.4%20%7C%201.21.1%E2%80%931.21.11%20%7C%2026.1.2%E2%80%9326.4.1-blue?style=flat)](docs/ARCHITECTURE.md#supported-version-matrix--module-breakdown)
 [![Fabric](https://img.shields.io/badge/Loader-Fabric-dbd0b4?style=flat)](https://fabricmc.net/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat)](LICENSE)
 
@@ -22,7 +22,7 @@ Heavy datapacks — large RPG/CTM adventure maps, Animated Java rigs, massive ad
 
 **MCF-JIT & Datapack Turbo** targets that exact bottleneck for Fabric servers and singleplayer worlds:
 
-- **Real Speedups, Dramatically Less GC** — **5×–27× faster** on heavy `.mcfunction` workloads, **36×–250× faster** on advancement triggers, **~100× less server-thread heap allocation**, and **16%–30% lower whole-server MSPT** on real multiplayer maps.
+- **Real Speedups, Dramatically Less GC** — **5×–23× faster** on heavy `.mcfunction` workloads (**12.1×** geomean across 5 real packs), **36×–250× faster** on advancement triggers, **~134× less server-thread heap allocation**, and **1.3×–2.1× faster pure datapack CPU** (up to **-35% whole-server MSPT**) on live multiplayer RPG/CTM maps.
 - **100% Bit-Exact Vanilla Parity** — Verified across 40,000+ real-world functions, differential fuzzing, and live multiplayer sessions, with safe `/reload` and transparent Vanilla fallback for modded commands.
 - **Server-Side Only & Drop-In Safe** — Vanilla clients connect with zero client mods required. **Zero `@Overwrite` and zero `@Redirect` Mixins** across all active versions; stacks super-additively with **Lithium + Moonrise + FerriteCore + Krypton**.
 - **Self-Verifiable** — Ships built-in `/mcfjit audit` and `/dpturbo audit` commands, plus a one-command harness to diff-test **any** datapack against pure Vanilla.
@@ -44,7 +44,7 @@ Heavy datapacks — large RPG/CTM adventure maps, Animated Java rigs, massive ad
 
 | Minecraft Versions | Java | Loader & Dependencies | Branch / Release Line |
 |---|:---:|---|---|
-| **`1.21.1`**, **`1.21.4`**, **`1.21.8`**, **`1.21.11`** | **Java 21+** | Fabric Loader `>=0.18.0` + Fabric API | `main` (`v0.5.x`) |
+| **`1.20.4`**, **`1.21.1`**, **`1.21.4`**, **`1.21.8`**, **`1.21.11`** | **Java 21+** | Fabric Loader `>=0.18.0` + Fabric API | `main` (`v0.5.x`) |
 | **`26.1.2`**, **`26.3`**, **`26.4.1`** | **Java 25+** | Fabric Loader `>=0.19.0` + Fabric API | `main` (`v0.5.x`) |
 | **`1.20.1`** *(legacy)* | **Java 17+** | Fabric Loader `>=0.18.0` + Fabric API | [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1) (`v0.3.0-alpha.1`) |
 
@@ -58,30 +58,33 @@ Heavy datapacks — large RPG/CTM adventure maps, Animated Java rigs, massive ad
 
 ## Performance Highlights
 
-All measurements come from real headless Fabric Dedicated Servers with bit-exact scoreboard, entity, and advancement verification.
+All `v0.5.1` measurements come from real headless Fabric Dedicated Servers (`AC` power, strictly sequential) with bit-exact scoreboard, entity, and advancement verification.
 
-### Live Multiplayer Maps & Modpack Stacking (`async-profiler`)
+### Live Multiplayer RPG / CTM Maps & Modpack Stacking (`v0.5.1`, `async-profiler`)
 
-| Workload | Scale | Baseline MSPT | **MCF-JIT + Turbo** | Improvement |
-|---|---|---:|---:|---:|
-| **Ascension: Aftertide** (`1.21.8`) | 1,580 fns, 215 macros, 54 predicates | 6.13 ms *(Vanilla)* | **4.29 ms** *(P99 -38.1%)* | **-30.0% MSPT** *(Cmd CPU 1.63×)* |
-| **Across The Time II** (`1.21.11`, 2p) | 40,205 fns, 3,502 advs, 827 predicates | 11.92 ms *(Vanilla)* | **9.51 ms** *(Idle -48.1%)* | **-20.2% MSPT** *(NBT/Pred 2.28×)* |
-| **Apiary CTM** (`1.21.11`, 4p) | 24 datapacks, 662 fns, 114 advs | 8.02 ms *(Vanilla)* | **6.70 ms** | **-16.5% MSPT** *(Cmd CPU 1.61×)* |
-| **Apiary CTM + Opt Stack** (`1.21.11`, 4p) | Stacked on `Lithium + Moonrise + FerriteCore + Krypton` | 7.33 ms *(Opt Stack)* | **6.04 ms** *(+ MCF-JIT)* | **-17.7% extra MSPT** *(Selectors -95.2%)* |
+| Workload | Scale | Whole-Server MSPT *(Base → JIT)* | **Pure Datapack CPU** *(Share → Speedup)* |
+|---|---|---:|---:|
+| **Across The Time II** (`1.21.11`, 2p) | 40,205 fns, 3,502 advs, 827 preds | 11.81 → **7.85 ms** (**-33.5%**, P50 -35.1%) | 64.0% share → **2.10×** *(-52.4%; Selectors 4.01×)* |
+| **Ascension: Aftertide** (`1.21.8`, solo) | 1,580 fns, 215 macros, 54 preds | 6.68 → **4.37 ms** (**-34.7%**, P99 -39.8%) | 78.6% share → **1.58×** *(-36.7%; `ctimer` 1.83×)* |
+| **Apiary CTM** (`1.21.11`, 4p) | 24 packs, 662 fns, 114 advs | 7.70 → **7.47 ms** *(-2.9%, Idle -11.2%)* | 22.1% share → **1.28×** *(-22.0%; `ctimer` 1.63×)* |
+| **Apiary CTM + Opt Stack** (`1.21.11`, 4p) | Stacked on `Lithium + Moonrise + FerriteCore + Krypton` | 7.10 → **6.25 ms** (**-11.9%** extra / **-18.8%** vs Van) | 30.6% share → **1.47×** *(-32.0%; Moonrise `@e` -92.6%)* |
 
-### Datapack & Advancement Workloads (`MC 1.21.11`, 100% Bit-Exact)
+> **Why show Pure Datapack CPU alongside Whole-Server MSPT?** In real RPG/CTM maps, 21%–78% of server tick time is spent in non-datapack entity AI, chunks, and networking (Amdahl's Law). *Pure Datapack CPU* isolates the datapack/command call tree via `async-profiler` `1000 Hz` `Server thread` wall-runnable sampling; it still includes irreducible vanilla world side-effects inside leaf commands (`/setblock`, `/summon`, `/clear`, `/particle`).
+
+### Datapack & Advancement Workloads (`MC 1.21.11`, `v0.5.1`, 100% Bit-Exact)
 
 | Workload | Description | Vanilla | **MCF-JIT + Turbo** | Speedup |
 |---|---|---:|---:|---:|
-| **Stellarity** | 36 live Empress of Light Animated Java macro rigs | 11.04 ms | **0.41 ms** | **26.9×** |
-| **Microbench** | 30× 200-step raycast + 180× dynamic macros + loops | 9.13 ms | **0.84 ms** | **10.8×** |
-| **Pool & Billiards** | 6,108-command scoreboard neural network ×8/tick | 9.99 ms | **1.05 ms** | **9.6×** |
-| **Guns++** | 60× 256-way score switch + 40× 30-step projectiles | 10.30 ms | **1.30 ms** | **7.9×** |
-| **BACAP Advancements** | 1,288 advs — `LOCATION` / `INVENTORY_CHANGED` (per 1k) | 563.3 / 278.5 ms | **7.04 / 7.62 ms** | **80.1× / 36.5×** |
-| **6 Unseen Modrinth Packs** | Blind anti-overfitting holdout (*DnT*, *Titans*, *Doors*, etc.) | `1.00×` | — | **3.45× geomean** *(6/6 exact)* |
+| **Pool & Billiards** | 6,108-command scoreboard neural network ×8/tick *(median)* | 12.05 ms | **0.53 ms** | **22.7×** |
+| **Stellarity** | 36 live Empress of Light Animated Java macro rigs *(median)* | 11.42 ms | **0.58 ms** | **19.7×** |
+| **Guns++** | 60× 256-way score switch + 40× 30-step projectiles *(median)* | 11.06 ms | **0.78 ms** | **14.2×** |
+| **Microbench** | 30× 200-step raycast + 180× dynamic macros + loops *(median)* | 10.20 ms | **1.23 ms** | **8.3×** |
+| **Bookshelf Suite** | 100× math/vector macros + 24× `bs.raycast:run` *(median)* | 6.66 ms | **1.34 ms** | **5.0×** |
+| **6 Unseen Modrinth Packs** | Blind anti-overfitting holdout (*DnT*, *Doors*, *SkyVoid*, *Titans*, etc.) | `1.00×` | — | **4.29× geomean** *(6/6 exact)* |
+| **BACAP Advancements** *(v0.3 ref)* | 1,288 advs — `LOCATION` / `INVENTORY_CHANGED` (per 1k) | 563.3 / 278.5 ms | **7.04 / 7.62 ms** | **80.1× / 36.5×** |
 
-- **Cross-version & head-to-head**: On **MC `26.3`** (JDK 25), `MCF-JIT + Turbo` achieves an **8.97× geomean** across 5 real packs vs **Bellows `1.1.3`** (`1.18×`) and standalone Turbo (`1.05×`). On **MC `1.20.1`** (JDK 17), it hits **7.69×** on compute suites and cuts live 6-pack SMP datapack+advancement CPU by **-35%** (vs **Radon `0.6.13`** `1.02×`).
-- **Allocation reduction**: On the checked-in reproducible evaluation suite (`evaluation/datapack/`), `MCF-JIT + Turbo` cuts server-thread heap allocations by **111.8×** on `1.21.11` and **107.7×** on `26.4.1` (10/10 bit-exact).
+- **Cross-version & head-to-head**: On **MC `26.3`** (JDK 25, `v0.5.1`), `MCF-JIT + Turbo` achieves a **9.98× mean / 12.02× steady geomean** across 5 real packs vs **Bellows `1.1.3`** (`1.24×`) and standalone Turbo (`1.04×`). On **MC `1.20.1`** (JDK 17, legacy `v0.3.0-alpha.1`), it hits **7.69×** on compute suites and cuts live 6-pack SMP datapack+advancement CPU by **-35%** (vs **Radon `0.6.13`** `1.02×`).
+- **Allocation reduction**: On the checked-in reproducible evaluation suite (`evaluation/datapack/`, `v0.5.1`), `MCF-JIT + Turbo` cuts server-thread heap allocations by **134.5×** on `1.21.11` and **133.1×** on `26.4.1` (10/10 bit-exact; `INVENTORY_CHANGED` **172.9× / 175.5×**).
 
 → **Full multi-version benchmarks, head-to-head tables & profiler breakdowns: [docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
 
@@ -89,7 +92,7 @@ All measurements come from real headless Fabric Dedicated Servers with bit-exact
 
 ## Compatibility & Safety
 
-- **Zero `@Overwrite` / `@Redirect` Mixins**: Tested conflict-free alongside **Lithium `0.21.4` + Moonrise `0.9.0-beta.4` + FerriteCore `8.2.0` + Krypton `0.2.10`**, with **23/23 exact entity-index parity** under Moonrise and **1.81× super-additive** MSPT gains (avoiding Moonrise's heavier unindexed `@e` scans).
+- **Zero `@Overwrite` / `@Redirect` Mixins**: Tested conflict-free alongside **Lithium `0.21.4` + Moonrise `0.9.0-beta.4` + FerriteCore `8.2.0` + Krypton `0.2.10`**, with **23/23 exact entity-index parity** under Moonrise and **1.75× super-additive** MSPT gains (collapsing Moonrise's heavier unindexed `@e` scans by **-92.6%**).
 - **Zero Memory or Metaspace Leaks**: Compiled code uses non-`STRONG` unloadable JVM `HiddenClass`es linked via `SwitchPoint`. `/reload`, world close, and server shutdown deterministically detach old bytecode and clear entity indices, NBT filter caches, and execution state pools.
 - **No Reload Lag Spikes**: Large functions and Tier-4 macros compile asynchronously off the tick thread while Vanilla handles initial calls seamlessly.
 - **Graceful Modded Command Fallback**: Any unsupported or third-party modded command transparently falls back to cached Vanilla Brigadier dispatch with exact semantics.
@@ -134,7 +137,7 @@ Both mods expose live telemetry, built-in runtime self-audits, and instant kill-
   Fabric + Datapack Turbo       ──  Zero-@Overwrite Mixins, live entity & advancement indices, selective entity NBT
 ```
 
-All 7 active Minecraft targets (`1.21.1`–`1.21.11` on JDK 21 and `26.1.2`–`26.4.1` on JDK 25) share one version-independent Java 21 core with zero `net.minecraft.*` imports.
+All 8 active Minecraft targets (`1.20.4`, `1.21.1`–`1.21.11` on JDK 21 and `26.1.2`–`26.4.1` on JDK 25) share one version-independent Java 21 core with zero `net.minecraft.*` imports.
 
 → **Deep dive into modules, IR passes & version matrix: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
 
@@ -165,13 +168,13 @@ You can differentially test **any** `.zip` or directory datapack (plus optional 
 <details>
 <summary><strong>Building from Source</strong></summary>
 
-#### MC `1.21.1` / `1.21.4` / `1.21.8` / `1.21.11` (Gradle 8 + JDK 21)
+#### MC `1.20.4` / `1.21.1` / `1.21.4` / `1.21.8` / `1.21.11` (Gradle 8 + JDK 21)
 
 ```bash
-# Run full JUnit 5 suite across all 5 shared cores + all 4 MC 1.21.x versions
+# Run full JUnit 5 suite across all 5 shared cores + all 5 MC 1.20.4/1.21.x versions
 ./gradlew :mcf-ir:test :mcf-brigadier-frontend:test :mcf-jit-codegen:test :mcf-jit-runtime:test :datapack-turbo-common:test :datapack-turbo:chiseledTest :fabric:chiseledTest
 
-# Build all 8 remapped production Fabric JARs
+# Build all 10 remapped production Fabric JARs
 ./gradlew :datapack-turbo:chiseledRemapJar :fabric:chiseledRemapJar
 ```
 

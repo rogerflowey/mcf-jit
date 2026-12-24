@@ -75,19 +75,33 @@ done
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 case "$MC_VER" in
-  1.21.1|1.21.4|1.21.8|1.21.11)
+  1.20.4|1.21.1|1.21.4|1.21.8|1.21.11)
     GRADLE_ROOT="$ROOT_DIR"
     RUN_DIR="$ROOT_DIR/fabric/versions/$MC_VER/run"
+    REQUIRED_JAVA_MAJOR=21
     ;;
   26.1.2|26.3|26.4.1)
     GRADLE_ROOT="$ROOT_DIR/mc26"
     RUN_DIR="$ROOT_DIR/mc26/fabric/versions/$MC_VER/run"
+    REQUIRED_JAVA_MAJOR=25
     ;;
   *)
     echo "Unsupported MC version: $MC_VER" >&2
     exit 2
     ;;
 esac
+
+if [[ -z "${JAVA_HOME:-}" ]]; then
+  for cand in "${GRADLE_USER_HOME:-$HOME/.gradle}"/jdks/* /usr/lib/jvm/*; do
+    if [[ -x "$cand/bin/java" ]]; then
+      ver=$("$cand/bin/java" -version 2>&1 | head -n1 | sed -nE 's/.*"([0-9]+).*/\1/p')
+      if [[ "$ver" == "$REQUIRED_JAVA_MAJOR" ]]; then
+        export JAVA_HOME="$cand"
+        break
+      fi
+    fi
+  done
+fi
 
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/mcfjit-verify-${MC_VER}-XXXXXX")"
 trap 'rm -rf "$WORK_TMP"' EXIT

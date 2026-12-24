@@ -861,11 +861,18 @@ class ArchV2FabricIntegrationTest {
             //super(null, null, null, null, null, null, null, null);
             //? }
         }
+        //? if >=1.20.5 {
         @Override
         public net.minecraft.server.ReloadableServerRegistries.Holder reloadableRegistries() {
             return new net.minecraft.server.ReloadableServerRegistries.Holder(
                     net.minecraft.core.RegistryAccess.EMPTY);
         }
+        //? } else {
+        //@Override
+        //public net.minecraft.world.level.storage.loot.LootDataManager getLootData() {
+        //    return new net.minecraft.world.level.storage.loot.LootDataManager();
+        //}
+        //? }
     }
 
     @Test

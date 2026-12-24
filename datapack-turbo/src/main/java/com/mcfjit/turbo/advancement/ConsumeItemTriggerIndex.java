@@ -190,8 +190,8 @@ public final class ConsumeItemTriggerIndex extends McTriggerIndex<ConsumeItemTri
             this.listener = listener;
             this.hasPlayerPredicate = listener.trigger().player().isPresent();
             Optional<ItemPredicate> itemPred = listener.trigger().item();
-            this.items = (itemPred.isPresent() && itemPred.get().items().isPresent())
-                    ? itemPred.get().items().get()
+            this.items = itemPred.isPresent()
+                    ? PredicateConstraintExtractor.extractItemHolderSet(itemPred.get())
                     : null;
             this.inByItem = this.items != null;
         }

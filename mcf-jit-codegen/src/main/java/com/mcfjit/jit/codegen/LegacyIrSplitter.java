@@ -111,12 +111,14 @@ final class LegacyIrSplitter {
             ConstPool.Builder sharedPool = ConstPool.builder();
             ClassEmitState classState = new ClassEmitState(className, indexed);
             ClassWriter cw = new SafeClassWriter();
-            cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+            cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object",
+                    McfBytecodeCompiler.entryInterfaces(isMacro));
             cw.visitSource(fn.sourceFile(), null);
 
             emitSplitSwitchIntoClass(cw, ACC_PUBLIC | ACC_STATIC, className, entryName, "chunk$sw$",
                     methodDesc, isMacro, fn, prologueOps, swWrap, pack, lowerer, effects, liveness, snapshots,
                     resolver, sharedPool, classState);
+            McfBytecodeCompiler.emitEntryBridges(cw, className, entryName, methodDesc, isMacro, compiler.abi());
             compiler.emitPendingClassHelpers(cw, classState);
 
             cw.visitEnd();
@@ -444,12 +446,14 @@ final class LegacyIrSplitter {
             ConstPool.Builder sharedPool = ConstPool.builder();
             ClassEmitState classState = new ClassEmitState(className, indexed);
             ClassWriter cw = new SafeClassWriter();
-            cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+            cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object",
+                    McfBytecodeCompiler.entryInterfaces(isMacro));
             cw.visitSource(fn.sourceFile(), null);
 
             emitSplitLoopIntoClass(cw, ACC_PUBLIC | ACC_STATIC, className, entryName, "loop$",
                     methodDesc, isMacro, fn, loop, steps, pack, lowerer, effects, liveness, snapshots,
                     resolver, sharedPool, classState);
+            McfBytecodeCompiler.emitEntryBridges(cw, className, entryName, methodDesc, isMacro, compiler.abi());
             compiler.emitPendingClassHelpers(cw, classState);
 
             cw.visitEnd();
@@ -1391,7 +1395,8 @@ final class LegacyIrSplitter {
             ConstPool.Builder sharedPool = ConstPool.builder();
             ClassEmitState classState = new ClassEmitState(className, useIndexedConstPool);
             ClassWriter cw = finalPass ? new SafeClassWriter() : new SafeClassWriter(0);
-            cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+            cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object",
+                    McfBytecodeCompiler.entryInterfaces(isMacro));
             cw.visitSource(fn.sourceFile(), null);
 
             List<String> currentLevelNames = new ArrayList<>(chunkUnitSpans.size());
@@ -1500,6 +1505,7 @@ final class LegacyIrSplitter {
             }
 
             emitDispatcherMethod(cw, ACC_PUBLIC | ACC_STATIC, className, entryName, methodDesc, isMacro, currentLevelNames);
+            McfBytecodeCompiler.emitEntryBridges(cw, className, entryName, methodDesc, isMacro, compiler.abi());
             compiler.emitPendingClassHelpers(cw, classState);
             cw.visitEnd();
 

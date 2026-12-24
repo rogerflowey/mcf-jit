@@ -691,9 +691,15 @@ public final class BlockRuntimeOps {
         if (!isPosLoaded(level, pos)) return -1;
         BlockEntity be = level.getBlockEntity(pos);
         if (be == null) return -1;
-        CompoundTag tag = be.saveWithFullMetadata(level.registryAccess());
         CompiledPath path = (CompiledPath) pathObj;
-        return (path == null || path.isEmpty()) ? 1 : NbtRuntimeOps.countMcTagPath(level, tag, path);
+        if (path == null || path.isEmpty()) return 1;
+        Integer fast = NbtRuntimeOps.tryFastBlockDataExists(be, path);
+        if (fast != null) return fast;
+        String topKey = NbtRuntimeOps.singleTopLevelKeyOrNull(path);
+        CompoundTag tag = topKey != null
+                ? com.mcfjit.turbo.nbt.EntityNbtFilterBridge.saveBlockEntityFilteredSingle(be, level.registryAccess(), topKey)
+                : be.saveWithFullMetadata(level.registryAccess());
+        return NbtRuntimeOps.countMcTagPath(level, tag, path);
     }
 
     public static double dimensionCoordScale(ServerLevel fromLevel, ServerLevel toLevel) {

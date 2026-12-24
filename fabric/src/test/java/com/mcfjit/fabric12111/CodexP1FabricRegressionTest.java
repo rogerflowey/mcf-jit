@@ -520,10 +520,12 @@ class CodexP1FabricRegressionTest {
             super(EntityType.MARKER, null);
         }
 
+        //? if >=1.20.5 {
         @Override
         public RegistryAccess registryAccess() {
             return RegistryAccess.EMPTY;
         }
+        //? }
 
         //? if >=1.21.6 {
         @Override

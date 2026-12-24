@@ -176,6 +176,7 @@ class P0IndexAndCacheOptimizationTest {
         long teamGen = ScoreRuntimeOps.nextInitialHolderEpoch();
         int getObjectiveCalls;
         int getPlayerScoreInfoCalls;
+        int lookupPlayerScoresCalls;
         int getPlayersTeamCalls;
 
         IndexedTestScoreboard(MinecraftServer server) {
@@ -185,6 +186,7 @@ class P0IndexAndCacheOptimizationTest {
         void resetCounters() {
             getObjectiveCalls = 0;
             getPlayerScoreInfoCalls = 0;
+            lookupPlayerScoresCalls = 0;
             getPlayersTeamCalls = 0;
         }
 
@@ -282,7 +284,10 @@ class P0IndexAndCacheOptimizationTest {
         @Override public void mcfjit$markDirty() {}
         @Override public void mcfjit$notifyScoreChanged(ScoreHolder holder, Objective objective, Score score) {}
         @Override public Map<String, ?> mcfjit$getPlayerScoresMap() { return map; }
-        @Override public TrackablePlayerScores mcfjit$lookupPlayerScores(String holderName) { return map.get(holderName); }
+        @Override public TrackablePlayerScores mcfjit$lookupPlayerScores(String holderName) {
+            lookupPlayerScoresCalls++;
+            return map.get(holderName);
+        }
         @Override public long mcfjit$getNewHolderEpoch() { return newHolderEpoch; }
         @Override public void mcfjit$bumpNewHolderEpoch() { newHolderEpoch++; }
         @Override public long mcfjit$getNonUuidScoreInsertEpoch() { return nonUuidInsertEpoch; }
@@ -667,7 +672,8 @@ class P0IndexAndCacheOptimizationTest {
             Objective o0 = sb.getObjective("att2_stat_0");
             sb.resetCounters();
             assertFalse(ScoreRuntimeOps.hasNamedScore(level, "#unset_flag", "att2_stat_0"));
-            assertEquals(1, sb.getPlayerScoreInfoCalls);
+            assertEquals(0, sb.getPlayerScoreInfoCalls);
+            assertEquals(1, sb.lookupPlayerScoresCalls);
             // Create 50 mob UUID scores on att2_stat_0 -> MUST NOT invalidate #unset_flag negative cache!
             for (int i = 0; i < 50; i++) {
                 sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly(UUID.randomUUID().toString()), o0).set(i);
@@ -677,7 +683,8 @@ class P0IndexAndCacheOptimizationTest {
                 assertEquals(0, ScoreRuntimeOps.getNamedScore(level, "#unset_flag", "att2_stat_0"));
                 assertEquals(0L, ScoreRuntimeOps.getNamedScorePacked(level, "#unset_flag", "att2_stat_0"));
             }
-            assertEquals(1, sb.getPlayerScoreInfoCalls,
+            assertEquals(0, sb.getPlayerScoreInfoCalls);
+            assertEquals(1, sb.lookupPlayerScoresCalls,
                     "Fake-player negative cache must survive UUID mob-score churn!");
             // Now create #unset_flag via raw scoreboard -> MUST immediately invalidate negative cache!
             sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#unset_flag"), o0).set(42);

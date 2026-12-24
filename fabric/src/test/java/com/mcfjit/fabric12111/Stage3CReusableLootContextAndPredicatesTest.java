@@ -51,7 +51,11 @@ import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.MinecraftServer;
+//? if >=1.20.5 {
 import net.minecraft.server.ReloadableServerRegistries;
+//? } else {
+//import net.minecraft.world.level.storage.loot.LootDataManager;
+//? }
 import net.minecraft.server.dedicated.DedicatedServer;
 import net.minecraft.server.level.ServerLevel;
 //? if >=1.21.11 {
@@ -154,6 +158,7 @@ class Stage3CReusableLootContextAndPredicatesTest {
         }
     }
 
+    //? if >=1.21.2 {
     private static final class StubReloadableHolder extends ReloadableServerRegistries.Holder {
         private final HolderLookup.Provider lookup;
 
@@ -162,21 +167,33 @@ class Stage3CReusableLootContextAndPredicatesTest {
             this.lookup = lookup;
         }
 
-        //? if >=1.21.2 {
         @Override
         public HolderLookup.Provider lookup() {
             return lookup;
         }
-        //? } else {
-        //@Override
-        //public HolderGetter.Provider lookup() {
-        //    return lookup.asGetterLookup();
-        //}
-        //? }
     }
+    //? } else if >=1.20.5 {
+    //private static final class StubReloadableHolder extends ReloadableServerRegistries.Holder {
+    //    private final HolderLookup.Provider lookup;
+    //
+    //    StubReloadableHolder(HolderLookup.Provider lookup) {
+    //        super(null);
+    //        this.lookup = lookup;
+    //    }
+    //
+    //    @Override
+    //    public HolderGetter.Provider lookup() {
+    //        return lookup.asGetterLookup();
+    //    }
+    //}
+    //? }
 
     private static final class StubServer extends DedicatedServer {
+        //? if >=1.20.5 {
         ReloadableServerRegistries.Holder reloadHolder;
+        //? } else {
+        //LootDataManager lootData;
+        //? }
 
         StubServer() {
             //? if >=1.21.11 {
@@ -186,10 +203,17 @@ class Stage3CReusableLootContextAndPredicatesTest {
             //? }
         }
 
+        //? if >=1.20.5 {
         @Override
         public ReloadableServerRegistries.Holder reloadableRegistries() {
             return reloadHolder;
         }
+        //? } else {
+        //@Override
+        //public LootDataManager getLootData() {
+        //    return lootData;
+        //}
+        //? }
     }
 
     private static final class StubServerLevel extends ServerLevel {
@@ -254,8 +278,12 @@ class Stage3CReusableLootContextAndPredicatesTest {
 
     private StubServer newStubServer() {
         StubServer srv = alloc(StubServer.class);
+        //? if >=1.20.5 {
         srv.reloadHolder = new StubReloadableHolder(
                 RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY));
+        //? } else {
+        //srv.lootData = new LootDataManager();
+        //? }
         serversToClean.add(srv);
         return srv;
     }
@@ -429,8 +457,12 @@ class Stage3CReusableLootContextAndPredicatesTest {
         assertSame(nether, seenLevel.get());
         assertNotSame(owCtx, netherCtx, "Dimension switch MUST rebuild LootContext");
 
+        //? if >=1.20.5 {
         srv.reloadHolder = new StubReloadableHolder(
                 RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY));
+        //? } else {
+        //srv.lootData = new LootDataManager();
+        //? }
         assertTrue(PredicateRuntimeBridge.evalLootCondition(st, nether, mob, 1, 2, 3, levelProbe, false));
         assertNotSame(netherCtx, seenCtx.get(), "/reload lookup swap MUST rebuild LootContext");
 
@@ -513,6 +545,7 @@ class Stage3CReusableLootContextAndPredicatesTest {
         setPassengers(subject, rider);
         subject.stubTarget = enemy;
 
+        //? if >=1.20.5 {
         String bucketAJson = """
                 {
                   "condition": "minecraft:entity_properties",
@@ -532,16 +565,38 @@ class Stage3CReusableLootContextAndPredicatesTest {
                   }
                 }
                 """;
+        int expectedLeafCount = 6;
+        //? } else {
+        //String bucketAJson = """
+        //        {
+        //          "condition": "minecraft:entity_properties",
+        //          "entity": "this",
+        //          "predicate": {
+        //            "team": "red",
+        //            "vehicle": {},
+        //            "passenger": {},
+        //            "targeted_entity": {},
+        //            "stepping_on": {
+        //              "fluid": {
+        //                "fluid": "minecraft:water",
+        //                "state": { "falling": "false" }
+        //              }
+        //            }
+        //          }
+        //        }
+        //        """;
+        //int expectedLeafCount = 5;
+        //? }
         RegistryOps<JsonElement> regOps = RegistryOps.create(JsonOps.INSTANCE, lvl.registryAccess());
         JsonElement jsonEl = JsonParser.parseString(bucketAJson);
-        LootItemCondition vanillaCond = LootItemCondition.DIRECT_CODEC.parse(regOps, jsonEl).getOrThrow();
+        LootItemCondition vanillaCond = PredicateRuntimeBridge.conditionCodec().parse(regOps, jsonEl).result().orElseThrow();
 
         Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker(regOps);
         JsonPredicateLowerer.Options opts = new JsonPredicateLowerer.Options(
                 null, Map.of(), PredicateSpecs.ContextMode.COMMAND, unpacker::decodeResidualPredicate);
         PredicateSpecs.LowerResult lr = JsonPredicateLowerer.DEFAULT.lower(jsonEl, vanillaCond, null, opts);
         assertTrue(lr.fullyNative(), "All Bucket-A predicates MUST lower 100% natively! Expr: " + lr.expr());
-        assertEquals(6, lr.nativeLeafCount());
+        assertEquals(expectedLeafCount, lr.nativeLeafCount());
 
         PredicateBytecodeCompiler compiler = new PredicateBytecodeCompiler(ServerJitManager.ABI);
         ServerRuntimeCaches caches = new ServerRuntimeCaches();
@@ -557,9 +612,11 @@ class Stage3CReusableLootContextAndPredicatesTest {
         assertVanillaParity(vanillaCond, jitPred, st, lvl, subject, 0, 64, 0, false);
         subject.stubTeam = redTeam;
 
+        //? if >=1.20.5 {
         subject.tickCount = 23;
         assertVanillaParity(vanillaCond, jitPred, st, lvl, subject, 0, 64, 0, false);
         subject.tickCount = 20;
+        //? }
 
         subject.stubVehicle = null;
         assertVanillaParity(vanillaCond, jitPred, st, lvl, subject, 0, 64, 0, false);
@@ -605,7 +662,7 @@ class Stage3CReusableLootContextAndPredicatesTest {
                 }
                 """;
         JsonElement mixedEl = JsonParser.parseString(mixedJson);
-        LootItemCondition mixedVanilla = LootItemCondition.DIRECT_CODEC.parse(regOps, mixedEl).getOrThrow();
+        LootItemCondition mixedVanilla = PredicateRuntimeBridge.conditionCodec().parse(regOps, mixedEl).result().orElseThrow();
         PredicateSpecs.LowerResult mixedLr = JsonPredicateLowerer.DEFAULT.lower(mixedEl, mixedVanilla, null, opts);
         assertFalse(mixedLr.fullyNative());
         assertEquals(1, mixedLr.nativeLeafCount());

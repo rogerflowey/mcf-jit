@@ -41,6 +41,13 @@ public abstract class MixinEntitySelector implements IndexedEntitySelector {
     @Final
     private BiConsumer<Vec3, List<? extends Entity>> order;
 
+    //? if <1.20.5 {
+    //@Shadow
+    //@Final
+    //@Nullable
+    //private AABB aabb;
+    //? }
+
     @Shadow
     protected abstract int getResultLimit();
 
@@ -97,10 +104,17 @@ public abstract class MixinEntitySelector implements IndexedEntitySelector {
     private void dpturbo$fastAddEntities(
             List<Entity> result,
             ServerLevel level,
+            //? if >=1.20.5 {
             @Nullable AABB aabb,
+            //? } else {
+            //Vec3 pos,
+            //? }
             Predicate<Entity> predicate,
             CallbackInfo ci
     ) {
+        //? if <1.20.5 {
+        //AABB aabb = this.aabb != null ? this.aabb.move(pos) : null;
+        //? }
         if (EntitySelectorFastPath.tryAddEntities(
                 result,
                 level,

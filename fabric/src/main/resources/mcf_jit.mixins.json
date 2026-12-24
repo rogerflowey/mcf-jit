@@ -9,7 +9,6 @@
     "AccessorBuildContexts",
     "AccessorCommandSourceStack",
     "AccessorCommands",
-    "AccessorCustomData",
     "AccessorExecutionContext",
     "AccessorLocalCoordinates",
     "AccessorMacroEntry",

@@ -36,6 +36,12 @@ public final class ObservingTagSet extends HashSet<String> {
     @Nullable
     private ServerLevelEntityIndex trackedIndex;
 
+    /** Dense tag-ID bitset (IDs 0..63 in {@code tagBits0}, 64..127 in {@code tagBits1}, 128+ in {@code extraTagBits}). */
+    public long tagBits0;
+    public long tagBits1;
+    @Nullable
+    private long[] extraTagBits;
+
     private int bulkDepth;
     @Nullable
     private List<String> bulkSnapshot;
@@ -59,6 +65,7 @@ public final class ObservingTagSet extends HashSet<String> {
      */
     void attachIndex(ServerLevelEntityIndex index) {
         this.trackedIndex = index;
+        resetTagBits();
         if (this.bulkDepth > 0) {
             this.bulkSnapshot = super.isEmpty() ? EMPTY_SNAPSHOT : new ArrayList<>(this);
         }
@@ -71,6 +78,7 @@ public final class ObservingTagSet extends HashSet<String> {
         if (this.trackedIndex == index) {
             this.trackedIndex = null;
             this.bulkSnapshot = null;
+            resetTagBits();
         }
     }
 
@@ -85,9 +93,73 @@ public final class ObservingTagSet extends HashSet<String> {
             return null;
         }
         this.trackedIndex = null;
+        resetTagBits();
         List<String> snap = this.bulkDepth > 0 ? this.bulkSnapshot : null;
         this.bulkSnapshot = null;
         return snap;
+    }
+
+    public boolean isFastBitsetReady(ServerLevelEntityIndex expectedIndex) {
+        return this.trackedIndex == expectedIndex && this.bulkDepth == 0;
+    }
+
+    public boolean matchesTagMasks(long req0, long req1, long exc0, long exc1) {
+        return ((this.tagBits0 & req0) == req0)
+                && ((this.tagBits1 & req1) == req1)
+                && (((this.tagBits0 & exc0) | (this.tagBits1 & exc1)) == 0L);
+    }
+
+    public boolean hasTagBit(int id) {
+        if (id < 64) {
+            return (this.tagBits0 & (1L << id)) != 0L;
+        }
+        if (id < 128) {
+            return (this.tagBits1 & (1L << (id - 64))) != 0L;
+        }
+        long[] extra = this.extraTagBits;
+        int wi = (id - 128) >>> 6;
+        return extra != null && wi < extra.length && (extra[wi] & (1L << (id & 63))) != 0L;
+    }
+
+    void setTagBit(int id) {
+        if (id < 0) return;
+        if (id < 64) {
+            this.tagBits0 |= (1L << id);
+        } else if (id < 128) {
+            this.tagBits1 |= (1L << (id - 64));
+        } else {
+            int wi = (id - 128) >>> 6;
+            long[] extra = this.extraTagBits;
+            if (extra == null) {
+                extra = new long[Math.max(4, wi + 1)];
+                this.extraTagBits = extra;
+            } else if (wi >= extra.length) {
+                extra = java.util.Arrays.copyOf(extra, Math.max(extra.length * 2, wi + 1));
+                this.extraTagBits = extra;
+            }
+            extra[wi] |= (1L << (id & 63));
+        }
+    }
+
+    void clearTagBit(int id) {
+        if (id < 0) return;
+        if (id < 64) {
+            this.tagBits0 &= ~(1L << id);
+        } else if (id < 128) {
+            this.tagBits1 &= ~(1L << (id - 64));
+        } else {
+            int wi = (id - 128) >>> 6;
+            long[] extra = this.extraTagBits;
+            if (extra != null && wi < extra.length) {
+                extra[wi] &= ~(1L << (id & 63));
+            }
+        }
+    }
+
+    void resetTagBits() {
+        this.tagBits0 = 0L;
+        this.tagBits1 = 0L;
+        this.extraTagBits = null;
     }
 
     @Nullable

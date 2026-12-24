@@ -35,7 +35,11 @@ class DatapackTurboMixinConfigTest {
 
     private static final Set<String> VERSION_CONDITIONAL_MIXINS = Set.of(
             "MixinPlayerFilterGuard",
-            "MixinPlayerValueOutputFilterGuard"
+            "MixinPlayerValueOutputFilterGuard",
+            "AccessorEnchantmentsPredicate",
+            "AccessorCustomDataTag",
+            "AccessorEntityCustomData",
+            "AccessorMarkerData"
     );
 
     @Test
@@ -69,7 +73,11 @@ class DatapackTurboMixinConfigTest {
         //? if >=1.21.6 {
         assertFalse(plugin.isPre1216());
         assertTrue(plugin.isPost1216());
-        assertEquals(List.of("MixinPlayerValueOutputFilterGuard"), dynamicMixins);
+        assertEquals(List.of(
+                "MixinPlayerValueOutputFilterGuard",
+                "AccessorEntityCustomData",
+                "AccessorEnchantmentsPredicate",
+                "AccessorCustomDataTag"), dynamicMixins);
         assertTrue(plugin.shouldApplyMixin(
                 "net.minecraft.world.entity.player.Player",
                 "com.mcfjit.turbo.mixin.MixinPlayerValueOutputFilterGuard"));
@@ -86,16 +94,35 @@ class DatapackTurboMixinConfigTest {
         Object secondAbilities = emptyAbilitiesGetter.invoke(null);
         assertNotNull(firstAbilities);
         assertSame(firstAbilities, secondAbilities, "Empty Abilities.Packed sentinel must be lazily cached");
-        //? } else {
+        //? } else if >=1.20.5 {
         //assertTrue(plugin.isPre1216());
         //assertFalse(plugin.isPost1216());
-        //assertEquals(List.of("MixinPlayerFilterGuard"), dynamicMixins);
+        //assertEquals(List.of(
+        //        "MixinPlayerFilterGuard",
+        //        "AccessorMarkerData",
+        //        "AccessorEnchantmentsPredicate",
+        //        "AccessorCustomDataTag"), dynamicMixins);
         //assertTrue(plugin.shouldApplyMixin(
         //        "net.minecraft.world.entity.player.Player",
         //        "com.mcfjit.turbo.mixin.MixinPlayerFilterGuard"));
         //assertFalse(plugin.shouldApplyMixin(
         //        "net.minecraft.world.entity.player.Player",
         //        "com.mcfjit.turbo.mixin.MixinPlayerValueOutputFilterGuard"));
+        //assertFalse(hasMixinAnnotation(MixinPlayerValueOutputFilterGuard.class),
+        //        "Pre-1.21.6 stub must NOT carry @Mixin annotation");
+        //? } else {
+        //assertTrue(plugin.isPre1216());
+        //assertFalse(plugin.isPost1216());
+        //assertEquals(List.of("MixinPlayerFilterGuard", "AccessorMarkerData"), dynamicMixins);
+        //assertTrue(plugin.shouldApplyMixin(
+        //        "net.minecraft.world.entity.player.Player",
+        //        "com.mcfjit.turbo.mixin.MixinPlayerFilterGuard"));
+        //assertFalse(plugin.shouldApplyMixin(
+        //        "net.minecraft.world.entity.player.Player",
+        //        "com.mcfjit.turbo.mixin.MixinPlayerValueOutputFilterGuard"));
+        //assertFalse(plugin.shouldApplyMixin(
+        //        "net.minecraft.advancements.critereon.ItemEnchantmentsPredicate",
+        //        "com.mcfjit.turbo.mixin.AccessorEnchantmentsPredicate"));
         //assertFalse(hasMixinAnnotation(MixinPlayerValueOutputFilterGuard.class),
         //        "Pre-1.21.6 stub must NOT carry @Mixin annotation");
         //? }

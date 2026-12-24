@@ -56,6 +56,9 @@ abstract class AbstractTier4MacroController<S, C extends AbstractTier4MacroContr
         volatile boolean evicted;
         int discoveryBudget;
         int declinedAttempts;
+        /** Cool-down preventing wasted megamorphic shape probes after repeated total misses. */
+        int consecutiveTotalMisses;
+        int missSkipRemaining;
 
         BaseScopeState(Object cacheKey, int initialBudget) {
             this.cacheKey = cacheKey;
@@ -158,6 +161,12 @@ abstract class AbstractTier4MacroController<S, C extends AbstractTier4MacroContr
             }
         }
 
+        // Cool-down fast exit when a scope repeatedly misses all compiled shapes.
+        if (scope.missSkipRemaining > 0) {
+            scope.missSkipRemaining--;
+            return false;
+        }
+
         // 1. Preferred zero-full-line shape first (monomorphic 1-check fast path)
         CompiledShape<S> pref = scope.preferred;
         if (pref != null && pref.zeroStringify()) {
@@ -170,15 +179,36 @@ abstract class AbstractTier4MacroController<S, C extends AbstractTier4MacroContr
                 if (scope.lastFallbackHit != null) {
                     scope.lastFallbackHit = null;
                 }
+                if (scope.consecutiveTotalMisses != 0) {
+                    scope.consecutiveTotalMisses = 0;
+                }
                 tier4Hits.increment();
                 return true;
             }
             tier4Deopts.increment();
+            if (scope.shapes.length <= 1) {
+                recordTotalMiss(scope);
+                return false;
+            }
         }
 
-        return tryExecuteFusedMultiShape(
+        if (tryExecuteFusedMultiShape(
                 scope, pref, source, permKey, rawMacroArgs,
-                execState, level, executor, x, y, z, yaw, pitch, ctxFlags);
+                execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+            if (scope.consecutiveTotalMisses != 0) {
+                scope.consecutiveTotalMisses = 0;
+            }
+            return true;
+        }
+        recordTotalMiss(scope);
+        return false;
+    }
+
+    private void recordTotalMiss(C scope) {
+        int misses = ++scope.consecutiveTotalMisses;
+        if (misses >= 64 && !scope.needsDiscovery(engine.config().maxShapesPerLine())) {
+            scope.missSkipRemaining = Math.min(256, misses);
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -330,6 +360,8 @@ abstract class AbstractTier4MacroController<S, C extends AbstractTier4MacroContr
         }
         scope.shapes = next;
         scope.preferred = compiled;
+        scope.consecutiveTotalMisses = 0;
+        scope.missSkipRemaining = 0;
         this.fastScope = scope;
         return true;
     }

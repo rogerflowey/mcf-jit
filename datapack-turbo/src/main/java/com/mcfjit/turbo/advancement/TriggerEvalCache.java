@@ -64,8 +64,13 @@ public final class TriggerEvalCache {
     private Holder<Biome> primaryBiome;
     private boolean primaryStructuresChecked;
     private boolean primaryHasAnyStructureRef;
+    //? if >=1.20.5 {
     @Nullable
     private Map<HolderSet<Structure>, StructureStart> primaryStructureResults;
+    //? } else {
+    //@Nullable
+    //private Map<ResourceKey<Structure>, StructureStart> primaryStructureResults;
+    //? }
 
     // Lazy fallback maps only allocated when >1 BlockPos is queried in a single trigger
     @Nullable
@@ -75,9 +80,14 @@ public final class TriggerEvalCache {
     @Nullable
     private Map<Long, Boolean> extraHasAnyStructureRef;
 
-    // Deterministic ConditionReference results keyed by ResourceKey
+    // Deterministic ConditionReference results
+    //? if >=1.20.5 {
     @Nullable
     private Map<ResourceKey<LootItemCondition>, Boolean> refResults;
+    //? } else {
+    //@Nullable
+    //private Map<net.minecraft.resources.Identifier, Boolean> refResults;
+    //? }
 
     // Generic deterministic condition results keyed by canonical key (e.g. ValueCheckCondition)
     @Nullable
@@ -87,10 +97,17 @@ public final class TriggerEvalCache {
      * 1-slot recursion guard fast path; spills lazily to {@link #activeRefKeys} only when
      * recursion depth reaches &ge; 2 (nested {@code A -> B} references).
      */
+    //? if >=1.20.5 {
     @Nullable
     private ResourceKey<LootItemCondition> activeRefKey0;
     @Nullable
     private Set<ResourceKey<LootItemCondition>> activeRefKeys;
+    //? } else {
+    //@Nullable
+    //private net.minecraft.resources.Identifier activeRefKey0;
+    //@Nullable
+    //private Set<net.minecraft.resources.Identifier> activeRefKeys;
+    //? }
 
     // Reusable per-dispatch scratch accumulator (avoids allocating EvalAccumulator per gate group)
     int scratchEvaluated;
@@ -265,6 +282,7 @@ public final class TriggerEvalCache {
         return this.activeRefKey0 != null || (this.activeRefKeys != null && !this.activeRefKeys.isEmpty());
     }
 
+    //? if >=1.20.5 {
     public boolean isEvaluatingRef(ResourceKey<LootItemCondition> key) {
         ResourceKey<LootItemCondition> k0 = this.activeRefKey0;
         if (k0 != null && (k0 == key || k0.equals(key))) {
@@ -272,6 +290,15 @@ public final class TriggerEvalCache {
         }
         return this.activeRefKeys != null && this.activeRefKeys.contains(key);
     }
+    //? } else {
+    //public boolean isEvaluatingRef(net.minecraft.resources.Identifier key) {
+    //    net.minecraft.resources.Identifier k0 = this.activeRefKey0;
+    //    if (k0 != null && (k0 == key || k0.equals(key))) {
+    //        return true;
+    //    }
+    //    return this.activeRefKeys != null && this.activeRefKeys.contains(key);
+    //}
+    //? }
 
     /**
      * Checks whether {@code pos} fits losslessly into {@link BlockPos#asLong()}'s 26/12/26-bit
@@ -391,6 +418,7 @@ public final class TriggerEvalCache {
         return any;
     }
 
+    //? if >=1.20.5 {
     public StructureStart getStructureWithPieceAt(
             StructureManager structureManager,
             BlockPos pos,
@@ -433,6 +461,47 @@ public final class TriggerEvalCache {
                 ? original.call(structureManager, pos, structures)
                 : structureManager.getStructureWithPieceAt(pos, structures);
     }
+    //? } else {
+    //public StructureStart getStructureWithPieceAt(
+    //        StructureManager structureManager,
+    //        BlockPos pos,
+    //        ResourceKey<Structure> structure
+    //) {
+    //    return getStructureWithPieceAt(structureManager, pos, structure, null);
+    //}
+    //
+    //public StructureStart getStructureWithPieceAt(
+    //        StructureManager structureManager,
+    //        BlockPos pos,
+    //        ResourceKey<Structure> structure,
+    //        @Nullable Operation<StructureStart> original
+    //) {
+    //    if (this.level == null || this.level.structureManager() != structureManager || !isPackable(pos)) {
+    //        return (original != null) ? original.call(structureManager, pos, structure)
+    //                : structureManager.getStructureWithPieceAt(pos, structure);
+    //    }
+    //    if (!hasAnyStructureReference(this.level, pos)) {
+    //        return StructureStart.INVALID_START;
+    //    }
+    //    long key = pos.asLong();
+    //    if (hasPrimaryPos && key == primaryPosLong) {
+    //        if (primaryStructureResults == null) {
+    //            primaryStructureResults = new HashMap<>(8);
+    //        }
+    //        StructureStart cached = primaryStructureResults.get(structure);
+    //        if (cached != null) {
+    //            recordHit();
+    //            return cached;
+    //        }
+    //        StructureStart computed = (original != null) ? original.call(structureManager, pos, structure)
+    //                : structureManager.getStructureWithPieceAt(pos, structure);
+    //        primaryStructureResults.put(structure, computed);
+    //        return computed;
+    //    }
+    //    return (original != null) ? original.call(structureManager, pos, structure)
+    //            : structureManager.getStructureWithPieceAt(pos, structure);
+    //}
+    //? }
 
     /**
      * Evaluates a {@link ConditionReference} with per-trigger memoization (including nested
@@ -443,7 +512,11 @@ public final class TriggerEvalCache {
         if (ctx == null || ctx != this.lootContext) {
             return null;
         }
+        //? if >=1.20.5 {
         ResourceKey<LootItemCondition> key = ref.name();
+        //? } else {
+        //net.minecraft.resources.Identifier key = ref.name();
+        //? }
         if (isEvaluatingRef(key)) {
             return null;
         }
@@ -482,7 +555,11 @@ public final class TriggerEvalCache {
             }
         }
         if (refResults == null) {
+            //? if >=1.20.5 {
             refResults = new IdentityHashMap<>(8);
+            //? } else {
+            //refResults = new HashMap<>(8);
+            //? }
         }
         refResults.put(key, result);
         return result;

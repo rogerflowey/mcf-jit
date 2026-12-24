@@ -19,6 +19,8 @@ public interface AccessorMacroEntry {
     @Accessor("parameters")
     IntList mcfjit$getParameters();
 
+    //? if >=1.20.5 {
     @Accessor("compilationContext")
     ExecutionCommandSource<?> mcfjit$getCompilationContext();
+    //? }
 }

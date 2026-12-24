@@ -9,6 +9,19 @@ import net.minecraft.advancements.criterion.NbtPredicate;
 import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.UUIDUtil;
+import net.minecraft.core.registries.BuiltInRegistries;
+//? if >=1.20.5 {
+import com.mcfjit.turbo.mixin.AccessorCustomDataTag;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.world.item.component.CustomData;
+//? }
+//? if >=1.21.6 {
+import com.mcfjit.turbo.mixin.AccessorEntityCustomData;
+import net.minecraft.world.entity.EquipmentSlot;
+//? } else {
+//import com.mcfjit.turbo.mixin.AccessorMarkerData;
+//import net.minecraft.world.entity.Marker;
+//? }
 import net.minecraft.nbt.ByteTag;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.DoubleTag;
@@ -37,6 +50,9 @@ import java.lang.reflect.Constructor;
 //? }
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.block.entity.BlockEntity;
 //? if >=1.21.11 {
 import net.minecraft.world.entity.npc.villager.AbstractVillager;
 //? } else {
@@ -54,6 +70,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.WeakHashMap;
@@ -170,7 +187,11 @@ public final class EntityNbtFilterBridge {
                 lastRegistryOps = entry;
                 return entry.ops;
             }
+            //? if >=1.20.5 {
             RegistryOps<Tag> created = registries.createSerializationContext(NbtOps.INSTANCE);
+            //? } else {
+            //RegistryOps<Tag> created = RegistryOps.create(NbtOps.INSTANCE, registries);
+            //? }
             CachedRegistryOps newEntry = new CachedRegistryOps(registries, created);
             REGISTRY_OPS_CACHE.put(registries, new SoftReference<>(newEntry));
             lastRegistryOps = newEntry;
@@ -446,10 +467,15 @@ public final class EntityNbtFilterBridge {
                     );
                     encoded.result().ifPresent(tag -> out.put(SELECTED_ITEM_KEY, tag));
                 }
-                //? } else {
+                //? } else if >=1.20.5 {
                 //ItemStack selected = inv.getSelected();
                 //if (!selected.isEmpty()) {
                 //    out.put(SELECTED_ITEM_KEY, selected.save(entity.registryAccess()));
+                //}
+                //? } else {
+                //ItemStack selected = inv.getSelected();
+                //if (!selected.isEmpty()) {
+                //    out.put(SELECTED_ITEM_KEY, selected.save(new CompoundTag()));
                 //}
                 //? }
             }
@@ -504,11 +530,234 @@ public final class EntityNbtFilterBridge {
      * @return {@code 1} if matched, {@code 0} if definitively not matched, or {@code -1} if this key
      *         cannot be handled by the direct fast path and must fall back to filtered serialization.
      */
+    //? if >=1.20.5 {
+    /**
+     * Strictly read-only access to {@link CustomData}'s backing {@link CompoundTag} without
+     * paying a deep-copy. Callers MUST NEVER mutate the returned tag or leak mutable children
+     * without calling {@code .copy()}.
+     */
+    @Nullable
+    public static CompoundTag readCustomDataReadOnly(@Nullable CustomData customData) {
+        if (customData == null || customData.isEmpty()) {
+            return null;
+        }
+        if (((Object) customData) instanceof AccessorCustomDataTag acc) {
+            return acc.dpturbo$getTag();
+        }
+        return customData.copyTag();
+    }
+    //? }
+
+    /**
+     * Strictly read-only access to an entity's {@code data} compound ({@link Entity#customData} on
+     * MC &gt;=1.21.6, {@link Marker#data} on MC &lt;1.21.6) without running {@code saveWithoutId} or
+     * deep-copying {@link CompoundTag}. Returns {@code null} if the entity has no {@code data} tag
+     * (including empty {@code customData} on MC &gt;=1.21.6 where Vanilla omits {@code "data"}).
+     */
+    @Nullable
+    public static CompoundTag readEntityCustomDataReadOnly(Entity entity) {
+        //? if >=1.21.6 {
+        if (((Object) entity) instanceof AccessorEntityCustomData acc) {
+            return readCustomDataReadOnly(acc.dpturbo$getCustomData());
+        }
+        return null;
+        //? } else {
+        //if (entity instanceof Marker marker && ((Object) marker) instanceof AccessorMarkerData acc) {
+        //    return acc.dpturbo$getData();
+        //}
+        //return null;
+        //? }
+    }
+
+    /**
+     * Returns {@code true} when {@link #readEntityCustomDataReadOnly(Entity)} is guaranteed to be
+     * authoritative for {@code entity}'s {@code "data"} key (no fallback serialization needed).
+     */
+    public static boolean hasDirectEntityDataKey(Entity entity) {
+        //? if >=1.21.6 {
+        return ((Object) entity) instanceof AccessorEntityCustomData;
+        //? } else {
+        //return entity instanceof Marker marker && ((Object) marker) instanceof AccessorMarkerData;
+        //? }
+    }
+
+    /**
+     * Saves only a single top-level key from a {@link BlockEntity} using {@link FilteringValueOutput}
+     * and the cached {@link RegistryOps}{@code <Tag>} (MC &gt;=1.21.6), eliminating unnecessary
+     * container-slot and text-component serialization.
+     */
+    public static CompoundTag saveBlockEntityFilteredSingle(
+            BlockEntity be,
+            HolderLookup.Provider registries,
+            @Nullable String wantedKey
+    ) {
+        //? if >=1.21.6 {
+        TagValueOutput delegate = createTagValueOutput(registries);
+        if (wantedKey != null) {
+            FilteringValueOutput filtered = FilteringValueOutput.forSingleKey(delegate, wantedKey);
+            be.saveWithFullMetadata(filtered);
+        } else {
+            be.saveWithFullMetadata(delegate);
+        }
+        return delegate.buildResult();
+        //? } else if >=1.20.5 {
+        //return be.saveWithFullMetadata(registries);
+        //? } else {
+        //return be.saveWithFullMetadata();
+        //? }
+    }
+
+    //? if >=1.20.5 {
+    private static int matchItemStackDirect(ItemStack stack, @Nullable Tag expectedTag) {
+        if (expectedTag == null) {
+            return -1;
+        }
+        if (stack == null || stack.isEmpty()) {
+            return 0;
+        }
+        if (expectedTag.getClass() != CompoundTag.class) {
+            return 0;
+        }
+        CompoundTag expected = (CompoundTag) expectedTag;
+        if (expected.isEmpty()) {
+            return 1;
+        }
+        //? if >=1.21.5 {
+        Set<String> keys = expected.keySet();
+        //? } else {
+        //Set<String> keys = expected.getAllKeys();
+        //? }
+        for (String k : keys) {
+            Tag expVal = expected.get(k);
+            if ("id".equals(k)) {
+                if (!(expVal instanceof StringTag st)) {
+                    return 0;
+                }
+                //? if >=1.21.5 {
+                String expId = st.value();
+                //? } else {
+                //String expId = st.getAsString();
+                //? }
+                String actualId = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+                if (!actualId.equals(expId)) {
+                    return 0;
+                }
+            } else if ("count".equals(k)) {
+                if (!matchIntTag(expVal, stack.getCount())) {
+                    return 0;
+                }
+            } else if ("components".equals(k)) {
+                if (!(expVal instanceof CompoundTag expComps) || expComps.isEmpty()) {
+                    return -1;
+                }
+                //? if >=1.21.5 {
+                Set<String> compKeys = expComps.keySet();
+                //? } else {
+                //Set<String> compKeys = expComps.getAllKeys();
+                //? }
+                if (compKeys.size() != 1 || !compKeys.contains("minecraft:custom_data")) {
+                    return -1;
+                }
+                Tag expCd = expComps.get("minecraft:custom_data");
+                Optional<? extends CustomData> patchOpt = stack.getComponentsPatch().get(DataComponents.CUSTOM_DATA);
+                if (patchOpt == null || patchOpt.isEmpty()) {
+                    return 0;
+                }
+                CompoundTag actualCd = readCustomDataReadOnly(patchOpt.get());
+                if (actualCd == null || !NbtUtils.compareNbt(expCd, actualCd, true)) {
+                    return 0;
+                }
+            } else {
+                return -1;
+            }
+        }
+        return 1;
+    }
+    //? }
+
     private static int tryMatchDirectKey(Entity entity, String key, @Nullable Tag expectedTag) {
         if (expectedTag == null) {
             return -1;
         }
         return switch (key) {
+            case "data" -> {
+                if (!hasDirectEntityDataKey(entity)) {
+                    yield -1;
+                }
+                CompoundTag customTag = readEntityCustomDataReadOnly(entity);
+                if (customTag == null) {
+                    yield 0;
+                }
+                yield NbtUtils.compareNbt(expectedTag, customTag, true) ? 1 : 0;
+            }
+            case "playerGameType" -> {
+                if (!(entity instanceof ServerPlayer sp)) {
+                    yield -1;
+                }
+                //? if >=1.21.5 {
+                var gt = sp.gameMode();
+                //? } else {
+                //var gt = sp.gameMode != null ? sp.gameMode.getGameModeForPlayer() : null;
+                //? }
+                if (gt == null) {
+                    yield -1;
+                }
+                yield matchIntTag(expectedTag, gt.getId()) ? 1 : 0;
+            }
+            //? if >=1.20.5 {
+            case "Item" -> {
+                if (!(entity instanceof ItemEntity ie)) {
+                    yield -1;
+                }
+                yield matchItemStackDirect(ie.getItem(), expectedTag);
+            }
+            case "SelectedItem" -> {
+                if (!(entity instanceof Player player)) {
+                    yield -1;
+                }
+                Inventory inv = player.getInventory();
+                if (inv == null) {
+                    yield -1;
+                }
+                //? if >=1.21.6 {
+                ItemStack sel = inv.getSelectedItem();
+                //? } else {
+                //ItemStack sel = inv.getSelected();
+                //? }
+                yield matchItemStackDirect(sel, expectedTag);
+            }
+            //? }
+            //? if >=1.21.6 {
+            case "equipment" -> {
+                if (!(entity instanceof LivingEntity living)) {
+                    yield -1;
+                }
+                if (expectedTag.getClass() != CompoundTag.class) {
+                    yield 0;
+                }
+                CompoundTag expEquip = (CompoundTag) expectedTag;
+                if (expEquip.isEmpty()) {
+                    yield -1;
+                }
+                boolean isPlayer = entity instanceof Player;
+                boolean allDirect = true;
+                for (String slotName : expEquip.keySet()) {
+                    EquipmentSlot slot = EquipmentSlot.CODEC.byName(slotName);
+                    if (slot == null || (isPlayer && slot == EquipmentSlot.MAINHAND)) {
+                        yield 0;
+                    }
+                    ItemStack stack = living.getItemBySlot(slot);
+                    int m = matchItemStackDirect(stack, expEquip.get(slotName));
+                    if (m == 0) {
+                        yield 0;
+                    }
+                    if (m < 0) {
+                        allDirect = false;
+                    }
+                }
+                yield allDirect ? 1 : -1;
+            }
+            //? }
             case "OnGround" -> matchByteTag(expectedTag, entity.onGround() ? (byte) 1 : (byte) 0) ? 1 : 0;
             case "Invulnerable" -> matchByteTag(expectedTag, entity.isInvulnerable() ? (byte) 1 : (byte) 0) ? 1 : 0;
             case "NoGravity" -> (entity.isNoGravity() && matchByteTag(expectedTag, (byte) 1)) ? 1 : 0;

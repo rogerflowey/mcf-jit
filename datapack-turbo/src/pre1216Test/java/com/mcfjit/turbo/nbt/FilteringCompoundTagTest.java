@@ -2,6 +2,7 @@ package com.mcfjit.turbo.nbt;
 
 import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.TurboStats;
+import com.mojang.brigadier.StringReader;
 import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.nbt.*;
 import org.junit.jupiter.api.Test;
@@ -217,7 +218,7 @@ class FilteringCompoundTagTest {
         assertFalse(NbtUtils.compareNbt(expectedMiss, plainFiltered, true));
 
         for (String pathStr : List.of("Xp", "VillagerData.level", "Pos[1]", "Inventory[0].id", "Brain.memories.home")) {
-            NbtPathArgument.NbtPath path = NbtPathArgument.NbtPath.of(pathStr);
+            NbtPathArgument.NbtPath path = parseNbtPath(pathStr);
             String topKey = EntityNbtFilterBridge.extractTopLevelKey(path);
             assertNotNull(topKey, "Expected topKey for " + pathStr);
 
@@ -261,12 +262,12 @@ class FilteringCompoundTagTest {
         assertEquals(Set.of("foo\"bar", "Health"),
                 EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"foo\\\"bar\":1, Health:20.0f}"));
         assertEquals(Set.of("Filter", "Xp"),
-                EntityNbtFilterBridge.extractTopLevelKeysForMatch(NbtPathArgument.NbtPath.of("{Filter:1}.Xp")));
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch(parseNbtPath("{Filter:1}.Xp")));
         assertEquals(Set.of(),
-                EntityNbtFilterBridge.extractTopLevelKeysForMatch(NbtPathArgument.NbtPath.of("{}")));
-        assertNull(EntityNbtFilterBridge.extractTopLevelKeysForMatch(NbtPathArgument.NbtPath.of("{Filter:1}[0]")));
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch(parseNbtPath("{}")));
+        assertNull(EntityNbtFilterBridge.extractTopLevelKeysForMatch(parseNbtPath("{Filter:1}[0]")));
         assertEquals(Set.of("VillagerData"),
-                EntityNbtFilterBridge.extractTopLevelKeysForMatch(NbtPathArgument.NbtPath.of("VillagerData{level:2}.profession")));
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch(parseNbtPath("VillagerData{level:2}.profession")));
 
         // Verify ADR-6 mixin invariants on pre-1.21.6
         assertTrue(NbtPathAccess.class.isAssignableFrom(com.mcfjit.turbo.mixin.MixinNbtPath.class));
@@ -279,10 +280,14 @@ class FilteringCompoundTagTest {
                 "Pre-1.21.6 MixinPlayerFilterGuard must not share a static mutable ListTag");
     }
 
+    private static NbtPathArgument.NbtPath parseNbtPath(String rawPath) throws Exception {
+        return NbtPathArgument.nbtPath().parse(new StringReader(rawPath));
+    }
+
     private static void assertPathKey(String rawPath, String expectedKey) throws Exception {
         assertEquals(expectedKey, EntityNbtFilterBridge.extractTopLevelKey(rawPath),
                 "Raw string extraction failed for: " + rawPath);
-        NbtPathArgument.NbtPath mcPath = NbtPathArgument.NbtPath.of(rawPath);
+        NbtPathArgument.NbtPath mcPath = parseNbtPath(rawPath);
         assertEquals(expectedKey, EntityNbtFilterBridge.extractTopLevelKey(mcPath),
                 "NbtPath extraction failed for: " + rawPath);
     }

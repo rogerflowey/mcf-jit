@@ -14,8 +14,10 @@ import net.minecraft.world.scores.criteria.ObjectiveCriteria;
 //? if <1.21.9 {
 //import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 //? }
-//? if <1.21.5 {
+//? if <1.21.5 && >=1.20.5 {
 //import net.minecraft.core.HolderLookup;
+//import net.minecraft.nbt.CompoundTag;
+//? } else if <1.20.5 {
 //import net.minecraft.nbt.CompoundTag;
 //? }
 import org.spongepowered.asm.mixin.Final;
@@ -132,7 +134,7 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
     //    this.mcfjit$bumpTeamGeneration();
     //    ServerJitManager.invalidateScoreboardAssumptions(this.server, null);
     //}
-    //? } else {
+    //? } else if >=1.20.5 {
     //@Inject(
     //        method = "createData(Lnet/minecraft/nbt/CompoundTag;Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/world/scores/ScoreboardSaveData;",
     //        at = @At("RETURN")
@@ -140,6 +142,22 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
     //private void mcfjit$onCreateData(
     //        CompoundTag tag,
     //        HolderLookup.Provider registries,
+    //        CallbackInfoReturnable<ScoreboardSaveData> cir
+    //) {
+    //    ScoreRuntimeOps.drainIfActive((Scoreboard) (Object) this);
+    //    this.mcfjit$objectiveGeneration++;
+    //    this.mcfjit$bumpNewHolderEpoch();
+    //    this.mcfjit$bumpNonUuidScoreInsertEpoch();
+    //    this.mcfjit$bumpTeamGeneration();
+    //    ServerJitManager.invalidateScoreboardAssumptions(this.server, null);
+    //}
+    //? } else {
+    //@Inject(
+    //        method = "createData(Lnet/minecraft/nbt/CompoundTag;)Lnet/minecraft/world/scores/ScoreboardSaveData;",
+    //        at = @At("RETURN")
+    //)
+    //private void mcfjit$onCreateData(
+    //        CompoundTag tag,
     //        CallbackInfoReturnable<ScoreboardSaveData> cir
     //) {
     //    ScoreRuntimeOps.drainIfActive((Scoreboard) (Object) this);

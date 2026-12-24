@@ -278,7 +278,11 @@ class FabricAuditFixesRegressionTest {
     @Test
     void fastSelectorMatchesVanillaWorldLimitedEmptyTagAndMultiNegatedTypes() throws Exception {
         String[] selectors = {
+                //? if >=1.21 {
                 "@a", "@p", "@r", "@e", "@n", "@e[tag=foo]",
+                //? } else {
+                //"@a", "@p", "@r", "@e", "@e[tag=foo]",
+                //? }
                 "@a[distance=..10]", "@e[distance=5..]", "@e[x=0,y=64,z=0]", "@e[dx=5]"
         };
         for (String raw : selectors) {
@@ -775,12 +779,22 @@ class FabricAuditFixesRegressionTest {
                 return id;
             }
 
+            //? if >=1.20.5 {
             @Override
             public net.minecraft.commands.functions.InstantiatedFunction<CommandSourceStack> instantiate(
                     CompoundTag args, com.mojang.brigadier.CommandDispatcher<CommandSourceStack> dispatcher
             ) {
                 throw new UnsupportedOperationException();
             }
+            //? } else {
+            //@Override
+            //public net.minecraft.commands.functions.InstantiatedFunction<CommandSourceStack> instantiate(
+            //        CompoundTag args, com.mojang.brigadier.CommandDispatcher<CommandSourceStack> dispatcher,
+            //        CommandSourceStack source
+            //) {
+            //    throw new UnsupportedOperationException();
+            //}
+            //? }
         };
     }
 
@@ -1059,6 +1073,7 @@ class FabricAuditFixesRegressionTest {
         CommandFunction<CommandSourceStack> throwingMacro = new CommandFunction<>() {
             @Override
             public net.minecraft.resources.Identifier id() { return fnId; }
+            //? if >=1.20.5 {
             @Override
             public net.minecraft.commands.functions.InstantiatedFunction<CommandSourceStack> instantiate(
                     CompoundTag args, com.mojang.brigadier.CommandDispatcher<CommandSourceStack> dispatcher
@@ -1066,6 +1081,16 @@ class FabricAuditFixesRegressionTest {
                 throw new net.minecraft.commands.FunctionInstantiationException(
                         net.minecraft.network.chat.Component.literal("Missing argument uuid"));
             }
+            //? } else {
+            //@Override
+            //public net.minecraft.commands.functions.InstantiatedFunction<CommandSourceStack> instantiate(
+            //        CompoundTag args, com.mojang.brigadier.CommandDispatcher<CommandSourceStack> dispatcher,
+            //        CommandSourceStack source
+            //) throws net.minecraft.commands.FunctionInstantiationException {
+            //    throw new net.minecraft.commands.FunctionInstantiationException(
+            //            net.minecraft.network.chat.Component.literal("Missing argument uuid"));
+            //}
+            //? }
         };
 
         ServerFunctionLibrary fakeLib = alloc(ServerFunctionLibrary.class);
@@ -1292,6 +1317,7 @@ class FabricAuditFixesRegressionTest {
 
         net.minecraft.commands.functions.MacroFunction<CommandSourceStack> macroFn =
                 new net.minecraft.commands.functions.MacroFunction<>(fnId, List.of(), List.of("id", "target")) {
+                    //? if >=1.20.5 {
                     @Override
                     public net.minecraft.commands.functions.InstantiatedFunction<CommandSourceStack> instantiate(
                             CompoundTag args, com.mojang.brigadier.CommandDispatcher<CommandSourceStack> dispatcher
@@ -1299,6 +1325,16 @@ class FabricAuditFixesRegressionTest {
                         instantiateCalls.incrementAndGet();
                         throw new AssertionError("instantiate() must NOT be called when required params are missing!");
                     }
+                    //? } else {
+                    //@Override
+                    //public net.minecraft.commands.functions.InstantiatedFunction<CommandSourceStack> instantiate(
+                    //        CompoundTag args, com.mojang.brigadier.CommandDispatcher<CommandSourceStack> dispatcher,
+                    //        CommandSourceStack source
+                    //) {
+                    //    instantiateCalls.incrementAndGet();
+                    //    throw new AssertionError("instantiate() must NOT be called when required params are missing!");
+                    //}
+                    //? }
                 };
 
         CompoundTag empty = new CompoundTag();
@@ -1338,10 +1374,17 @@ class FabricAuditFixesRegressionTest {
             //? }
         }
 
+        //? if >=1.20.5 {
         @Override
         public net.minecraft.server.ReloadableServerRegistries.Holder reloadableRegistries() {
             return new net.minecraft.server.ReloadableServerRegistries.Holder(net.minecraft.core.RegistryAccess.EMPTY);
         }
+        //? } else {
+        //@Override
+        //public net.minecraft.world.level.storage.loot.LootDataManager getLootData() {
+        //    return new net.minecraft.world.level.storage.loot.LootDataManager();
+        //}
+        //? }
     }
 
     @Test

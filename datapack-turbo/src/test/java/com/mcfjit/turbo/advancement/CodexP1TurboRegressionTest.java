@@ -20,7 +20,7 @@ import net.minecraft.advancements.criterion.PlayerTrigger;
 import net.minecraft.advancements.criterion.SimpleCriterionTrigger;
 //? if >=1.21.5 {
 import net.minecraft.advancements.criterion.DataComponentMatchers;
-//? } else {
+//? } else if >=1.20.5 {
 //import net.minecraft.core.component.DataComponentPredicate;
 //? }
 import net.minecraft.core.HolderSet;
@@ -79,9 +79,14 @@ class CodexP1TurboRegressionTest {
         uf.setAccessible(true);
         UNSAFE = (Unsafe) uf.get(null);
 
+        //? if >=1.21 {
+        net.minecraft.resources.Identifier dummyId = net.minecraft.resources.Identifier.parse("codex:dummy");
+        //? } else {
+        //net.minecraft.resources.Identifier dummyId = new net.minecraft.resources.Identifier("codex", "dummy");
+        //? }
         Advancement adv = Advancement.Builder.advancement()
-                .build(net.minecraft.resources.Identifier.parse("codex:dummy")).value();
-        DUMMY_ADV = new AdvancementHolder(net.minecraft.resources.Identifier.parse("codex:dummy"), adv);
+                .build(dummyId).value();
+        DUMMY_ADV = new AdvancementHolder(dummyId, adv);
     }
 
     @AfterEach
@@ -143,8 +148,10 @@ class CodexP1TurboRegressionTest {
         HolderSet<Item> hs = HolderSet.direct(Item::builtInRegistryHolder, items);
         //? if >=1.21.5 {
         return new ItemPredicate(Optional.of(hs), MinMaxBounds.Ints.ANY, DataComponentMatchers.ANY);
-        //? } else {
+        //? } else if >=1.20.5 {
         //return new ItemPredicate(Optional.of(hs), MinMaxBounds.Ints.ANY, DataComponentPredicate.EMPTY, Map.of());
+        //? } else {
+        //return new ItemPredicate(Optional.empty(), Optional.of(hs), MinMaxBounds.Ints.ANY, MinMaxBounds.Ints.ANY, List.of(), List.of(), Optional.empty(), Optional.empty());
         //? }
     }
 

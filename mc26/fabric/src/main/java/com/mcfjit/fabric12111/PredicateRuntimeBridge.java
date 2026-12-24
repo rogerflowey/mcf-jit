@@ -1082,6 +1082,121 @@ public final class PredicateRuntimeBridge {
     // 5. ADR-8 ZERO-REPARSE DECODED RESIDUAL PREDICATE + NAMED/INLINE FALLBACKS
     // =========================================================================
 
+    //? if <26.3 {
+    //private record FastEquipSlot(
+    //        net.minecraft.world.entity.EquipmentSlot slot,
+    //        @Nullable net.minecraft.core.HolderSet<net.minecraft.world.item.Item> items,
+    //        net.minecraft.advancements.criterion.MinMaxBounds.Ints count,
+    //        @Nullable net.minecraft.nbt.CompoundTag expectedCustomData,
+    //        @Nullable net.minecraft.advancements.criterion.ItemPredicate fallback
+    //) {
+    //    boolean matches(net.minecraft.world.item.ItemStack stack) {
+    //        if (fallback != null) {
+    //            return fallback.test(stack);
+    //        }
+    //        if (items != null && !stack.is(items)) {
+    //            return false;
+    //        }
+    //        if (!count.matches(stack.getCount())) {
+    //            return false;
+    //        }
+    //        if (expectedCustomData != null) {
+    //            var patch = stack.getComponentsPatch();
+    //            var cd = patch != null ? patch.get(net.minecraft.core.component.DataComponentMap.EMPTY,
+    //                    net.minecraft.core.component.DataComponents.CUSTOM_DATA) : null;
+    //            if (cd == null) {
+    //                return false;
+    //            }
+    //            net.minecraft.nbt.CompoundTag actual =
+    //                    com.mcfjit.turbo.nbt.EntityNbtFilterBridge.readCustomDataReadOnly(cd);
+    //            if (actual == null || !net.minecraft.nbt.NbtUtils.compareNbt(expectedCustomData, actual, true)) {
+    //                return false;
+    //            }
+    //        }
+    //        return true;
+    //    }
+    //}
+    //
+    //static final class FastEquipmentCheck {
+    //    private final FastEquipSlot[] slots;
+    //
+    //    FastEquipmentCheck(FastEquipSlot[] slots) {
+    //        this.slots = slots;
+    //    }
+    //
+    //    boolean test(Entity exec) {
+    //        if (!(exec instanceof LivingEntity living)) {
+    //            return false;
+    //        }
+    //        for (int i = 0; i < slots.length; i++) {
+    //            FastEquipSlot s = slots[i];
+    //            if (!s.matches(living.getItemBySlot(s.slot()))) {
+    //                return false;
+    //            }
+    //        }
+    //        return true;
+    //    }
+    //}
+    //
+    //@Nullable
+    //private static FastEquipSlot buildFastEquipSlot(
+    //        net.minecraft.world.entity.EquipmentSlot slot,
+    //        net.minecraft.advancements.criterion.ItemPredicate pred
+    //) {
+    //    var matchers = pred.components();
+    //    if (matchers.exact().isEmpty()) {
+    //        var partial = matchers.partial();
+    //        if (partial.isEmpty()) {
+    //            return new FastEquipSlot(slot, pred.items().orElse(null), pred.count(), null, null);
+    //        }
+    //        if (partial.size() == 1) {
+    //            var p = partial.get(net.minecraft.core.component.predicates.DataComponentPredicates.CUSTOM_DATA);
+    //            if (p instanceof net.minecraft.core.component.predicates.CustomDataPredicate cdp) {
+    //                net.minecraft.nbt.CompoundTag expected = cdp.value().tag();
+    //                if (!expected.isEmpty()) {
+    //                    return new FastEquipSlot(slot, pred.items().orElse(null), pred.count(), expected, null);
+    //                }
+    //            }
+    //        }
+    //    }
+    //    return new FastEquipSlot(slot, null, pred.count(), null, pred);
+    //}
+    //
+    //@Nullable
+    //private static FastEquipmentCheck tryCompileFastEquipment(LootItemCondition cond) {
+    //    if (!(cond instanceof LootItemEntityPropertyCondition epc)
+    //            || epc.entityTarget() != LootContext.EntityTarget.THIS) {
+    //        return null;
+    //    }
+    //    var ep = epc.predicate().orElse(null);
+    //    if (ep == null || ep.equipment().isEmpty()) {
+    //        return null;
+    //    }
+    //    if (ep.entityType().isPresent() || ep.distanceToPlayer().isPresent() || ep.movement().isPresent()
+    //            || ep.effects().isPresent() || ep.nbt().isPresent() || ep.flags().isPresent()
+    //            || ep.subPredicate().isPresent() || ep.periodicTick().isPresent()
+    //            || ep.vehicle().isPresent() || ep.passenger().isPresent() || ep.targetedEntity().isPresent()
+    //            || ep.team().isPresent() || ep.slots().isPresent() || !ep.components().isEmpty()) {
+    //        return null;
+    //    }
+    //    var loc = ep.location();
+    //    if (loc.located().isPresent() || loc.steppingOn().isPresent()
+    //            || loc.affectsMovement().isPresent()) {
+    //        return null;
+    //    }
+    //    var eq = ep.equipment().get();
+    //    List<FastEquipSlot> list = new ArrayList<>(4);
+    //    eq.head().ifPresent(p -> list.add(buildFastEquipSlot(net.minecraft.world.entity.EquipmentSlot.HEAD, p)));
+    //    eq.chest().ifPresent(p -> list.add(buildFastEquipSlot(net.minecraft.world.entity.EquipmentSlot.CHEST, p)));
+    //    eq.legs().ifPresent(p -> list.add(buildFastEquipSlot(net.minecraft.world.entity.EquipmentSlot.LEGS, p)));
+    //    eq.feet().ifPresent(p -> list.add(buildFastEquipSlot(net.minecraft.world.entity.EquipmentSlot.FEET, p)));
+    //    eq.body().ifPresent(p -> list.add(buildFastEquipSlot(net.minecraft.world.entity.EquipmentSlot.BODY, p)));
+    //    eq.mainhand().ifPresent(p -> list.add(buildFastEquipSlot(net.minecraft.world.entity.EquipmentSlot.MAINHAND, p)));
+    //    eq.offhand().ifPresent(p -> list.add(buildFastEquipSlot(net.minecraft.world.entity.EquipmentSlot.OFFHAND, p)));
+    //    return list.isEmpty() ? null : new FastEquipmentCheck(list.toArray(new FastEquipSlot[0]));
+    //}
+    //? }
+
     public static boolean evalDecodedPredicate(
             JitExecState state,
             ServerLevel level,
@@ -1092,6 +1207,21 @@ public final class PredicateRuntimeBridge {
         if (!(compiledConditionObj instanceof LootItemCondition cond)) {
             return false;
         }
+        //? if <26.3 {
+        //if (cond instanceof LootItemEntityPropertyCondition) {
+        //    ServerRuntimeCaches caches = ServerRuntimeCaches.forStateOrNull(state, level);
+        //    if (caches != null) {
+        //        Optional<FastEquipmentCheck> opt = caches.predFastEquip.get(cond);
+        //        if (opt == null) {
+        //            opt = Optional.ofNullable(tryCompileFastEquipment(cond));
+        //            caches.predFastEquip.put(cond, opt);
+        //        }
+        //        if (opt.isPresent()) {
+        //            return opt.get().test(exec);
+        //        }
+        //    }
+        //}
+        //? }
         if (state != null && state.lootContext instanceof LootContext passthrough) {
             return cond.test(passthrough);
         }

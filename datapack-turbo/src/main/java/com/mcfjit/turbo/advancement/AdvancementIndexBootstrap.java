@@ -40,17 +40,23 @@ public final class AdvancementIndexBootstrap {
                 CriteriaTriggers.RECIPE_CRAFTED,
                 new RecipeCraftedTriggerIndex("recipe_crafted")
         );
+        //? if >=1.20.5 {
         AdvancementIndexRegistry.attach(
                 CriteriaTriggers.CRAFTER_RECIPE_CRAFTED,
                 new RecipeCraftedTriggerIndex("crafter_recipe_crafted")
         );
+        //? }
 
         // 3. PlayerTrigger (LOCATION: 2,804 in BACAP; TICK: 139 in vanilla-refresh; plus other PlayerTriggers)
         AdvancementIndexRegistry.attach(CriteriaTriggers.LOCATION, new PlayerTriggerIndex("location"));
         AdvancementIndexRegistry.attach(CriteriaTriggers.TICK, new PlayerTriggerIndex("tick"));
         AdvancementIndexRegistry.attach(CriteriaTriggers.SLEPT_IN_BED, new PlayerTriggerIndex("slept_in_bed"));
         AdvancementIndexRegistry.attach(CriteriaTriggers.RAID_WIN, new PlayerTriggerIndex("hero_of_the_village"));
+        //? if >=1.20.5 {
         AdvancementIndexRegistry.attach(CriteriaTriggers.RAID_OMEN, new PlayerTriggerIndex("voluntary_exile"));
+        //? } else {
+        //AdvancementIndexRegistry.attach(CriteriaTriggers.BAD_OMEN, new PlayerTriggerIndex("voluntary_exile"));
+        //? }
         AdvancementIndexRegistry.attach(CriteriaTriggers.AVOID_VIBRATION, new PlayerTriggerIndex("avoid_vibration"));
 
         // 4. KilledTrigger
@@ -163,8 +169,8 @@ public final class AdvancementIndexBootstrap {
     ) {
         HolderSet<EntityType<?>> types = PredicateConstraintExtractor.extractRequiredEntityTypes(inst.entity().orElse(null));
         HolderSet<Item> items = null;
-        if (types == null && inst.item().isPresent() && inst.item().get().items().isPresent()) {
-            items = inst.item().get().items().get();
+        if (types == null && inst.item().isPresent()) {
+            items = PredicateConstraintExtractor.extractItemHolderSet(inst.item().get());
         }
         return new EntityEventTriggerIndex.ExtractedConstraint(types, items);
     }

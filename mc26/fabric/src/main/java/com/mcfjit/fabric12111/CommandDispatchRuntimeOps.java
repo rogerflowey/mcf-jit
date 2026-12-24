@@ -38,11 +38,21 @@ import net.minecraft.world.flag.FeatureFlags;
 //import net.minecraft.commands.Commands;
 //? }
 import net.minecraft.commands.arguments.EntityAnchorArgument;
+import net.minecraft.commands.arguments.ResourceArgument;
 import net.minecraft.commands.arguments.coordinates.Coordinates;
 import net.minecraft.commands.arguments.coordinates.LocalCoordinates;
 import net.minecraft.commands.arguments.coordinates.WorldCoordinates;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
+import net.minecraft.core.Holder;
+import net.minecraft.core.particles.ParticleOptions;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.bossevents.CustomBossEvent;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ai.attributes.Attribute;
+import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.commands.execution.CommandQueueEntry;
 import net.minecraft.commands.execution.CustomCommandExecutor;
 import net.minecraft.commands.execution.EntryAction;
@@ -304,10 +314,195 @@ public final class CommandDispatchRuntimeOps {
         return DirectLeafCommandPolicy.isSingleBareMacroVar(trimmed);
     }
 
+    /**
+     * Zero-exception native executor for high-frequency silent RPG leaf commands
+     * ({@code attribute modifier remove}, {@code bossbar set ... players},
+     * {@code effect clear}, {@code particle}). Runs ONLY when {@code css.isSilent()} so
+     * non-silent callers receive 100% exact Vanilla feedback/failure messages.
+     */
+    @FunctionalInterface
+    interface DirectNativeLeaf {
+        boolean tryExecuteSilent(JitExecState state, ServerLevel execLevel, CommandSourceStack css);
+    }
+
+    @Nullable
+    private static DirectNativeLeaf tryBuildDirectNativeLeaf(
+            String root, String trimmedCmd, @Nullable CommandContext<CommandSourceStack> top
+    ) {
+        if (top == null || trimmedCmd == null) return null;
+        try {
+            List<ParsedCommandNode<CommandSourceStack>> nodes = top.getNodes();
+            int n = nodes.size();
+            if ("attribute".equals(root) && n == 6
+                    && "modifier".equals(nodes.get(3).getNode().getName())
+                    && "remove".equals(nodes.get(4).getNode().getName())) {
+                EntitySelector targetSel = top.getArgument("target", EntitySelector.class);
+                Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
+                Identifier modId = top.getArgument("id", Identifier.class);
+                return (state, execLevel, css) -> {
+                    if (!css.isSilent()) return false;
+                    Entity target;
+                    try {
+                        target = targetSel.findSingleEntity(css);
+                    } catch (CommandSyntaxException ex) {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return true;
+                    }
+                    if (!(target instanceof LivingEntity living)) {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return true;
+                    }
+                    AttributeInstance inst = living.getAttribute(attr);
+                    if (inst == null) {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return true;
+                    }
+                    boolean removed = inst.removeModifier(modId);
+                    state.lastSuccess = removed;
+                    state.lastResult = removed ? 1 : 0;
+                    return true;
+                };
+            }
+            if ("bossbar".equals(root) && (n == 4 || n == 5)
+                    && "set".equals(nodes.get(1).getNode().getName())
+                    && "players".equals(nodes.get(3).getNode().getName())) {
+                Identifier barId = top.getArgument("id", Identifier.class);
+                EntitySelector playersSel = n == 5
+                        ? top.getArgument("targets", EntitySelector.class) : null;
+                return (state, execLevel, css) -> {
+                    if (!css.isSilent() || css.getServer() == null) return false;
+                    CustomBossEvent bar = css.getServer().getCustomBossEvents().get(barId);
+                    if (bar == null) {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return true;
+                    }
+                    Collection<ServerPlayer> nextPlayers;
+                    if (playersSel == null) {
+                        nextPlayers = List.of();
+                    } else {
+                        try {
+                            nextPlayers = playersSel.findPlayers(css);
+                        } catch (CommandSyntaxException ex) {
+                            state.lastSuccess = false;
+                            state.lastResult = 0;
+                            return true;
+                        }
+                    }
+                    Collection<ServerPlayer> cur = bar.getPlayers();
+                    if (cur.size() == nextPlayers.size()) {
+                        boolean same = true;
+                        if (!cur.isEmpty()) {
+                            if (cur.size() == 1) {
+                                same = cur.iterator().next() == nextPlayers.iterator().next();
+                            } else {
+                                for (ServerPlayer p : nextPlayers) {
+                                    if (!cur.contains(p)) {
+                                        same = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (same) {
+                            state.lastSuccess = false;
+                            state.lastResult = 0;
+                            return true;
+                        }
+                    }
+                    boolean changed = bar.setPlayers(nextPlayers);
+                    state.lastSuccess = changed;
+                    state.lastResult = changed ? bar.getPlayers().size() : 0;
+                    return true;
+                };
+            }
+            if ("effect".equals(root) && (n == 3 || n == 4)
+                    && "clear".equals(nodes.get(1).getNode().getName())) {
+                //? if >=26.4 {
+                if (n == 4) return null;
+                EntitySelector targetsSel = top.getArgument("targets", EntitySelector.class);
+                Holder<MobEffect> effect = null;
+                //? } else {
+                //EntitySelector targetsSel = top.getArgument("targets", EntitySelector.class);
+                //Holder<MobEffect> effect = n == 4
+                //        ? ResourceArgument.getMobEffect(top, "effect") : null;
+                //? }
+                return (state, execLevel, css) -> {
+                    if (!css.isSilent()) return false;
+                    Collection<? extends Entity> targets;
+                    try {
+                        targets = targetsSel.findEntities(css);
+                    } catch (CommandSyntaxException ex) {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return true;
+                    }
+                    int count = 0;
+                    for (Entity e : targets) {
+                        if (e instanceof LivingEntity living) {
+                            boolean ok = (effect == null)
+                                    ? living.removeAllEffects()
+                                    : living.removeEffect(effect);
+                            if (ok) count++;
+                        }
+                    }
+                    state.lastSuccess = count > 0;
+                    state.lastResult = count;
+                    return true;
+                };
+            }
+            if ("particle".equals(root) && n >= 2 && n <= 8) {
+                ParticleOptions particle = top.getArgument("name", ParticleOptions.class);
+                Coordinates posCoord = n >= 3 ? top.getArgument("pos", Coordinates.class) : null;
+                Coordinates deltaCoord = n >= 4 ? top.getArgument("delta", Coordinates.class) : null;
+                float speed = n >= 5 ? top.getArgument("speed", Float.class) : 0.0f;
+                int count = n >= 6 ? top.getArgument("count", Integer.class) : 0;
+                boolean force = n >= 7 && "force".equals(nodes.get(6).getNode().getName());
+                EntitySelector viewersSel = n == 8 ? top.getArgument("viewers", EntitySelector.class) : null;
+                return (state, execLevel, css) -> {
+                    if (!css.isSilent()) return false;
+                    Vec3 pos = posCoord != null ? posCoord.getPosition(css) : css.getPosition();
+                    Vec3 delta = deltaCoord != null ? deltaCoord.getPosition(css) : Vec3.ZERO;
+                    Collection<ServerPlayer> viewers;
+                    if (viewersSel != null) {
+                        try {
+                            viewers = viewersSel.findPlayers(css);
+                        } catch (CommandSyntaxException ex) {
+                            state.lastSuccess = false;
+                            state.lastResult = 0;
+                            return true;
+                        }
+                    } else if (css.getServer() != null) {
+                        viewers = css.getServer().getPlayerList().getPlayers();
+                    } else {
+                        viewers = execLevel.players();
+                    }
+                    int sent = 0;
+                    for (ServerPlayer player : viewers) {
+                        if (execLevel.sendParticles(player, particle, force, false,
+                                pos.x, pos.y, pos.z, count, delta.x, delta.y, delta.z, speed)) {
+                            sent++;
+                        }
+                    }
+                    state.lastSuccess = sent > 0;
+                    state.lastResult = sent;
+                    return true;
+                };
+            }
+        } catch (Throwable ignored) {
+            // Unexpected argument shape -> fall back cleanly to Vanilla command lambda.
+        }
+        return null;
+    }
+
     private static final class CachedActionMeta {
         final String trimmedCmd;
         final Command<CommandSourceStack> directLeafCmd;
         final CommandContext<CommandSourceStack> directTopCtx;
+        @Nullable final DirectNativeLeaf directNativeLeaf;
         final int leafMode;
         final boolean isDirectLeaf;
         final boolean mayMutateCss;
@@ -330,9 +525,11 @@ public final class CommandDispatchRuntimeOps {
             if (this.leafMode != LEAF_NONE) {
                 this.directLeafCmd = cmd;
                 this.directTopCtx = top;
+                this.directNativeLeaf = tryBuildDirectNativeLeaf(root, trimmedCmd, top);
             } else {
                 this.directLeafCmd = null;
                 this.directTopCtx = null;
+                this.directNativeLeaf = null;
             }
         }
     }
@@ -405,17 +602,31 @@ public final class CommandDispatchRuntimeOps {
         }
     }
 
-    /** Pre-linked compile-time carrier for {@link MacroTemplateSlot} with direct Packrat Tier-4 line caching. */
+    static final int MACRO_CMD_PIC_MAX = 32;
+
+    record MacroCmdPicEntry(
+            String trimmedCmd,
+            @Nullable Object permKey,
+            long cacheEpoch,
+            @Nullable ResolvedFunctionTarget directFn,
+            @Nullable CachedCommandEntry cachedEntry
+    ) {}
+
+    /** Pre-linked compile-time carrier for {@link MacroTemplateSlot} with Tier-4 line cache and bounded {@code $(cmd)} PIC. */
     static final class LinkedMacroSlot {
         final MacroTemplateSlot slot;
         final String normalizedTemplate;
+        final boolean isBareMacroVar;
         volatile Tier4FusedMacroLine<Object> tier4Line;
         volatile long tier4Epoch;
         volatile List<String> tier4FnParams;
+        volatile MacroCmdPicEntry lastPicHit;
+        volatile MacroCmdPicEntry[] cmdPic;
 
         LinkedMacroSlot(MacroTemplateSlot slot) {
             this.slot = slot;
             this.normalizedTemplate = normalizeMacroTemplate(slot.rawTemplate());
+            this.isBareMacroVar = this.normalizedTemplate != null && isSingleBareMacroVar(this.normalizedTemplate);
         }
     }
 
@@ -717,12 +928,12 @@ public final class CommandDispatchRuntimeOps {
     ) {
         if (la.meta.leafMode == LEAF_SAFE) {
             executeDirectLeaf(state, execLevel, la.meta.directLeafCmd, la.meta.directTopCtx,
-                    la.meta.mayMutateCss, la.meta.allowMutableCss, la, la, false);
+                    la.meta.mayMutateCss, la.meta.allowMutableCss, la, la.meta.directNativeLeaf, la, false);
             return;
         }
         if (la.meta.leafMode == LEAF_WATERMARK) {
             executeWatermarkDirectLeaf(state, execLevel, la.meta.directLeafCmd, la.meta.directTopCtx,
-                    la.trimmedCmd, la.chain, la.origUnboundAction, la.meta.allowMutableCss, la, false);
+                    la.trimmedCmd, la.chain, la.origUnboundAction, la.meta.allowMutableCss, la.meta.directNativeLeaf, la, false);
             return;
         }
         if (la.origUnboundAction != null) {
@@ -988,7 +1199,7 @@ public final class CommandDispatchRuntimeOps {
                 return;
             }
             executeDirectLeaf(state, execLevel, lba.directLeafCmd, leafCtx,
-                    lba.mayMutateCss, lba.allowMutableCss, null, lba, true);
+                    lba.mayMutateCss, lba.allowMutableCss, null, null, lba, true);
             if (mgr != null) mgr.recordMacroTemplateFastDispatch();
             return;
         }
@@ -1001,7 +1212,7 @@ public final class CommandDispatchRuntimeOps {
                 return;
             }
             executeWatermarkDirectLeaf(state, execLevel, lba.directLeafCmd, leafCtx,
-                    lba.trimmedCmd, null, null, lba.allowMutableCss, lba, true);
+                    lba.trimmedCmd, null, null, lba.allowMutableCss, null, lba, true);
             if (mgr != null) mgr.recordMacroTemplateFastDispatch();
             return;
         }
@@ -1087,11 +1298,11 @@ public final class CommandDispatchRuntimeOps {
         boolean allowMutableCss = isMutableCssSafeRoot(root);
         if (leafMode == LEAF_SAFE) {
             boolean mayMutateCss = "team".equals(root) || "data".equals(root);
-            executeDirectLeaf(state, execLevel, cmd, top, mayMutateCss, allowMutableCss, null, null, false);
+            executeDirectLeaf(state, execLevel, cmd, top, mayMutateCss, allowMutableCss, null, null, null, false);
             return;
         }
         if (leafMode == LEAF_WATERMARK) {
-            executeWatermarkDirectLeaf(state, execLevel, cmd, top, trimmedCmd, chain, null, allowMutableCss, null, false);
+            executeWatermarkDirectLeaf(state, execLevel, cmd, top, trimmedCmd, chain, null, allowMutableCss, null, null, false);
             return;
         }
         executeChainOnSharedContext(state, execLevel, trimmedCmd, chain);
@@ -1936,12 +2147,12 @@ public final class CommandDispatchRuntimeOps {
         ServerLevel execLevel = resolveMaterializedLevel(state, level);
         List<String> fnParams = fnParamNamesObj instanceof List<?> l ? (List<String>) l : List.of();
         if (rawTemplateObj instanceof LinkedMacroSlot linked) {
-            if (tryExecutePolymorphicMacro(state, execLevel, linked, linked.slot.rawTemplate(), macroArgs, fnParams)) {
+            if (!linked.isBareMacroVar
+                    && tryExecutePolymorphicMacro(state, execLevel, linked, linked.slot.rawTemplate(), macroArgs, fnParams)) {
                 return;
             }
             String expanded = linked.slot.expand(macroArgs, NbtRuntimeOps::stringifyMacroArg);
-            executeUncachedCommand(state, execLevel, expanded);
-            state.invalidateBlockCache();
+            executeMacroCommandWithPic(state, execLevel, linked, expanded);
             return;
         }
         if (rawTemplateObj instanceof MacroTemplateSlot slot) {
@@ -2268,12 +2479,12 @@ public final class CommandDispatchRuntimeOps {
         }
         if (entry.meta.leafMode == LEAF_SAFE) {
             executeDirectLeaf(state, execLevel, entry.meta.directLeafCmd, entry.meta.directTopCtx,
-                    entry.meta.mayMutateCss, entry.meta.allowMutableCss, null, entry, false);
+                    entry.meta.mayMutateCss, entry.meta.allowMutableCss, null, entry.meta.directNativeLeaf, entry, false);
             return;
         }
         if (entry.meta.leafMode == LEAF_WATERMARK) {
             executeWatermarkDirectLeaf(state, execLevel, entry.meta.directLeafCmd, entry.meta.directTopCtx,
-                    entry.trimmedCmd, entry.chain, null, entry.meta.allowMutableCss, entry, false);
+                    entry.trimmedCmd, entry.chain, null, entry.meta.allowMutableCss, entry.meta.directNativeLeaf, entry, false);
             return;
         }
         executeChainOnSharedContext(state, execLevel, entry.trimmedCmd, entry.chain);
@@ -2302,6 +2513,157 @@ public final class CommandDispatchRuntimeOps {
         return view;
     }
 
+    @Nullable
+    private static ResolvedFunctionTarget tryParseSimpleFunctionCommand(
+            String cmd, @Nullable CommandSourceStack permSrc
+    ) {
+        if (permSrc == null || approximatePermLevel(permSrc) < 2) {
+            return null;
+        }
+        if (!cmd.startsWith("function ") || cmd.length() <= 9) {
+            return null;
+        }
+        String rest = cmd.substring(9).trim();
+        if (rest.isEmpty()) {
+            return null;
+        }
+        for (int i = 0, n = rest.length(); i < n; i++) {
+            char c = rest.charAt(i);
+            if (c <= ' ' || c == '\\' || c == '{' || c == '}') {
+                return null;
+            }
+        }
+        try {
+            boolean isTag = rest.charAt(0) == '#';
+            String idPart = isTag ? rest.substring(1) : rest;
+            if (idPart.isEmpty()) return null;
+            ResourceId rid = ResourceId.parse(idPart);
+            return new ResolvedFunctionTarget(rid, idPart, isTag);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static void recordMacroCmdPic(LinkedMacroSlot linked, MacroCmdPicEntry entry) {
+        linked.lastPicHit = entry;
+        MacroCmdPicEntry[] prev = linked.cmdPic;
+        if (prev == null || prev.length == 0 || prev[0].cacheEpoch() != entry.cacheEpoch()) {
+            linked.cmdPic = new MacroCmdPicEntry[]{entry};
+            return;
+        }
+        for (int i = 0; i < prev.length; i++) {
+            MacroCmdPicEntry cur = prev[i];
+            if (cur.trimmedCmd().equals(entry.trimmedCmd()) && Objects.equals(cur.permKey(), entry.permKey())) {
+                return;
+            }
+        }
+        if (prev.length < MACRO_CMD_PIC_MAX) {
+            MacroCmdPicEntry[] next = Arrays.copyOf(prev, prev.length + 1);
+            next[prev.length] = entry;
+            linked.cmdPic = next;
+        } else {
+            MacroCmdPicEntry[] next = Arrays.copyOf(prev, prev.length);
+            next[0] = entry;
+            linked.cmdPic = next;
+        }
+    }
+
+    private static void executeCachedEntryLocal(
+            JitExecState state, ServerLevel execLevel, CachedCommandEntry entry
+    ) {
+        CachedActionMeta m = entry.meta;
+        if (m.leafMode == LEAF_SAFE) {
+            executeDirectLeaf(state, execLevel, m.directLeafCmd, m.directTopCtx,
+                    m.mayMutateCss, m.allowMutableCss, null, m.directNativeLeaf, entry, false);
+        } else if (m.leafMode == LEAF_WATERMARK) {
+            executeWatermarkDirectLeaf(state, execLevel, m.directLeafCmd, m.directTopCtx,
+                    entry.trimmedCmd, entry.chain, null, m.allowMutableCss, m.directNativeLeaf, entry, false);
+        } else {
+            executeChainOnSharedContext(state, execLevel, entry.trimmedCmd, entry.chain);
+        }
+        if (!m.preservesBlockSectionCache) {
+            state.invalidateBlockCache();
+        }
+    }
+
+    private static void executeMacroCommandWithPic(
+            JitExecState state, ServerLevel execLevel, LinkedMacroSlot linked, @Nullable String rawCmd
+    ) {
+        if (rawCmd == null || execLevel == null || execLevel.getServer() == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        String cmd = trimOptionalPrefix(rawCmd.trim());
+        if (cmd.isEmpty()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        MinecraftServer server = execLevel.getServer();
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, execLevel);
+        long epoch = caches.cacheEpoch.get();
+        CommandSourceStack fallbackBase = state != null && state.baseSource instanceof CommandSourceStack b ? b : null;
+        CommandSourceStack permSrc = resolveEffectiveCommandParseSource(state, server, fallbackBase, caches);
+        Object permKey = (state != null && state.cachedEffectivePermSource == permSrc)
+                ? state.cachedEffectivePermKey
+                : (permSrc != null ? Mc26ArgUnpacker.DEFAULT.permissionCacheKey(permSrc) : null);
+
+        MacroCmdPicEntry hit = linked.lastPicHit;
+        if (hit == null || hit.cacheEpoch() != epoch
+                || !hit.trimmedCmd().equals(cmd)
+                || !Objects.equals(hit.permKey(), permKey)) {
+            hit = null;
+            MacroCmdPicEntry[] arr = linked.cmdPic;
+            if (arr != null) {
+                for (int i = 0; i < arr.length; i++) {
+                    MacroCmdPicEntry cand = arr[i];
+                    if (cand.cacheEpoch() == epoch
+                            && cand.trimmedCmd().equals(cmd)
+                            && Objects.equals(cand.permKey(), permKey)) {
+                        hit = cand;
+                        linked.lastPicHit = cand;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (hit != null) {
+            if (hit.directFn() != null) {
+                dispatchResolvedFunction(state, execLevel, hit.directFn(), null);
+                state.invalidateBlockCache();
+                return;
+            }
+            if (hit.cachedEntry() != null) {
+                executeCachedEntryLocal(state, execLevel, hit.cachedEntry());
+                return;
+            }
+        }
+
+        ResolvedFunctionTarget directFn = tryParseSimpleFunctionCommand(cmd, permSrc);
+        if (directFn != null) {
+            recordMacroCmdPic(linked, new MacroCmdPicEntry(cmd, permKey, epoch, directFn, null));
+            dispatchResolvedFunction(state, execLevel, directFn, null);
+            state.invalidateBlockCache();
+            return;
+        }
+
+        ContextChain<CommandSourceStack> chain = permSrc != null
+                ? parseCommandChainForSource(server, permSrc, cmd)
+                : null;
+        if (chain == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        CachedCommandEntry entry = new CachedCommandEntry(cmd, chain, permKey, null);
+        if (cmd.length() <= 256) {
+            recordMacroCmdPic(linked, new MacroCmdPicEntry(cmd, permKey, epoch, null, entry));
+        }
+        executeCachedEntryLocal(state, execLevel, entry);
+    }
+
     private static void executeDirectLeaf(
             JitExecState state,
             ServerLevel execLevel,
@@ -2310,6 +2672,7 @@ public final class CommandDispatchRuntimeOps {
             boolean mayMutateCss,
             boolean allowMutableCss,
             @Nullable LinkedVanillaAction linkedAction,
+            @Nullable DirectNativeLeaf directNativeLeaf,
             @Nullable PermCheckCache permCache,
             boolean permAlreadyChecked
     ) {
@@ -2345,6 +2708,9 @@ public final class CommandDispatchRuntimeOps {
             mutableView.freeze();
         }
         try {
+            if (directNativeLeaf != null && directNativeLeaf.tryExecuteSilent(state, execLevel, css)) {
+                return;
+            }
             CommandContext<CommandSourceStack> bound;
             if (linkedAction != null) {
                 CommandContext<CommandSourceStack> cached = linkedAction.cachedBoundCtx;
@@ -2402,6 +2768,7 @@ public final class CommandDispatchRuntimeOps {
             @Nullable ContextChain<CommandSourceStack> chain,
             @Nullable UnboundEntryAction<CommandSourceStack> fallbackUnbound,
             boolean allowMutableCss,
+            @Nullable DirectNativeLeaf directNativeLeaf,
             @Nullable PermCheckCache permCache,
             boolean permAlreadyChecked
     ) {
@@ -2535,10 +2902,14 @@ public final class CommandDispatchRuntimeOps {
         }
 
         try {
-            CommandContext<CommandSourceStack> bound = topCtx.getSource() == css ? topCtx : topCtx.copyFor(css);
-            int result = leafCmd.run(bound);
-            state.lastSuccess = true;
-            state.lastResult = result;
+            if (directNativeLeaf != null && directNativeLeaf.tryExecuteSilent(state, execLevel, css)) {
+                // Fall through cleanly to finally (watermark drain + css scrub).
+            } else {
+                CommandContext<CommandSourceStack> bound = topCtx.getSource() == css ? topCtx : topCtx.copyFor(css);
+                int result = leafCmd.run(bound);
+                state.lastSuccess = true;
+                state.lastResult = result;
+            }
         } catch (CommandSyntaxException ex) {
             if (!css.isSilent()) {
                 css.sendFailure(ComponentUtils.fromMessage(ex.getRawMessage()));

@@ -35,6 +35,8 @@ import java.util.Set;
 public final class ServerLevelEntityIndex implements EntityIndexAccess {
 
     private static final TypeBucket[] EMPTY_TYPE_BUCKETS = new TypeBucket[0];
+    private static final Entity[] EMPTY_ENTITIES = new Entity[0];
+    private static final int MAX_BITSET_TAGS = 4096;
 
     private static final @Nullable String GET_TEAM_METHOD_NAME = resolveUniqueZeroArgMethod(Entity.class, PlayerTeam.class);
     private static final @Nullable String GET_SCOREBOARD_NAME_METHOD_NAME = resolveUniqueZeroArgMethod(ScoreHolder.class, String.class);
@@ -112,9 +114,12 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         final LinkedHashSet<Entity> entities = new LinkedHashSet<>();
         long maxSeq = -1L;
         boolean inTrackingOrder = true;
+        @Nullable
+        Entity[] cachedArray;
 
         void add(Entity entity, long seq) {
             if (entities.add(entity)) {
+                cachedArray = null;
                 if (seq < maxSeq) {
                     inTrackingOrder = false;
                 } else {
@@ -125,6 +130,7 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
 
         void remove(Entity entity, Reference2LongOpenHashMap<Entity> trackingOrder) {
             if (entities.remove(entity)) {
+                cachedArray = null;
                 int sz = entities.size();
                 if (sz == 0) {
                     maxSeq = -1L;
@@ -149,9 +155,17 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             return entities;
         }
 
-        LinkedHashSet<Entity> orderedEntities(Reference2LongOpenHashMap<Entity> trackingOrder) {
+        Entity[] rawEntitiesArray() {
+            Entity[] arr = this.cachedArray;
+            if (arr != null) return arr;
+            arr = entities.isEmpty() ? EMPTY_ENTITIES : entities.toArray(EMPTY_ENTITIES);
+            this.cachedArray = arr;
+            return arr;
+        }
+
+        Entity[] orderedEntitiesArray(Reference2LongOpenHashMap<Entity> trackingOrder) {
             if (!inTrackingOrder && entities.size() > 1) {
-                Entity[] arr = entities.toArray(new Entity[0]);
+                Entity[] arr = entities.toArray(EMPTY_ENTITIES);
                 Arrays.sort(arr, (a, b) -> Long.compare(trackingOrder.getLong(a), trackingOrder.getLong(b)));
                 entities.clear();
                 for (int i = 0; i < arr.length; i++) {
@@ -159,12 +173,32 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
                 }
                 maxSeq = trackingOrder.getLong(arr[arr.length - 1]);
                 inTrackingOrder = true;
+                cachedArray = arr;
+                return arr;
+            }
+            return rawEntitiesArray();
+        }
+
+        LinkedHashSet<Entity> orderedEntities(Reference2LongOpenHashMap<Entity> trackingOrder) {
+            if (!inTrackingOrder && entities.size() > 1) {
+                Entity[] arr = entities.toArray(EMPTY_ENTITIES);
+                Arrays.sort(arr, (a, b) -> Long.compare(trackingOrder.getLong(a), trackingOrder.getLong(b)));
+                entities.clear();
+                for (int i = 0; i < arr.length; i++) {
+                    entities.add(arr[i]);
+                }
+                maxSeq = trackingOrder.getLong(arr[arr.length - 1]);
+                inTrackingOrder = true;
+                cachedArray = arr;
             }
             return entities;
         }
     }
 
     private final Map<String, TagBucket> byTag = new HashMap<>();
+    private final Map<String, Integer> tagIds = new HashMap<>();
+    private int nextTagId = 0;
+    private int tagRegistryGen = 1;
     private final Map<EntityType<?>, LinkedHashSet<Entity>> byType = new IdentityHashMap<>();
     private final Reference2LongOpenHashMap<Entity> trackingOrder = new Reference2LongOpenHashMap<>();
     private final LinkedHashSet<Entity> customTeamEntities = new LinkedHashSet<>();
@@ -325,6 +359,33 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         }
     }
 
+    @Override
+    public int tagRegistryGeneration() {
+        return tagRegistryGen;
+    }
+
+    @Override
+    public int getTagId(@Nullable String tag) {
+        if (tag == null) return -1;
+        Integer id = tagIds.get(tag);
+        return id == null ? -1 : id;
+    }
+
+    @Override
+    public boolean hasTagIdCapReached() {
+        return nextTagId >= MAX_BITSET_TAGS;
+    }
+
+    int getOrAssignTagId(String tag) {
+        Integer existing = tagIds.get(tag);
+        if (existing != null) return existing;
+        if (nextTagId >= MAX_BITSET_TAGS) return -1;
+        int id = nextTagId++;
+        tagIds.put(tag, id);
+        tagRegistryGen++;
+        return id;
+    }
+
     private void addToTagBucket(String tag, Entity entity, long seq) {
         TagBucket bucket = byTag.get(tag);
         if (bucket == null) {
@@ -332,6 +393,12 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             byTag.put(tag, bucket);
         }
         bucket.add(entity, seq);
+        if (entity.getTags() instanceof ObservingTagSet obs) {
+            int id = getOrAssignTagId(tag);
+            if (id >= 0) {
+                obs.setTagBit(id);
+            }
+        }
     }
 
     private void removeFromTagBucket(String tag, Entity entity) {
@@ -342,6 +409,70 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
                 byTag.remove(tag);
             }
         }
+        if (entity.getTags() instanceof ObservingTagSet obs) {
+            int id = getTagId(tag);
+            if (id >= 0) {
+                obs.clearTagBit(id);
+            }
+        }
+    }
+
+    @Override
+    @Nullable
+    public Entity[] smallestCandidateBucketArray(
+            @Nullable EntityType<?> positiveType,
+            @Nullable Set<String> requiredTags,
+            boolean requireTrackingOrder
+    ) {
+        if (!active) return null;
+        TagBucket bestTag = null;
+        int bestSize = Integer.MAX_VALUE;
+        if (positiveType != null) {
+            LinkedHashSet<Entity> s = byType.get(positiveType);
+            if (s == null || s.isEmpty()) {
+                return EMPTY_ENTITIES;
+            }
+            bestSize = s.size();
+        }
+        if (requiredTags != null && !requiredTags.isEmpty()) {
+            for (String tag : requiredTags) {
+                TagBucket tb = byTag.get(tag);
+                if (tb == null || tb.isEmpty()) {
+                    return EMPTY_ENTITIES;
+                }
+                if (tb.size() < bestSize) {
+                    bestTag = tb;
+                    bestSize = tb.size();
+                }
+            }
+        }
+        if (bestTag != null) {
+            return requireTrackingOrder ? bestTag.orderedEntitiesArray(trackingOrder) : bestTag.rawEntitiesArray();
+        }
+        return null;
+    }
+
+    @Override
+    @Nullable
+    public Entity[] smallestTagBucketArray(
+            @Nullable Set<String> requiredTags,
+            boolean requireTrackingOrder
+    ) {
+        if (!active || requiredTags == null || requiredTags.isEmpty()) return null;
+        TagBucket best = null;
+        int bestSize = Integer.MAX_VALUE;
+        for (String tag : requiredTags) {
+            TagBucket tb = byTag.get(tag);
+            if (tb == null || tb.isEmpty()) {
+                return EMPTY_ENTITIES;
+            }
+            if (tb.size() < bestSize) {
+                best = tb;
+                bestSize = tb.size();
+            }
+        }
+        if (best == null) return null;
+        return requireTrackingOrder ? best.orderedEntitiesArray(trackingOrder) : best.rawEntitiesArray();
     }
 
     public boolean hasEnderDragons() {
@@ -831,6 +962,9 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             }
         }
         byTag.clear();
+        tagIds.clear();
+        nextTagId = 0;
+        tagRegistryGen++;
         byType.clear();
         trackingOrder.clear();
         customTeamEntities.clear();

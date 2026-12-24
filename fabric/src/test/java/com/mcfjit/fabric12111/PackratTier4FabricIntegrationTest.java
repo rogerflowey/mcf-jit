@@ -1873,7 +1873,11 @@ class PackratTier4FabricIntegrationTest {
         CommandDispatcher<CommandSourceStack> dispatcher = new CommandDispatcher<>();
         CommandBuildContext buildCtx = Commands.createValidationContext(
                 net.minecraft.data.registries.VanillaRegistries.createLookup());
+        //? if >=1.20.5 {
         net.minecraft.server.commands.ScoreboardCommand.register(dispatcher, buildCtx);
+        //? } else {
+        //net.minecraft.server.commands.ScoreboardCommand.register(dispatcher);
+        //? }
         net.minecraft.server.commands.data.DataCommands.register(dispatcher);
         net.minecraft.server.commands.ExecuteCommand.register(dispatcher, buildCtx);
         net.minecraft.server.commands.FunctionCommand.register(dispatcher);
@@ -1943,9 +1947,11 @@ class PackratTier4FabricIntegrationTest {
         assertSame(net.minecraft.core.particles.ParticleTypes.FLAME,
                 unpacker.safeCachedArgValue(net.minecraft.core.particles.ParticleTypes.FLAME),
                 "ParticleOptions MUST be allowlisted!");
+        //? if >=1.20.5 {
         net.minecraft.world.inventory.SlotRange slotRange = net.minecraft.world.inventory.SlotRanges.nameToIds("weapon.mainhand");
         assertNotNull(slotRange);
         assertSame(slotRange, unpacker.safeCachedArgValue(slotRange), "SlotRange MUST be allowlisted!");
+        //? }
         assertSame(ObjectiveCriteria.DUMMY, unpacker.safeCachedArgValue(ObjectiveCriteria.DUMMY),
                 "ObjectiveCriteria MUST be allowlisted!");
         assertNull(unpacker.safeCachedArgValue(new ArrayList<>(List.of("mod_mutable"))),
@@ -2303,7 +2309,11 @@ class PackratTier4FabricIntegrationTest {
         CommandDispatcher<CommandSourceStack> dispatcher = new CommandDispatcher<>();
         CommandBuildContext buildCtx = Commands.createValidationContext(
                 net.minecraft.data.registries.VanillaRegistries.createLookup());
+        //? if >=1.20.5 {
         net.minecraft.server.commands.ScoreboardCommand.register(dispatcher, buildCtx);
+        //? } else {
+        //net.minecraft.server.commands.ScoreboardCommand.register(dispatcher);
+        //? }
         attachDispatcherToServer(srv, dispatcher);
 
         RealPackPolishStubLevel level = alloc(RealPackPolishStubLevel.class);
@@ -2440,7 +2450,11 @@ class PackratTier4FabricIntegrationTest {
         CommandDispatcher<CommandSourceStack> dispatcher = new CommandDispatcher<>();
         CommandBuildContext buildCtx = Commands.createValidationContext(
                 net.minecraft.data.registries.VanillaRegistries.createLookup());
+        //? if >=1.20.5 {
         net.minecraft.server.commands.ScoreboardCommand.register(dispatcher, buildCtx);
+        //? } else {
+        //net.minecraft.server.commands.ScoreboardCommand.register(dispatcher);
+        //? }
         net.minecraft.server.commands.data.DataCommands.register(dispatcher);
         net.minecraft.server.commands.ExecuteCommand.register(dispatcher, buildCtx);
         net.minecraft.server.commands.FunctionCommand.register(dispatcher);

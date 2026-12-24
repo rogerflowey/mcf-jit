@@ -51,6 +51,12 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DP_SRC="$ROOT_DIR/evaluation/datapack"
 
 case "$MC_VER" in
+  1.20.4)
+    GRADLE_ROOT="$ROOT_DIR"
+    RUN_DIR="$ROOT_DIR/fabric/versions/$MC_VER/run"
+    PACK_META='{"pack":{"pack_format":26,"description":"MCF-JIT Phase 3 Evaluation Suite"}}'
+    REQUIRED_JAVA_MAJOR=21
+    ;;
   1.21.1)
     GRADLE_ROOT="$ROOT_DIR"
     RUN_DIR="$ROOT_DIR/fabric/versions/$MC_VER/run"
@@ -121,6 +127,34 @@ echo "=== Preparing reproducible real-Mixin evaluation server for MC $MC_VER (wa
 rm -rf "$RUN_DIR/world" "$RUN_DIR/logs" "$OUT_JSON"
 mkdir -p "$RUN_DIR/world/datapacks/mcfjit_eval"
 cp -R "$DP_SRC/." "$RUN_DIR/world/datapacks/mcfjit_eval/"
+
+if [[ "$MC_VER" == 1.20.* ]]; then
+  # MC 1.20.4 (pack_format 26) uses plural datapack folders and requires JSON array for BlockPredicate "blocks".
+  mv "$RUN_DIR/world/datapacks/mcfjit_eval/data/eval/function" \
+     "$RUN_DIR/world/datapacks/mcfjit_eval/data/eval/functions"
+  mv "$RUN_DIR/world/datapacks/mcfjit_eval/data/eval/predicate" \
+     "$RUN_DIR/world/datapacks/mcfjit_eval/data/eval/predicates"
+  python3 - "$RUN_DIR/world/datapacks/mcfjit_eval/data/eval/predicates" <<'PY'
+import glob, json, os, sys
+
+def convert(node):
+    if isinstance(node, list):
+        return [convert(x) for x in node]
+    if isinstance(node, dict):
+        out = {}
+        for k, v in node.items():
+            if k == "blocks" and isinstance(v, str):
+                out[k] = [v]
+            else:
+                out[k] = convert(v)
+        return out
+    return node
+
+for p in glob.glob(os.path.join(sys.argv[1], "*.json")):
+    data = json.load(open(p, "r", encoding="utf-8"))
+    json.dump(convert(data), open(p, "w", encoding="utf-8"), indent=2)
+PY
+fi
 
 if [[ "$MC_VER" == 26.3* || "$MC_VER" == 26.4* ]]; then
   # MC 26.3+ renamed LootItemCondition discriminator key from "condition" to "type"

@@ -543,7 +543,11 @@ public final class Mc121FunctionLifter {
     private static MacroEntryExtract extractMacroEntry(Object rawEntry) {
         if (rawEntry instanceof AccessorMacroEntry acc) {
             StringTemplate st = acc.mcfjit$getTemplate();
+            //? if >=1.20.5 {
             Object ctx = acc.mcfjit$getCompilationContext();
+            //? } else {
+            //Object ctx = null;
+            //? }
             if (st != null) {
                 return new MacroEntryExtract(st, ctx instanceof CommandSourceStack css ? css : null);
             }
@@ -551,11 +555,14 @@ public final class Mc121FunctionLifter {
         if (rawEntry != null && rawEntry.getClass().getName().endsWith("MacroFunction$MacroEntry")) {
             try {
                 Field fTpl = rawEntry.getClass().getDeclaredField("template");
-                Field fCtx = rawEntry.getClass().getDeclaredField("compilationContext");
                 fTpl.setAccessible(true);
-                fCtx.setAccessible(true);
                 StringTemplate st = (StringTemplate) fTpl.get(rawEntry);
-                Object ctx = fCtx.get(rawEntry);
+                Object ctx = null;
+                //? if >=1.20.5 {
+                Field fCtx = rawEntry.getClass().getDeclaredField("compilationContext");
+                fCtx.setAccessible(true);
+                ctx = fCtx.get(rawEntry);
+                //? }
                 if (st != null) {
                     return new MacroEntryExtract(st, ctx instanceof CommandSourceStack css ? css : null);
                 }

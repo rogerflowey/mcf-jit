@@ -12,6 +12,9 @@ import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.lower.ShadowSpillPolicy;
 import com.mcfjit.ir.lower.opt.CfgSsaOptimizer;
 import com.mcfjit.ir.model.*;
+import com.mcfjit.jit.abi.CompiledMacroEntry;
+import com.mcfjit.jit.abi.CompiledPlainEntry;
+import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.abi.RuntimeBridgeContract;
 import com.mcfjit.jit.abi.ShadowSpillMeta;
@@ -160,11 +163,13 @@ public final class McfBytecodeCompiler {
             ConstPool.Builder pool = ConstPool.builder();
             ClassEmitState classState = new ClassEmitState(className, indexed);
             ClassWriter cw = new SafeClassWriter();
-            cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+            cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object",
+                    entryInterfaces(isMacro));
             cw.visitSource(lowered.sourceFile(), null);
 
             emitLoweredMethod(cw, ACC_PUBLIC | ACC_STATIC, entryName, methodDesc, isMacro, lowered, pool, resolver,
                     -1, -1, false, nonPropMap, classState);
+            emitEntryBridges(cw, className, entryName, methodDesc, isMacro, abi);
             emitPendingClassHelpers(cw, classState);
 
             cw.visitEnd();
@@ -196,6 +201,112 @@ public final class McfBytecodeCompiler {
         String className = makeClassName(lowered.id());
         return CfgMethodOutliner.compileOutlinedFunction(
                 this, lowered, resolver, className, entryName, isMacro, splitBudgetBytes, nonPropMap);
+    }
+
+    static String[] entryInterfaces(boolean isMacro) {
+        return new String[]{
+                Type.getInternalName(isMacro ? CompiledMacroEntry.class : CompiledPlainEntry.class)
+        };
+    }
+
+    /**
+     * Emits:
+     * <ol>
+     *   <li>{@code private static volatile Object $mcfjitFaultToken;}</li>
+     *   <li>{@code public static void $runChecked(...)} wrapping {@code entryName} in a zero-cost
+     *       bytecode {@code try/catch(Throwable)} so {@code run}/{@code runMacro} stays completely
+     *       try/catch-free for C2 register allocation while eliminating {@code MethodHandles.catchException}
+     *       ({@code guardWithCatch}) from inter-function {@code INVOKEDYNAMIC} callsites.</li>
+     *   <li>Public no-arg {@code <init>()V} and direct {@link CompiledPlainEntry} /
+     *       {@link CompiledMacroEntry} instance {@code invoke(...)} bridge eliminating
+     *       {@code LambdaForm$MH.invokeExact_MT} on runtime entry and {@code #tag} dispatch loops.</li>
+     * </ol>
+     */
+    static void emitEntryBridges(
+            ClassWriter cw,
+            String className,
+            String entryName,
+            String methodDesc,
+            boolean isMacro,
+            RuntimeAbiSpec abi
+    ) {
+        String stateInternal = abi.execStateInternalName();
+        String levelInternal = abi.levelInternalName();
+        String entityInternal = abi.entityInternalName();
+
+        cw.visitField(ACC_PRIVATE | ACC_STATIC | ACC_VOLATILE,
+                HiddenClassLoader.FAULT_TOKEN_FIELD, "Ljava/lang/Object;", null, null).visitEnd();
+
+        // public <init>() { super(); }
+        MethodVisitor ctor = cw.visitMethod(ACC_PUBLIC, "<init>", "()V", null, null);
+        ctor.visitCode();
+        ctor.visitVarInsn(ALOAD, 0);
+        ctor.visitMethodInsn(INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        ctor.visitInsn(RETURN);
+        ctor.visitMaxs(0, 0);
+        ctor.visitEnd();
+
+        // public static void $runChecked(...)
+        MethodVisitor chk = cw.visitMethod(ACC_PUBLIC | ACC_STATIC,
+                HiddenClassLoader.CHECKED_ENTRY_NAME, methodDesc, null, new String[]{"java/lang/Throwable"});
+        chk.visitCode();
+        Label lStart = new Label();
+        Label lEnd = new Label();
+        Label lHandler = new Label();
+        chk.visitTryCatchBlock(lStart, lEnd, lHandler, "java/lang/Throwable");
+        chk.visitLabel(lStart);
+        chk.visitVarInsn(ALOAD, L_STATE);
+        chk.visitVarInsn(ALOAD, L_LEVEL);
+        chk.visitVarInsn(ALOAD, L_EXECUTOR);
+        chk.visitVarInsn(DLOAD, L_X);
+        chk.visitVarInsn(DLOAD, L_Y);
+        chk.visitVarInsn(DLOAD, L_Z);
+        chk.visitVarInsn(FLOAD, L_YAW);
+        chk.visitVarInsn(FLOAD, L_PITCH);
+        chk.visitVarInsn(ILOAD, L_FLAGS);
+        if (isMacro) {
+            chk.visitVarInsn(ALOAD, L_MACRO);
+        }
+        chk.visitMethodInsn(INVOKESTATIC, className, entryName, methodDesc, false);
+        chk.visitLabel(lEnd);
+        chk.visitInsn(RETURN);
+        chk.visitLabel(lHandler);
+        int exSlot = isMacro ? (L_MACRO + 1) : (L_FLAGS + 1);
+        chk.visitVarInsn(ASTORE, exSlot);
+        chk.visitVarInsn(ALOAD, L_STATE);
+        chk.visitFieldInsn(GETSTATIC, className, HiddenClassLoader.FAULT_TOKEN_FIELD, "Ljava/lang/Object;");
+        chk.visitVarInsn(ALOAD, exSlot);
+        chk.visitMethodInsn(INVOKESTATIC, Type.getInternalName(JitExecState.class), "dispatchCalleeFault",
+                "(L" + stateInternal + ";Ljava/lang/Object;Ljava/lang/Throwable;)V", false);
+        chk.visitInsn(RETURN);
+        chk.visitMaxs(0, 0);
+        chk.visitEnd();
+
+        // public void invoke(JitExecState, Object, Object, d, d, d, f, f, i[, Object[]])
+        String bridgeDesc = isMacro
+                ? "(L" + stateInternal + ";Ljava/lang/Object;Ljava/lang/Object;DDDFFI[Ljava/lang/Object;)V"
+                : "(L" + stateInternal + ";Ljava/lang/Object;Ljava/lang/Object;DDDFFI)V";
+        MethodVisitor br = cw.visitMethod(ACC_PUBLIC, "invoke", bridgeDesc, null, new String[]{"java/lang/Throwable"});
+        br.visitCode();
+        // instance method: slot 0 = this, shift all arg slots by +1
+        br.visitVarInsn(ALOAD, 1);
+        br.visitVarInsn(ALOAD, 2);
+        br.visitTypeInsn(CHECKCAST, levelInternal);
+        br.visitVarInsn(ALOAD, 3);
+        br.visitTypeInsn(CHECKCAST, entityInternal);
+        br.visitVarInsn(DLOAD, 4);
+        br.visitVarInsn(DLOAD, 6);
+        br.visitVarInsn(DLOAD, 8);
+        br.visitVarInsn(FLOAD, 10);
+        br.visitVarInsn(FLOAD, 11);
+        br.visitVarInsn(ILOAD, 12);
+        if (isMacro) {
+            br.visitVarInsn(ALOAD, 13);
+        }
+        br.visitMethodInsn(INVOKESTATIC, className, entryName, methodDesc, false);
+        br.visitInsn(RETURN);
+        br.visitMaxs(0, 0);
+        br.visitEnd();
     }
 
     public CompiledArtifact compileFunction(

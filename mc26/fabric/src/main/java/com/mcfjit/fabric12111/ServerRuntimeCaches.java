@@ -71,6 +71,19 @@ final class ServerRuntimeCaches {
     final AtomicLong reloadEpoch = new AtomicLong(1L);
 
     // Score & Identifier caches
+    private static final int FAST_DIRECT_MAP_MASK = 255;
+    private static final int FAST_SMALL_CACHE_MASK = 63;
+
+    private record FastIdEntry(ResourceId key, Identifier val) {}
+    private record FastHolderEntry(String key, ScoreHolder val) {}
+    private record FastSlotRangeEntry(String key, net.minecraft.world.inventory.SlotRange val) {}
+    private record FastItemPredEntry(String key, Predicate<ItemStack> val) {}
+
+    private final FastIdEntry[] fastResourceIds = new FastIdEntry[FAST_DIRECT_MAP_MASK + 1];
+    private final FastHolderEntry[] fastScoreHolders = new FastHolderEntry[FAST_DIRECT_MAP_MASK + 1];
+    private final FastSlotRangeEntry[] fastSlotRanges = new FastSlotRangeEntry[FAST_SMALL_CACHE_MASK + 1];
+    private final FastItemPredEntry[] fastItemPreds = new FastItemPredEntry[FAST_SMALL_CACHE_MASK + 1];
+
     final BoundedReadCache<String, ScoreHolder> scoreHolders = new BoundedReadCache<>(4096);
     final BoundedReadCache<ResourceId, Identifier> resourceIds = new BoundedReadCache<>(4096);
     final BoundedReadCache<String, Optional<Identifier>> stringIds = new BoundedReadCache<>(4096);
@@ -161,6 +174,9 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<List<String>, Optional<List<Holder<MobEffect>>>> predEffectLists = new BoundedReadCache<>(512);
     final BoundedReadCache<String, Optional<LootItemCondition>> predInlineConds = new BoundedReadCache<>(2048);
     final BoundedReadCache<ResourceId, PredicateRuntimeBridge.CompiledNamedPredicate> selectorPredicates = new BoundedReadCache<>(2048);
+    //? if <26.3 {
+    //final BoundedIdentityCache<Object, Optional<PredicateRuntimeBridge.FastEquipmentCheck>> predFastEquip = new BoundedIdentityCache<>(2048);
+    //? }
 
     // Server-scoped ScoreSlotTable (single-server-thread fast-path + ThreadLocal fallback, ZERO static strong refs!)
     private final ThreadLocal<ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score>> tlScoreCache =
@@ -246,9 +262,19 @@ final class ServerRuntimeCaches {
     }
 
     Identifier toMcId(ResourceId id) {
+        int slot = id.hashCode() & FAST_DIRECT_MAP_MASK;
+        FastIdEntry fast = fastResourceIds[slot];
+        if (fast != null && (fast.key == id || fast.key.equals(id))) {
+            return fast.val;
+        }
         Identifier cached = resourceIds.get(id);
-        if (cached != null) return cached;
-        return resourceIds.computeIfAbsent(id, k -> Identifier.fromNamespaceAndPath(k.namespace(), k.path()));
+        if (cached == null) {
+            cached = resourceIds.computeIfAbsent(id, k -> Identifier.fromNamespaceAndPath(k.namespace(), k.path()));
+        }
+        if (cached != null) {
+            fastResourceIds[slot] = new FastIdEntry(id, cached);
+        }
+        return cached;
     }
 
     @Nullable
@@ -262,9 +288,54 @@ final class ServerRuntimeCaches {
     }
 
     ScoreHolder holderForName(String name) {
+        int slot = name.hashCode() & FAST_DIRECT_MAP_MASK;
+        FastHolderEntry fast = fastScoreHolders[slot];
+        if (fast != null && (fast.key == name || fast.key.equals(name))) {
+            return fast.val;
+        }
         ScoreHolder h = scoreHolders.get(name);
-        if (h != null) return h;
-        return scoreHolders.computeIfAbsent(name, ScoreHolder::forNameOnly);
+        if (h == null) {
+            h = scoreHolders.computeIfAbsent(name, ScoreHolder::forNameOnly);
+        }
+        if (h != null) {
+            fastScoreHolders[slot] = new FastHolderEntry(name, h);
+        }
+        return h;
+    }
+
+    @Nullable
+    net.minecraft.world.inventory.SlotRange slotRangeCached(String slotSpec) {
+        if (slotSpec == null) return null;
+        int slot = slotSpec.hashCode() & FAST_SMALL_CACHE_MASK;
+        FastSlotRangeEntry fast = fastSlotRanges[slot];
+        if (fast != null && (fast.key == slotSpec || fast.key.equals(slotSpec))) {
+            return fast.val;
+        }
+        net.minecraft.world.inventory.SlotRange sr = net.minecraft.world.inventory.SlotRanges.nameToIds(slotSpec);
+        if (sr != null) {
+            fastSlotRanges[slot] = new FastSlotRangeEntry(slotSpec, sr);
+        }
+        return sr;
+    }
+
+    @Nullable
+    Predicate<ItemStack> fastItemPredicateGet(String raw) {
+        if (raw == null) return null;
+        int slot = raw.hashCode() & FAST_SMALL_CACHE_MASK;
+        FastItemPredEntry fast = fastItemPreds[slot];
+        if (fast != null && (fast.key == raw || fast.key.equals(raw))) {
+            return fast.val;
+        }
+        Predicate<ItemStack> cached = itemPredicates.get(raw);
+        if (cached != null) {
+            fastItemPreds[slot] = new FastItemPredEntry(raw, cached);
+        }
+        return cached;
+    }
+
+    void fastItemPredicatePut(String raw, Predicate<ItemStack> pred) {
+        if (raw == null || pred == null) return;
+        fastItemPreds[raw.hashCode() & FAST_SMALL_CACHE_MASK] = new FastItemPredEntry(raw, pred);
     }
 
     /** Clears only the generation-tagged ScoreSlotTable while keeping immutable ScoreHolder name wrappers alive. */
@@ -303,6 +374,8 @@ final class ServerRuntimeCaches {
         compiledPaths.clear();
         itemSpecs.clear();
         itemPredicates.clear();
+        java.util.Arrays.fill(fastSlotRanges, null);
+        java.util.Arrays.fill(fastItemPreds, null);
         opaqueCommands.clear();
         macroCommands.clear();
         packratTier4Lines.clear();
@@ -328,11 +401,16 @@ final class ServerRuntimeCaches {
         predEffectLists.clear();
         predInlineConds.clear();
         selectorPredicates.clear();
+        //? if <26.3 {
+        //predFastEquip.clear();
+        //? }
     }
 
     /** Releases every cached reference cleanly on {@code SERVER_STOPPED} / {@link ServerJitManager#close()}. */
     void clearAll() {
         clearOnReload();
+        java.util.Arrays.fill(fastResourceIds, null);
+        java.util.Arrays.fill(fastScoreHolders, null);
         scoreHolders.clear();
         resourceIds.clear();
         stringIds.clear();

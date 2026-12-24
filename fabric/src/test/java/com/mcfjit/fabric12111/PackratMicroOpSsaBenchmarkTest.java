@@ -509,7 +509,11 @@ class PackratMicroOpSsaBenchmarkTest {
 
         CommandDispatcher<CommandSourceStack> dispatcher = new CommandDispatcher<>();
         CommandBuildContext buildCtx = Commands.createValidationContext(VanillaRegistries.createLookup());
+        //? if >=1.20.5 {
         ScoreboardCommand.register(dispatcher, buildCtx);
+        //? } else {
+        //ScoreboardCommand.register(dispatcher);
+        //? }
         DataCommands.register(dispatcher);
         ExecuteCommand.register(dispatcher, buildCtx);
         TeleportCommand.register(dispatcher);
@@ -883,7 +887,11 @@ class PackratMicroOpSsaBenchmarkTest {
         JitExecState tState = tEnv.newState();
         tState.executionContext = null; // Proves Blueprint direct-leaf bypass needs ZERO ExecutionContext!
         for (int i = 0; i < 256; i++) {
+            //? if >=1.20.5 {
             InstantiatedFunction<CommandSourceStack> inst = vMacroFn.instantiate(vTags[i], vEnv.dispatcher);
+            //? } else {
+            //InstantiatedFunction<CommandSourceStack> inst = vMacroFn.instantiate(vTags[i], vEnv.dispatcher, vEnv.source);
+            //? }
             try (ExecutionContext<CommandSourceStack> ec = newExecutionContext()) {
                 ExecutionContext.queueInitialFunctionCall(ec, inst, vEnv.source, CommandResultCallback.EMPTY);
                 ec.runCommandQueue();
@@ -911,7 +919,11 @@ class PackratMicroOpSsaBenchmarkTest {
         // --- Benchmark: C2 warmup + 3 independent trials ---
         double[] vTrials = measureTrials(3_500, 3_000, resetW1, i -> {
             try {
+                //? if >=1.20.5 {
                 InstantiatedFunction<CommandSourceStack> inst = vMacroFn.instantiate(vTags[i & 255], vEnv.dispatcher);
+                //? } else {
+                //InstantiatedFunction<CommandSourceStack> inst = vMacroFn.instantiate(vTags[i & 255], vEnv.dispatcher, vEnv.source);
+                //? }
                 try (ExecutionContext<CommandSourceStack> ec = newExecutionContext()) {
                     ExecutionContext.queueInitialFunctionCall(ec, inst, vEnv.source, CommandResultCallback.EMPTY);
                     ec.runCommandQueue();

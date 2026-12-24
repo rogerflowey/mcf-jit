@@ -697,8 +697,17 @@ final class DatapackVerifyAndReplayHarness {
         UUID detUuid = UUID.nameUUIDFromBytes(("mcfjit_replay:" + name).getBytes(StandardCharsets.UTF_8));
         GameProfile profile = new GameProfile(detUuid, name);
         ServerPlayer player = new ServerPlayer(server, overworld, profile, ClientInformation.createDefault());
+        //? if >=1.20.5 {
         Connection conn = new Connection(PacketFlow.SERVERBOUND);
         CommonListenerCookie cookie = CommonListenerCookie.createInitial(profile, false);
+        //? } else {
+        //Connection conn = new Connection(PacketFlow.SERVERBOUND) {
+        //    @Override
+        //    public void setListener(net.minecraft.network.PacketListener listener) {
+        //    }
+        //};
+        //CommonListenerCookie cookie = CommonListenerCookie.createInitial(profile);
+        //? }
         player.connection = new ServerGamePacketListenerImpl(server, conn, player, cookie) {
             @Override public void send(Packet<?> packet) {}
             //? if >=1.21.6 {

@@ -10,6 +10,10 @@ import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityAnchorArgument;
+//? if <1.20.5 {
+//import net.minecraft.commands.arguments.SlotArgument;
+//import net.minecraft.core.registries.Registries;
+//? }
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.commands.arguments.item.ItemInput;
@@ -42,8 +46,10 @@ import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.PathfinderMob;
 import net.minecraft.world.entity.SlotAccess;
 import net.minecraft.world.entity.player.Player;
+//? if >=1.20.5 {
 import net.minecraft.world.inventory.SlotRange;
 import net.minecraft.world.inventory.SlotRanges;
+//? }
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 //? if >=1.21.6 {
@@ -1045,12 +1051,19 @@ public final class EntityRuntimeOps {
         //if (entity instanceof Mob mob) {
         //    mob.finalizeSpawn(level, level.getCurrentDifficultyAt(mob.blockPosition()), EntitySpawnReason.COMMAND, null);
         //}
-        //? } else {
+        //? } else if >=1.20.5 {
         //Entity entity = type.create(level);
         //if (entity == null) return null;
         //entity.moveTo(x, y, z, entity.getYRot(), entity.getXRot());
         //if (entity instanceof Mob mob) {
         //    mob.finalizeSpawn(level, level.getCurrentDifficultyAt(mob.blockPosition()), MobSpawnType.COMMAND, null);
+        //}
+        //? } else {
+        //Entity entity = type.create(level);
+        //if (entity == null) return null;
+        //entity.moveTo(x, y, z, entity.getYRot(), entity.getXRot());
+        //if (entity instanceof Mob mob) {
+        //    mob.finalizeSpawn(level, level.getCurrentDifficultyAt(mob.blockPosition()), MobSpawnType.COMMAND, null, null);
         //}
         //? }
         if (!level.tryAddFreshEntityWithPassengers(entity)) {
@@ -1257,7 +1270,7 @@ public final class EntityRuntimeOps {
             if (s.startsWith("@")) {
                 CommandSourceStack permSrc = CommandDispatchRuntimeOps.resolveEffectiveCommandParseSource(
                         state, level.getServer());
-                boolean allowSel = permSrc == null || EntitySelectorParser.allowSelectors(permSrc);
+                boolean allowSel = permSrc == null || CommandDispatchRuntimeOps.allowSelectors(permSrc);
                 if (!allowSel) {
                     targets = List.of();
                 } else if ("@s".equals(s)) {
@@ -1391,9 +1404,17 @@ public final class EntityRuntimeOps {
             String slotSpec,
             String itemPredRaw
     ) {
-        SlotRange slotRange = SlotRanges.nameToIds(slotSpec);
+        //? if >=1.20.5 {
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
+        SlotRange slotRange = caches.slotRangeCached(slotSpec);
         if (slotRange == null) return -1;
-        Predicate<ItemStack> pred = resolveItemPredicate(level, itemPredRaw);
+        Predicate<ItemStack> pred = caches.fastItemPredicateGet(itemPredRaw);
+        if (pred == null) {
+            pred = resolveItemPredicate(level, itemPredRaw);
+            if (pred != null) {
+                caches.fastItemPredicatePut(itemPredRaw, pred);
+            }
+        }
         if (pred == null) return -1;
 
         List<Entity> targets;
@@ -1428,6 +1449,9 @@ public final class EntityRuntimeOps {
             }
         }
         return total;
+        //? } else {
+        //return -1;
+        //? }
     }
 
     public static void invokeItemEntityOp(
@@ -1435,10 +1459,9 @@ public final class EntityRuntimeOps {
             Object refObj, boolean nonPlayer, int opMode, String slotSpec, String itemSpec, int count, Object rawCmdObj
     ) {
         if (opMode == 0 && count >= 1 && slotSpec != null && itemSpec != null && !itemSpec.isEmpty()) {
-            SlotRange slotRange = SlotRanges.nameToIds(slotSpec);
+            int slotId = resolveSingleSlotId(slotSpec);
             Optional<ItemInput> optItem = parseItemCached(level, itemSpec);
-            if (slotRange != null && slotRange.size() == 1 && optItem.isPresent()) {
-                int slotId = slotRange.slots().getInt(0);
+            if (slotId >= 0 && optItem.isPresent()) {
                 List<Entity> targets = SelectorRuntimeOps.resolveEntitiesObj(refObj, level, exec, x, y, z, null, List.of());
                 int changed = 0;
                 try {
@@ -1469,6 +1492,21 @@ public final class EntityRuntimeOps {
         CommandDispatchRuntimeOps.executeCachedCommand(state, level, rawCmd, false);
     }
 
+    private static int resolveSingleSlotId(String slotSpec) {
+        //? if >=1.20.5 {
+        SlotRange slotRange = SlotRanges.nameToIds(slotSpec);
+        return (slotRange != null && slotRange.size() == 1) ? slotRange.slots().getInt(0) : -1;
+        //? } else {
+        //try {
+        //    StringReader reader = new StringReader(slotSpec);
+        //    Integer id = SlotArgument.slot().parse(reader);
+        //    return (id != null && !reader.canRead()) ? id : -1;
+        //} catch (Exception ignored) {
+        //    return -1;
+        //}
+        //? }
+    }
+
     static Predicate<ItemStack> resolveItemPredicate(ServerLevel level, String raw) {
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
         return caches.itemPredicates.computeIfAbsent(raw, s -> {
@@ -1485,8 +1523,14 @@ public final class EntityRuntimeOps {
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
         Optional<ItemInput> opt = caches.itemSpecs.computeIfAbsent(spec, s -> {
             try {
+                //? if >=1.20.5 {
                 ItemParser.ItemResult res = new ItemParser(level.registryAccess()).parse(new StringReader(s));
                 return Optional.of(new ItemInput(res.item(), res.components()));
+                //? } else {
+                //ItemParser.ItemResult res = ItemParser.parseForItem(
+                //        level.registryAccess().lookupOrThrow(Registries.ITEM), new StringReader(s));
+                //return Optional.of(new ItemInput(res.item(), res.nbt()));
+                //? }
             } catch (Exception e) {
                 return Optional.empty();
             }

@@ -18,7 +18,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up JDK 21 (Shared Cores + Fabric Loom 1.13.6 + MC 1.21.x)
+      - name: Set up JDK 21 (Shared Cores + Fabric Loom 1.13.6 + MC 1.20.4 & 1.21.x)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -27,7 +27,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run full unit test suite & build all 8 remapped Fabric JARs (MC 1.21.1, 1.21.4, 1.21.8, 1.21.11)
+      - name: Run full unit test suite & build all 10 remapped Fabric JARs (MC 1.20.4, 1.21.1, 1.21.4, 1.21.8, 1.21.11)
         run: >
           ./gradlew
           :mcf-ir:test :mcf-brigadier-frontend:test :mcf-jit-codegen:test
@@ -35,7 +35,7 @@ jobs:
           :datapack-turbo:chiseledTest :fabric:chiseledTest
           :datapack-turbo:chiseledRemapJar :fabric:chiseledRemapJar
 
-      - name: Verify 5 zero-MC core JARs & 8 MC 1.21.x production remapped JARs
+      - name: Verify 5 zero-MC core JARs & 10 MC 1.20.4/1.21.x production remapped JARs
         run: |
           python3 - <<'PY'
           import hashlib, os, zipfile
@@ -53,7 +53,7 @@ jobs:
                           if core == "mcf-brigadier-frontend":
                               assert b"org/objectweb/asm/" not in raw, f"ASM leaked into frontend {jars[-1]}:{n}"
 
-          versions = ["1.21.1", "1.21.4", "1.21.8", "1.21.11"]
+          versions = ["1.20.4", "1.21.1", "1.21.4", "1.21.8", "1.21.11"]
           count = 0
           for v in versions:
               turbo_dir = f"datapack-turbo/versions/{v}/build/libs"
@@ -94,16 +94,17 @@ jobs:
                           assert not any(tok in n for tok in ("BenchmarkServerHarness", "ConformanceServerHarness", "DatapackVerifyAndReplayHarness", "WorldSnapshotDumper")), f"Harness class leaked into {f_path}:{n}"
               print(f"Verified {v}: {t_path} ({os.path.getsize(t_path)} B) + {f_path} ({os.path.getsize(f_path)} B)")
               count += 2
-          assert count == 8, f"Expected 8 JARs, got {count}"
-          print("Verified 8 MC 1.21.x production remapped JARs cleanly.")
+          assert count == 10, f"Expected 10 JARs, got {count}"
+          print("Verified 10 MC 1.20.4 & 1.21.x production remapped JARs cleanly.")
           PY
 
-      - name: Run real-Mixin headless conformance server (MC 1.21.1 & 1.21.11, -Dmcfjit.verify=true)
+      - name: Run real-Mixin headless conformance server (MC 1.20.4, 1.21.1 & 1.21.11, -Dmcfjit.verify=true)
         run: |
+          ./scripts/run-conformance.sh 1.20.4
           ./scripts/run-conformance.sh 1.21.1
           ./scripts/run-conformance.sh 1.21.11
 
-      - name: Upload all 8 built MC 1.21.x mod JARs
+      - name: Upload all 10 built MC 1.20.4 & 1.21.x mod JARs
         uses: actions/upload-artifact@v4
         with:
           name: mcf-jit-and-datapack-turbo-mc121

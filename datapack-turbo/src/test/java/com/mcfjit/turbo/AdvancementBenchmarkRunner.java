@@ -18,7 +18,9 @@ import net.minecraft.advancements.CriteriaTriggers;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
+//? if >=1.20.5 {
 import net.minecraft.core.component.DataComponents;
+//? }
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.Packet;
@@ -45,7 +47,12 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.Enchantments;
+//? if >=1.20.5 {
 import net.minecraft.world.item.enchantment.ItemEnchantments;
+//? } else {
+//import net.minecraft.world.item.EnchantedBookItem;
+//import net.minecraft.world.item.enchantment.EnchantmentInstance;
+//? }
 //? if >=1.21.2 {
 import net.minecraft.world.item.equipment.trim.ArmorTrim;
 import net.minecraft.world.item.equipment.trim.TrimMaterial;
@@ -368,9 +375,15 @@ public final class AdvancementBenchmarkRunner {
             ItemStack copy = stack.copy();
             if (!copy.isEmpty()) {
                 player.getInventory().setItem(slot % 36, copy);
+                //? if >=1.20.5 {
                 if (copy.get(DataComponents.TRIM) != null) {
                     player.setItemSlot(net.minecraft.world.entity.EquipmentSlot.CHEST, copy.copy());
                 }
+                //? } else {
+                //if (ArmorTrim.getTrim(server.registryAccess(), copy, false).isPresent()) {
+                //    player.setItemSlot(net.minecraft.world.entity.EquipmentSlot.CHEST, copy.copy());
+                //}
+                //? }
                 slot++;
             }
             CriteriaTriggers.INVENTORY_CHANGED.trigger(player, player.getInventory(), copy);
@@ -430,8 +443,17 @@ public final class AdvancementBenchmarkRunner {
     private static ServerPlayer createBenchPlayer(MinecraftServer server, ServerLevel level, String name) {
         GameProfile profile = new GameProfile(UUID.randomUUID(), name);
         ServerPlayer player = new ServerPlayer(server, level, profile, ClientInformation.createDefault());
+        //? if >=1.20.5 {
         Connection conn = new Connection(PacketFlow.SERVERBOUND);
         CommonListenerCookie cookie = CommonListenerCookie.createInitial(profile, false);
+        //? } else {
+        //Connection conn = new Connection(PacketFlow.SERVERBOUND) {
+        //    @Override
+        //    public void setListener(net.minecraft.network.PacketListener listener) {
+        //    }
+        //};
+        //CommonListenerCookie cookie = CommonListenerCookie.createInitial(profile);
+        //? }
         player.connection = new ServerGamePacketListenerImpl(server, conn, player, cookie) {
             @Override
             public void send(Packet<?> packet) {
@@ -622,22 +644,30 @@ public final class AdvancementBenchmarkRunner {
         //? if >=1.21.2 {
         Registry<Enchantment> enchReg = server.registryAccess().lookupOrThrow(Registries.ENCHANTMENT);
         enchReg.get(Enchantments.SHARPNESS).ifPresent(h -> enchSword.enchant(h, 5));
-        //? } else {
+        //? } else if >=1.20.5 {
         //Registry<Enchantment> enchReg = server.registryAccess().registryOrThrow(Registries.ENCHANTMENT);
         //enchReg.getHolder(Enchantments.SHARPNESS).ifPresent(h -> enchSword.enchant(h, 5));
+        //? } else {
+        //enchSword.enchant(Enchantments.SHARPNESS, 5);
         //? }
         list.add(enchSword);
 
         ItemStack enchBook = new ItemStack(Items.ENCHANTED_BOOK);
         //? if >=1.21.2 {
         enchReg.get(Enchantments.MENDING).ifPresent(h -> {
-        //? } else {
-        //enchReg.getHolder(Enchantments.MENDING).ifPresent(h -> {
-        //? }
             ItemEnchantments.Mutable mut = new ItemEnchantments.Mutable(ItemEnchantments.EMPTY);
             mut.set(h, 1);
             enchBook.set(DataComponents.STORED_ENCHANTMENTS, mut.toImmutable());
         });
+        //? } else if >=1.20.5 {
+        //enchReg.getHolder(Enchantments.MENDING).ifPresent(h -> {
+        //    ItemEnchantments.Mutable mut = new ItemEnchantments.Mutable(ItemEnchantments.EMPTY);
+        //    mut.set(h, 1);
+        //    enchBook.set(DataComponents.STORED_ENCHANTMENTS, mut.toImmutable());
+        //});
+        //? } else {
+        //EnchantedBookItem.addEnchantment(enchBook, new EnchantmentInstance(Enchantments.MENDING, 1));
+        //? }
         list.add(enchBook);
 
         ItemStack trimmed = new ItemStack(Items.IRON_CHESTPLATE);
@@ -653,7 +683,11 @@ public final class AdvancementBenchmarkRunner {
         //Holder<TrimPattern> pat = patReg.getHolder(TrimPatterns.SENTRY).orElse(null);
         //? }
         if (mat != null && pat != null) {
+            //? if >=1.20.5 {
             trimmed.set(DataComponents.TRIM, new ArmorTrim(mat, pat));
+            //? } else {
+            //ArmorTrim.setTrim(server.registryAccess(), trimmed, new ArmorTrim(mat, pat));
+            //? }
         }
         list.add(trimmed);
         return list;
@@ -696,10 +730,15 @@ public final class AdvancementBenchmarkRunner {
         for (String id : ids) {
             out.add(ResourceKey.create(Registries.RECIPE, net.minecraft.resources.Identifier.parse(id)));
         }
-        //? } else {
+        //? } else if >=1.21 {
         //List<net.minecraft.resources.Identifier> out = new ArrayList<>(ids.length);
         //for (String id : ids) {
         //    out.add(net.minecraft.resources.Identifier.parse(id));
+        //}
+        //? } else {
+        //List<net.minecraft.resources.Identifier> out = new ArrayList<>(ids.length);
+        //for (String id : ids) {
+        //    out.add(new net.minecraft.resources.Identifier(id));
         //}
         //? }
         return Collections.unmodifiableList(out);

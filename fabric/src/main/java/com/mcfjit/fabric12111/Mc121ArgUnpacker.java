@@ -63,7 +63,9 @@ import net.minecraft.server.permissions.PermissionSetSupplier;
 import net.minecraft.server.permissions.PermissionSetUnion;
 //? }
 import net.minecraft.tags.TagKey;
+//? if >=1.20.5 {
 import net.minecraft.world.inventory.SlotRange;
+//? }
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
@@ -111,7 +113,13 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     //? }
     private static final Field F_ES_PLAYER_NAME = findField(EntitySelector.class, "playerName");
     private static final Field F_ES_ENTITY_UUID = findField(EntitySelector.class, "entityUUID");
+    //? if >=1.20.5 {
     private static final Field F_ES_PREDS = findField(EntitySelector.class, "contextFreePredicates");
+    //? } else {
+    //private static final Field F_ES_PREDS = findField(EntitySelector.class, "predicate");
+    //static final Object DEFAULT_ES_PRED = probeDefaultSelectorPredicate("@s");
+    //static final Object ALIVE_ES_PRED = probeDefaultSelectorPredicate("@e");
+    //? }
     private static final Field F_ES_RANGE = findField(EntitySelector.class, "range");
     private static final Field F_ES_AABB = findField(EntitySelector.class, "aabb");
     private static final Field F_ES_POSITION = findField(EntitySelector.class, "position");
@@ -246,7 +254,9 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
                 || type instanceof GameModeArgument
                 || type instanceof ScoreboardSlotArgument
                 || type instanceof SlotArgument
+                //? if >=1.20.5 {
                 || type instanceof SlotsArgument
+                //? }
                 || type instanceof TeamArgument
                 || type instanceof TimeArgument
                 || type instanceof UuidArgument
@@ -522,12 +532,19 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         if (uuid != null) {
             return safeParseSelectorPlan(uuid.toString());
         }
-        List<?> preds = (List<?>) readField(es, F_ES_PREDS);
         Object aabb = readField(es, F_ES_AABB);
         MinMaxBounds.Doubles range = (MinMaxBounds.Doubles) readField(es, F_ES_RANGE);
         Object typeTest = readField(es, F_ES_TYPE);
         boolean hasRange = range != null && !range.isAny();
+        //? if >=1.20.5 {
+        List<?> preds = (List<?>) readField(es, F_ES_PREDS);
         boolean hasPreds = preds != null && !preds.isEmpty();
+        //? } else {
+        //Object pred = readField(es, F_ES_PREDS);
+        //boolean hasPreds = pred != null
+        //        && pred != DEFAULT_ES_PRED
+        //        && !(es.includesEntities() && !es.isSelfSelector() && pred == ALIVE_ES_PRED);
+        //? }
         if (hasPreds || aabb != null) {
             return null; // Opaque predicates or bounding box without raw text -> fail closed!
         }
@@ -587,9 +604,13 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
                 return null;
             }
         } else {
+            //? if >=1.21 {
             if (limit == 1 && order == EntitySelectorParser.ORDER_NEAREST) {
                 base = "@n";
             } else if (order == EntitySelector.ORDER_ARBITRARY) {
+            //? } else {
+            //if (order == EntitySelector.ORDER_ARBITRARY) {
+            //? }
                 base = "@e";
             } else if (order == EntitySelectorParser.ORDER_NEAREST) {
                 base = "@e";
@@ -1103,7 +1124,7 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     public Object decodeResidualPredicate(JsonElement residualJson) {
         if (residualJson == null || residualJson.isJsonNull()) return null;
         try {
-            return LootItemCondition.DIRECT_CODEC.parse(predicateJsonOps, residualJson).result().orElse(null);
+            return PredicateRuntimeBridge.conditionCodec().parse(predicateJsonOps, residualJson).result().orElse(null);
         } catch (RuntimeException ex) {
             return null;
         }
@@ -1112,7 +1133,7 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     @Nullable
     private JsonElement encodeCondition(LootItemCondition cond) {
         try {
-            DataResult<JsonElement> res = LootItemCondition.DIRECT_CODEC.encodeStart(predicateJsonOps, cond);
+            DataResult<JsonElement> res = PredicateRuntimeBridge.conditionCodec().encodeStart(predicateJsonOps, cond);
             return res.result().orElse(null);
         } catch (RuntimeException ex) {
             return null;
@@ -1325,7 +1346,9 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
                 || parsed instanceof ResourceOrTagArgument.Result<?>
                 || parsed instanceof ResourceOrTagKeyArgument.Result<?>
                 || parsed instanceof ParticleOptions
+                //? if >=1.20.5 {
                 || parsed instanceof SlotRange
+                //? }
                 || parsed instanceof ObjectiveCriteria
                 || parsed instanceof Component
                 || parsed instanceof OperationArgument.Operation
@@ -1432,6 +1455,19 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         @Override public void display(@Nullable Component display) {}
         @Override public void numberFormatOverride(@Nullable NumberFormat format) {}
     }
+
+    //? if <1.20.5 {
+    //@Nullable
+    //private static Object probeDefaultSelectorPredicate(String raw) {
+    //    if (F_ES_PREDS == null) return null;
+    //    try {
+    //        EntitySelector sel = new EntitySelectorParser(new com.mojang.brigadier.StringReader(raw), true).parse();
+    //        return readField(sel, F_ES_PREDS);
+    //    } catch (Throwable ignored) {
+    //        return null;
+    //    }
+    //}
+    //? }
 
     @Nullable
     private static Field findField(Class<?> cls, String name) {

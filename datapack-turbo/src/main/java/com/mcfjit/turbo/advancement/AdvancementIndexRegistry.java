@@ -178,12 +178,18 @@ public final class AdvancementIndexRegistry {
     public static String resolveTriggerName(SimpleCriterionTrigger<?> trigger) {
         if (trigger == CriteriaTriggers.INVENTORY_CHANGED) return "inventory_changed";
         if (trigger == CriteriaTriggers.RECIPE_CRAFTED) return "recipe_crafted";
+        //? if >=1.20.5 {
         if (trigger == CriteriaTriggers.CRAFTER_RECIPE_CRAFTED) return "crafter_recipe_crafted";
+        //? }
         if (trigger == CriteriaTriggers.LOCATION) return "location";
         if (trigger == CriteriaTriggers.TICK) return "tick";
         if (trigger == CriteriaTriggers.SLEPT_IN_BED) return "slept_in_bed";
         if (trigger == CriteriaTriggers.RAID_WIN) return "hero_of_the_village";
+        //? if >=1.20.5 {
         if (trigger == CriteriaTriggers.RAID_OMEN) return "voluntary_exile";
+        //? } else {
+        //if (trigger == CriteriaTriggers.BAD_OMEN) return "voluntary_exile";
+        //? }
         if (trigger == CriteriaTriggers.AVOID_VIBRATION) return "avoid_vibration";
         if (trigger == CriteriaTriggers.PLAYER_KILLED_ENTITY) return "player_killed_entity";
         if (trigger == CriteriaTriggers.ENTITY_KILLED_PLAYER) return "entity_killed_player";

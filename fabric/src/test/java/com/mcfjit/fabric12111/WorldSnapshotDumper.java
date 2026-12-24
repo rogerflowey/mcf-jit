@@ -219,7 +219,7 @@ final class WorldSnapshotDumper {
                             if (bs.hasBlockEntity()) {
                                 BlockEntity be = ow.getBlockEntity(pos);
                                 if (be != null) {
-                                    CompoundTag beTag = be.saveWithFullMetadata(ow.registryAccess());
+                                    CompoundTag beTag = NbtRuntimeOps.saveBlockEntityFullMetadata(ow, be);
                                     beStr = "|be=" + canonicalizeCompound(beTag, false);
                                 }
                             }

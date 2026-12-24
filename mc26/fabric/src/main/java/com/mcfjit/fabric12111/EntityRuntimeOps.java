@@ -1314,9 +1314,16 @@ public final class EntityRuntimeOps {
             String slotSpec,
             String itemPredRaw
     ) {
-        SlotRange slotRange = SlotRanges.nameToIds(slotSpec);
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
+        SlotRange slotRange = caches.slotRangeCached(slotSpec);
         if (slotRange == null) return -1;
-        Predicate<ItemStack> pred = resolveItemPredicate(level, itemPredRaw);
+        Predicate<ItemStack> pred = caches.fastItemPredicateGet(itemPredRaw);
+        if (pred == null) {
+            pred = resolveItemPredicate(level, itemPredRaw);
+            if (pred != null) {
+                caches.fastItemPredicatePut(itemPredRaw, pred);
+            }
+        }
         if (pred == null) return -1;
 
         List<Entity> targets;
@@ -1358,7 +1365,7 @@ public final class EntityRuntimeOps {
             Object refObj, boolean nonPlayer, int opMode, String slotSpec, String itemSpec, int count, Object rawCmdObj
     ) {
         if (opMode == 0 && count >= 1 && slotSpec != null && itemSpec != null && !itemSpec.isEmpty()) {
-            SlotRange slotRange = SlotRanges.nameToIds(slotSpec);
+            SlotRange slotRange = ServerRuntimeCaches.forLevel(level).slotRangeCached(slotSpec);
             Optional<ItemInput> optItem = parseItemCached(level, itemSpec);
             if (slotRange != null && slotRange.size() == 1 && optItem.isPresent()) {
                 int slotId = slotRange.slots().getInt(0);

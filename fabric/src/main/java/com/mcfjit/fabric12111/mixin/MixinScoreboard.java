@@ -378,13 +378,25 @@ public abstract class MixinScoreboard implements TrackableScoreboard, ShadowSpil
             ScoreRuntimeOps.drainPendingSpills((Scoreboard) (Object) this);
         }
     }
-    //? } else {
+    //? } else if >=1.20.5 {
     //@Inject(
     //        method = "savePlayerScores",
     //        at = @At("HEAD")
     //)
     //private void mcfjit$beforeSavePlayerScores(
     //        net.minecraft.core.HolderLookup.Provider registries,
+    //        CallbackInfoReturnable<net.minecraft.nbt.ListTag> cir
+    //) {
+    //    if (this.mcfjit$activeSpillState != null) {
+    //        ScoreRuntimeOps.drainPendingSpills((Scoreboard) (Object) this);
+    //    }
+    //}
+    //? } else {
+    //@Inject(
+    //        method = "savePlayerScores",
+    //        at = @At("HEAD")
+    //)
+    //private void mcfjit$beforeSavePlayerScores(
     //        CallbackInfoReturnable<net.minecraft.nbt.ListTag> cir
     //) {
     //    if (this.mcfjit$activeSpillState != null) {

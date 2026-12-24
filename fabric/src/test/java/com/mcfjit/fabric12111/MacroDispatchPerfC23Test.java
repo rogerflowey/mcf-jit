@@ -168,8 +168,12 @@ class MacroDispatchPerfC23Test {
         //@Override public boolean hurtServer(ServerLevel level, net.minecraft.world.damagesource.DamageSource src, float amt) { return false; }
         //@Override protected void readAdditionalSaveData(CompoundTag tag) {}
         //@Override protected void addAdditionalSaveData(CompoundTag tag) {}
-        //? } else {
+        //? } else if >=1.20.5 {
         //@Override protected void defineSynchedData(net.minecraft.network.syncher.SynchedEntityData.Builder b) {}
+        //@Override protected void readAdditionalSaveData(CompoundTag tag) {}
+        //@Override protected void addAdditionalSaveData(CompoundTag tag) {}
+        //? } else {
+        //@Override protected void defineSynchedData() {}
         //@Override protected void readAdditionalSaveData(CompoundTag tag) {}
         //@Override protected void addAdditionalSaveData(CompoundTag tag) {}
         //? }

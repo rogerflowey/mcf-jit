@@ -81,8 +81,29 @@ public final class JitExecState {
     public Object matLevel;
     public int matAnchor;
 
+    /**
+     * Zero-overhead callee fault-isolation handler invoked ONLY when a compiled function throws
+     * from {@code $runChecked}, eliminating per-edge {@code MethodHandles.catchException} /
+     * {@code guardWithCatch} {@code LambdaForm} wrappers on hot {@code INVOKEDYNAMIC} callsites.
+     */
+    @FunctionalInterface
+    public interface CalleeFaultHandler {
+        void onCalleeFault(Object slotToken, Throwable cause) throws Throwable;
+    }
+
     /** Optional host reference (e.g. TieredCallSiteRuntime / TieredJitEngine) for predicates and dynamic macros. */
     public Object runtimeHost;
+    /** Active fault handler for compiled {@code $runChecked} entry bridges (cleared on {@link #scrub()}). */
+    public CalleeFaultHandler calleeFaultHandler;
+
+    public static void dispatchCalleeFault(JitExecState state, Object slotToken, Throwable cause) throws Throwable {
+        CalleeFaultHandler handler = state != null ? state.calleeFaultHandler : null;
+        if (handler != null && slotToken != null) {
+            handler.onCalleeFault(slotToken, cause);
+            return;
+        }
+        throw cause;
+    }
 
     // ADR-2 / ADR-3 / ADR-8 zero-hot-path-cost adapter slots (never passed in hot method signatures)
     /** Original entry {@code CommandSourceStack} template preserving permissions, sender, and silent flag. */
@@ -405,6 +426,7 @@ public final class JitExecState {
         this.matLevel = null;
         this.matAnchor = AnchorKind.FEET.flagBit();
         this.runtimeHost = null;
+        this.calleeFaultHandler = null;
         this.baseSource = null;
         this.executionContext = null;
         this.lootContext = null;
@@ -455,6 +477,7 @@ public final class JitExecState {
         this.matLevel = null;
         this.matAnchor = AnchorKind.FEET.flagBit();
         this.runtimeHost = null;
+        this.calleeFaultHandler = null;
         this.baseSource = null;
         this.executionContext = null;
         this.lootContext = null;

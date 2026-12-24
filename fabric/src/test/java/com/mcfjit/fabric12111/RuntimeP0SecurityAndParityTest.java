@@ -11,7 +11,9 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.RegistryAccess;
+//? if >=1.20.5 {
 import net.minecraft.core.component.DataComponents;
+//? }
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.*;
 import net.minecraft.network.chat.Component;
@@ -32,7 +34,9 @@ import net.minecraft.world.entity.SlotAccess;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+//? if >=1.20.5 {
 import net.minecraft.world.item.component.CustomData;
+//? }
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntityType;
@@ -231,9 +235,17 @@ class RuntimeP0SecurityAndParityTest {
             payload.putInt("score", scoreVal);
             payload.putString("label", labelVal);
         }
-        //? } else {
+        //? } else if >=1.20.5 {
         //@Override
         //protected void saveAdditional(CompoundTag tag, net.minecraft.core.HolderLookup.Provider registries) {
+        //    CompoundTag payload = new CompoundTag();
+        //    payload.putInt("score", scoreVal);
+        //    payload.putString("label", labelVal);
+        //    tag.put("payload", payload);
+        //}
+        //? } else {
+        //@Override
+        //protected void saveAdditional(CompoundTag tag) {
         //    CompoundTag payload = new CompoundTag();
         //    payload.putInt("score", scoreVal);
         //    payload.putString("label", labelVal);
@@ -264,7 +276,11 @@ class RuntimeP0SecurityAndParityTest {
 
         @Override
         public SlotAccess getSlot(int slot) {
-            return slot == 0 ? SlotAccess.of(() -> stack, s -> stack = s) : null;
+            if (slot != 0) return null;
+            return new SlotAccess() {
+                @Override public ItemStack get() { return stack; }
+                @Override public boolean set(ItemStack s) { stack = s; return true; }
+            };
         }
     }
 
@@ -468,6 +484,7 @@ class RuntimeP0SecurityAndParityTest {
 
     @Test
     void p1_44_fastEntityNbtReadUsesCapitalItemForItemEntityAndRequiresNamespacedCustomData() {
+        //? if >=1.20.5 {
         CompoundTag custom = new CompoundTag();
         custom.putInt("magic", 999);
         ItemStack stack = new ItemStack(Items.DIAMOND);
@@ -508,5 +525,6 @@ class RuntimeP0SecurityAndParityTest {
         assertEquals(999, NbtRuntimeOps.tagInt((NumericTag) hitDisplay));
         assertEquals(Boolean.TRUE, NbtRuntimeOps.tryFastEntityDataExists(
                 itemDisplay, CompiledPath.parse("item.components.\"minecraft:custom_data\".magic")));
+        //? }
     }
 }

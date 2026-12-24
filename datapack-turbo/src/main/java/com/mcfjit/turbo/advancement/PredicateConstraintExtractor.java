@@ -6,7 +6,12 @@ import net.minecraft.advancements.criterion.EntityFlagsPredicate;
 import net.minecraft.advancements.criterion.EntityPredicate;
 import net.minecraft.advancements.criterion.EntitySubPredicate;
 import net.minecraft.advancements.criterion.EntityTypePredicate;
+//? if >=1.20.5 {
 import net.minecraft.advancements.criterion.GameTypePredicate;
+//? } else {
+//import net.minecraft.core.registries.BuiltInRegistries;
+//import net.minecraft.world.level.GameType;
+//? }
 import net.minecraft.advancements.criterion.ItemPredicate;
 import net.minecraft.advancements.criterion.LocationPredicate;
 import net.minecraft.advancements.criterion.MinMaxBounds;
@@ -110,6 +115,24 @@ public final class PredicateConstraintExtractor {
     }
 
     /**
+     * Extracts the required {@link Item} {@link HolderSet} from an {@link ItemPredicate}, handling
+     * MC 1.20.4's separate {@code items} and {@code tag} fields uniformly.
+     */
+    @Nullable
+    public static HolderSet<Item> extractItemHolderSet(@Nullable ItemPredicate pred) {
+        if (pred == null) return null;
+        if (pred.items().isPresent()) {
+            return pred.items().get();
+        }
+        //? if <1.20.5 {
+        //if (pred.tag().isPresent()) {
+        //    return BuiltInRegistries.ITEM.getOrCreateTag(pred.tag().get());
+        //}
+        //? }
+        return null;
+    }
+
+    /**
      * Extracts a required {@link Block} {@link HolderSet} (at zero offset) from a location
      * {@link ContextAwarePredicate} (used by {@code ItemUsedOnLocationTrigger}).
      */
@@ -124,8 +147,15 @@ public final class PredicateConstraintExtractor {
                     && BlockPos.ZERO.equals(lc.offset())
                     && lc.predicate().isPresent()) {
                 Optional<BlockPredicate> bp = lc.predicate().get().block();
-                if (bp.isPresent() && bp.get().blocks().isPresent()) {
-                    return bp.get().blocks().get();
+                if (bp.isPresent()) {
+                    if (bp.get().blocks().isPresent()) {
+                        return bp.get().blocks().get();
+                    }
+                    //? if <1.20.5 {
+                    //if (bp.get().tag().isPresent()) {
+                    //    return BuiltInRegistries.BLOCK.getOrCreateTag(bp.get().tag().get());
+                    //}
+                    //? }
                 }
             }
         }
@@ -141,9 +171,9 @@ public final class PredicateConstraintExtractor {
         if (locationPred == null) return null;
         for (LootItemCondition cond : PredicateDeterminism.flattenConjuncts(locationPred)) {
             if (cond instanceof MatchTool mt && mt.predicate().isPresent()) {
-                ItemPredicate ip = mt.predicate().get();
-                if (ip.items().isPresent()) {
-                    return ip.items().get();
+                HolderSet<Item> items = extractItemHolderSet(mt.predicate().get());
+                if (items != null) {
+                    return items;
                 }
             }
         }
@@ -157,7 +187,11 @@ public final class PredicateConstraintExtractor {
             List<net.minecraft.resources.Identifier> requiredDoneAdvancements,
             @Nullable GateSpec gateSpec,
             @Nullable ResourceKey<Level> requiredDimension,
+            //? if >=1.20.5 {
             @Nullable HolderSet<Biome> requiredBiomes,
+            //? } else {
+            //@Nullable ResourceKey<Biome> requiredBiome,
+            //? }
             boolean requiresStructure,
             @Nullable FastRejectEnvelope fastReject
     ) {
@@ -180,7 +214,11 @@ public final class PredicateConstraintExtractor {
             @Nullable MinMaxBounds.Doubles xBounds,
             @Nullable MinMaxBounds.Doubles yBounds,
             @Nullable MinMaxBounds.Doubles zBounds,
+            //? if >=1.20.5 {
             @Nullable GameTypePredicate gameType,
+            //? } else {
+            //@Nullable GameType gameType,
+            //? }
             boolean requiresVehicle,
             boolean requiresPassenger,
             @Nullable EntityFlagsPredicate flags
@@ -191,8 +229,10 @@ public final class PredicateConstraintExtractor {
             if (zBounds != null && !zBounds.matches(player.getZ())) return false;
             //? if >=1.21.5 {
             if (gameType != null && !gameType.matches(player.gameMode())) return false;
-            //? } else {
+            //? } else if >=1.20.5 {
             //if (gameType != null && !gameType.matches(player.gameMode.getGameModeForPlayer())) return false;
+            //? } else {
+            //if (gameType != null && player.gameMode.getGameModeForPlayer() != gameType) return false;
             //? }
             if (requiresVehicle && player.getVehicle() == null) return false;
             if (requiresPassenger && player.getPassengers().isEmpty()) return false;
@@ -212,18 +252,30 @@ public final class PredicateConstraintExtractor {
 
         List<net.minecraft.resources.Identifier> requiredAdvs = null;
         List<ConditionReference> refGates = null;
+        //? if >=1.20.5 {
         List<ResourceKey<LootItemCondition>> refKeys = null;
+        //? } else {
+        //List<net.minecraft.resources.Identifier> refKeys = null;
+        //? }
         ValueCheckCondition firstDetValueCheck = null;
         PredicateDeterminism.CanonicalValueCheckKey firstDetValueCheckKey = null;
 
         ResourceKey<Level> dimension = null;
+        //? if >=1.20.5 {
         HolderSet<Biome> biomes = null;
+        //? } else {
+        //ResourceKey<Biome> biome = null;
+        //? }
         boolean requiresStructure = false;
 
         MinMaxBounds.Doubles xBounds = null;
         MinMaxBounds.Doubles yBounds = null;
         MinMaxBounds.Doubles zBounds = null;
+        //? if >=1.20.5 {
         GameTypePredicate gameType = null;
+        //? } else {
+        //GameType gameType = null;
+        //? }
         boolean requiresVehicle = false;
         boolean requiresPassenger = false;
         EntityFlagsPredicate flags = null;
@@ -248,30 +300,52 @@ public final class PredicateConstraintExtractor {
                     dimension = lp.dimension().get();
                 }
                 if (BlockPos.ZERO.equals(lc.offset())) {
+                    //? if >=1.20.5 {
                     if (biomes == null && lp.biomes().isPresent()) {
                         biomes = lp.biomes().get();
                     }
                     if (lp.structures().isPresent()) {
                         requiresStructure = true;
                     }
+                    //? } else {
+                    //if (biome == null && lp.biome().isPresent()) {
+                    //    biome = lp.biome().get();
+                    //}
+                    //if (lp.structure().isPresent()) {
+                    //    requiresStructure = true;
+                    //}
+                    //? }
                 }
             } else if (cond instanceof LootItemEntityPropertyCondition epc
                     && epc.entityTarget() == LootContext.EntityTarget.THIS
                     && epc.predicate().isPresent()) {
                 EntityPredicate ep = epc.predicate().get();
 
+                //? if >=1.20.5 {
                 Optional<LocationPredicate> locatedOpt = ep.location().located();
+                //? } else {
+                //Optional<LocationPredicate> locatedOpt = ep.location();
+                //? }
                 if (locatedOpt.isPresent()) {
                     LocationPredicate lp = locatedOpt.get();
                     if (dimension == null && lp.dimension().isPresent()) {
                         dimension = lp.dimension().get();
                     }
+                    //? if >=1.20.5 {
                     if (biomes == null && lp.biomes().isPresent()) {
                         biomes = lp.biomes().get();
                     }
                     if (lp.structures().isPresent()) {
                         requiresStructure = true;
                     }
+                    //? } else {
+                    //if (biome == null && lp.biome().isPresent()) {
+                    //    biome = lp.biome().get();
+                    //}
+                    //if (lp.structure().isPresent()) {
+                    //    requiresStructure = true;
+                    //}
+                    //? }
                     if (lp.position().isPresent()) {
                         Object posPred = lp.position().get();
                         MinMaxBounds.Doubles px;
@@ -292,7 +366,11 @@ public final class PredicateConstraintExtractor {
                     }
                 }
 
+                //? if >=1.20.5 {
                 Optional<LocationPredicate> stepOpt = ep.location().steppingOn();
+                //? } else {
+                //Optional<LocationPredicate> stepOpt = ep.steppingOnLocation();
+                //? }
                 if (dimension == null && stepOpt.isPresent() && stepOpt.get().dimension().isPresent()) {
                     dimension = stepOpt.get().dimension().get();
                 }
@@ -309,9 +387,15 @@ public final class PredicateConstraintExtractor {
 
                 Optional<EntitySubPredicate> subOpt = ep.subPredicate();
                 if (subOpt.isPresent() && subOpt.get() instanceof PlayerPredicate pp) {
+                    //? if >=1.20.5 {
                     if (gameType == null && !pp.gameType().equals(GameTypePredicate.ANY)) {
                         gameType = pp.gameType();
                     }
+                    //? } else {
+                    //if (gameType == null && pp.gameType().isPresent()) {
+                    //    gameType = pp.gameType().get();
+                    //}
+                    //? }
                     Map<net.minecraft.resources.Identifier, ?> advs = pp.advancements();
                     if (!advs.isEmpty()) {
                         for (Map.Entry<net.minecraft.resources.Identifier, ?> entry : advs.entrySet()) {
@@ -344,7 +428,11 @@ public final class PredicateConstraintExtractor {
                 requiredAdvs == null ? List.of() : List.copyOf(requiredAdvs),
                 gateSpec,
                 dimension,
+                //? if >=1.20.5 {
                 biomes,
+                //? } else {
+                //biome,
+                //? }
                 requiresStructure,
                 envelope
         );

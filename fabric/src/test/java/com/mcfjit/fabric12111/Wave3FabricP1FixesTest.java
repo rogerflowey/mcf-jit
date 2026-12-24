@@ -17,8 +17,10 @@ import net.minecraft.commands.functions.InstantiatedFunction;
 import net.minecraft.commands.functions.MacroFunction;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
+//? if >=1.20.5 {
 import net.minecraft.core.component.DataComponentMap;
 import net.minecraft.core.component.DataComponents;
+//? }
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.StringTag;
@@ -189,6 +191,7 @@ final class Wave3FabricP1FixesTest {
         assertEquals(-1, BlockRuntimeOps.checkBlocksRegion(level, 0, 10, 0, 0, 10, 0, 10, 10, 10, true),
                 "void_air in source MUST NOT be skipped in masked mode");
 
+        //? if >=1.20.5 {
         // (c) BlockEntity.components() differences MUST return -1 even when saveCustomOnly() is equal!
         blocks.clear();
         BlockPos srcChest = new BlockPos(2, 10, 2);
@@ -207,6 +210,7 @@ final class Wave3FabricP1FixesTest {
         be2.compMap = DataComponentMap.builder().set(DataComponents.CUSTOM_NAME, Component.literal("BoxA")).build();
         assertEquals(1, BlockRuntimeOps.checkBlocksRegion(level, 2, 10, 2, 2, 10, 2, 12, 10, 12, false),
                 "BlockEntities with matching components() and custom NBT MUST return 1");
+        //? }
     }
 
     // ---- P1-36: Teleport parity (removed entities, passengers, cross-dim facing) ----
@@ -584,12 +588,21 @@ final class Wave3FabricP1FixesTest {
         //StubDummyFn(net.minecraft.resources.ResourceLocation id) { this.fnId = id; }
         //@Override public net.minecraft.resources.ResourceLocation id() { return fnId; }
         //? }
+        //? if >=1.20.5 {
         @Override
         public InstantiatedFunction<CommandSourceStack> instantiate(
                 CompoundTag args, CommandDispatcher<CommandSourceStack> disp
         ) {
             return null;
         }
+        //? } else {
+        //@Override
+        //public InstantiatedFunction<CommandSourceStack> instantiate(
+        //        CompoundTag args, CommandDispatcher<CommandSourceStack> disp, CommandSourceStack source
+        //) {
+        //    return null;
+        //}
+        //? }
     }
 
     static class StubServer extends DedicatedServer {
@@ -710,10 +723,14 @@ final class Wave3FabricP1FixesTest {
     }
 
     static final class StubBlockEntity extends BlockEntity {
+        //? if >=1.20.5 {
         DataComponentMap compMap;
 
         StubBlockEntity() { super(null, null, null); }
         @Override public DataComponentMap components() { return compMap; }
+        //? } else {
+        //StubBlockEntity() { super(null, null, null); }
+        //? }
     }
 
     static class StubMob extends Mob {
@@ -783,7 +800,11 @@ final class Wave3FabricP1FixesTest {
         Brightness brightnessOverride;
 
         StubDisplay() { super(null, null); }
+        //? if >=1.20.5 {
         @Override protected void defineSynchedData(net.minecraft.network.syncher.SynchedEntityData.Builder b) {}
+        //? } else {
+        //@Override protected void defineSynchedData() {}
+        //? }
         @Override protected void updateRenderSubState(boolean b, float f) {}
         @Override public Brightness mcfjit$getBrightnessOverride() { return brightnessOverride; }
         @Override public void mcfjit$setBrightnessOverride(Brightness b) { brightnessOverride = b; }
@@ -826,12 +847,21 @@ final class Wave3FabricP1FixesTest {
         //net.minecraft.resources.ResourceLocation fnId;
         //@Override public net.minecraft.resources.ResourceLocation id() { return fnId; }
         //? }
+        //? if >=1.20.5 {
         @Override
         public InstantiatedFunction<CommandSourceStack> instantiate(
                 CompoundTag args, CommandDispatcher<CommandSourceStack> disp
         ) throws FunctionInstantiationException {
             throw new FunctionInstantiationException(Component.literal("missing arg x"));
         }
+        //? } else {
+        //@Override
+        //public InstantiatedFunction<CommandSourceStack> instantiate(
+        //        CompoundTag args, CommandDispatcher<CommandSourceStack> disp, CommandSourceStack source
+        //) throws FunctionInstantiationException {
+        //    throw new FunctionInstantiationException(Component.literal("missing arg x"));
+        //}
+        //? }
     }
 
     static final class StubCss extends CommandSourceStack {

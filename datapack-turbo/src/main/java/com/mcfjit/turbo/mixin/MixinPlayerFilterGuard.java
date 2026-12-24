@@ -4,7 +4,9 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mcfjit.turbo.nbt.FilteringCompoundTag;
+//? if >=1.20.5 {
 import net.minecraft.core.HolderLookup;
+//? }
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.world.entity.player.Inventory;
@@ -43,6 +45,7 @@ public abstract class MixinPlayerFilterGuard {
         return original.call(instance, listTag);
     }
 
+    //? if >=1.20.5 {
     @WrapOperation(
             method = "addAdditionalSaveData(Lnet/minecraft/nbt/CompoundTag;)V",
             at = @At(
@@ -61,4 +64,23 @@ public abstract class MixinPlayerFilterGuard {
         }
         return original.call(instance, registries);
     }
+    //? } else {
+    //@WrapOperation(
+    //        method = "addAdditionalSaveData(Lnet/minecraft/nbt/CompoundTag;)V",
+    //        at = @At(
+    //                value = "INVOKE",
+    //                target = "Lnet/minecraft/world/inventory/PlayerEnderChestContainer;createTag()Lnet/minecraft/nbt/ListTag;"
+    //        )
+    //)
+    //private ListTag dpturbo$skipEnderItemsIfUnwanted(
+    //        PlayerEnderChestContainer instance,
+    //        Operation<ListTag> original,
+    //        @Local(argsOnly = true) CompoundTag nbt
+    //) {
+    //    if (FilteringCompoundTag.shouldSkipKey(nbt, "EnderItems")) {
+    //        return new ListTag();
+    //    }
+    //    return original.call(instance);
+    //}
+    //? }
 }

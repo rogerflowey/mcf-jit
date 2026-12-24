@@ -20,13 +20,13 @@ include(":mcf-jit-codegen")
 include(":mcf-jit-runtime")
 include(":datapack-turbo-common")
 
-// Transition LTS (MC 1.21.1 - 1.21.11)
+// Transition LTS (MC 1.20.4 & 1.21.1 - 1.21.11)
 include(":datapack-turbo")
 include(":fabric")
 
 stonecutter {
     shared {
-        versions("1.21.1", "1.21.4", "1.21.8", "1.21.11")
+        versions("1.20.4", "1.21.1", "1.21.4", "1.21.8", "1.21.11")
         vcsVersion = "1.21.11"
     }
     create(":datapack-turbo")

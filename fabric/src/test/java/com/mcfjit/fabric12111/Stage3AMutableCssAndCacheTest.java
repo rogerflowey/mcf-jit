@@ -815,7 +815,11 @@ class Stage3AMutableCssAndCacheTest {
         AtomicReference<Entity> receivedExec = new AtomicReference<>();
 
         EntitySelector spySelector = new EntitySelector(
+                //? if >=1.20.5 {
                 10, true, false, List.of(),
+                //? } else {
+                //10, true, false, e -> true,
+                //? }
                 net.minecraft.advancements.criterion.MinMaxBounds.Doubles.ANY,
                 pos -> pos, null, EntitySelector.ORDER_ARBITRARY, false, null, null, null, true
         ) {

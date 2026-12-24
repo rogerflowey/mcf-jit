@@ -4,9 +4,11 @@ plugins {
 }
 
 val mcVersion = stonecutter.current.version
+val isPre1205 = stonecutter.eval(mcVersion, "<1.20.5")
 group = "com.mcfjit.fabric"
 
 val fabricApiVersion = when (mcVersion) {
+    "1.20.4" -> "0.97.3+1.20.4"
     "1.21.1" -> "0.116.19+1.21.1"
     "1.21.4" -> "0.119.4+1.21.4"
     "1.21.8" -> "0.136.1+1.21.8"
@@ -15,6 +17,7 @@ val fabricApiVersion = when (mcVersion) {
 }
 
 val minecraftDependency = when (mcVersion) {
+    "1.20.4" -> "1.20.4"
     "1.21.1" -> ">=1.21 <=1.21.1"
     "1.21.4" -> "1.21.4"
     "1.21.8" -> "1.21.8"
@@ -24,6 +27,12 @@ val minecraftDependency = when (mcVersion) {
 
 base {
     archivesName.set("mcf-jit-fabric-$mcVersion")
+}
+
+if (isPre1205) {
+    tasks.named<JavaCompile>("compileJava") {
+        exclude("com/mcfjit/fabric12111/mixin/AccessorCustomData.java")
+    }
 }
 
 dependencies {

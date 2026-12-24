@@ -564,11 +564,14 @@ final class BuiltInPredicateHandlers {
         Map<String, String> exactStateProps = new LinkedHashMap<>();
         boolean explicitEmptyFluids = false;
 
+        boolean hasFluidsKey = false;
+        boolean hasTagKey = false;
         for (var e : m.entrySet()) {
             String k = e.getKey();
             PredJsonNode v = e.getValue();
             switch (k) {
-                case "fluids" -> {
+                case "fluids", "fluid" -> {
+                    hasFluidsKey = true;
                     List<String> specs = parseIdOrTagList(v);
                     if (specs == null) return null;
                     if (specs.isEmpty()) explicitEmptyFluids = true;
@@ -576,6 +579,13 @@ final class BuiltInPredicateHandlers {
                         if (s.startsWith("#")) fluidTags.add(s.substring(1));
                         else fluidIds.add(s);
                     }
+                }
+                case "tag" -> {
+                    hasTagKey = true;
+                    String s = asStringOrNull(v);
+                    if (s == null || s.isEmpty()) return null;
+                    String norm = s.startsWith("#") ? LoweringContext.normalizeId(s.substring(1)) : LoweringContext.normalizeId(s);
+                    fluidTags.add(norm);
                 }
                 case "state" -> {
                     if (v == null || !v.isObject()) return null;
@@ -589,6 +599,9 @@ final class BuiltInPredicateHandlers {
                     return null;
                 }
             }
+        }
+        if (hasFluidsKey && hasTagKey) {
+            return null;
         }
         if (explicitEmptyFluids && fluidIds.isEmpty() && fluidTags.isEmpty()) {
             return Expr.FALSE;

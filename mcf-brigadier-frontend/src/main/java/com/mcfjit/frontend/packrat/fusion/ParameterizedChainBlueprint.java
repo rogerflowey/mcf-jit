@@ -1,6 +1,7 @@
 package com.mcfjit.frontend.packrat.fusion;
 
 import com.mcfjit.frontend.McArgUnpacker;
+import com.mcfjit.frontend.packrat.brigadier.BrigadierCompat;
 import com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule;
 import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.ir.model.BlockMatcher;
@@ -642,7 +643,7 @@ public final class ParameterizedChainBlueprint<S> {
             }
             try {
                 StringReader reader = new StringReader(text);
-                Object parsed = ((ArgumentType) argType).parse(reader, source);
+                Object parsed = BrigadierCompat.parseArgument((ArgumentType<?>) argType, reader, source);
                 if (reader.canRead()) {
                     return null;
                 }
@@ -984,7 +985,7 @@ public final class ParameterizedChainBlueprint<S> {
             }
             try {
                 StringReader reader = new StringReader(formatted);
-                Object parsed = ((ArgumentType) argType).parse(reader, source);
+                Object parsed = BrigadierCompat.parseArgument((ArgumentType<?>) argType, reader, source);
                 if (reader.canRead()) {
                     return null;
                 }
@@ -1070,7 +1071,7 @@ public final class ParameterizedChainBlueprint<S> {
                     : (lo == null ? "" : lo.toString()) + ".." + (hi == null ? "" : hi.toString());
             try {
                 StringReader reader = new StringReader(formatted);
-                Object parsed = ((ArgumentType) argType).parse(reader, source);
+                Object parsed = BrigadierCompat.parseArgument((ArgumentType<?>) argType, reader, source);
                 if (reader.canRead()) {
                     return null;
                 }
@@ -1148,7 +1149,7 @@ public final class ParameterizedChainBlueprint<S> {
                     : (lo == null ? "" : lo.toString()) + ".." + (hi == null ? "" : hi.toString());
             try {
                 StringReader reader = new StringReader(formatted);
-                Object parsed = ((ArgumentType) argType).parse(reader, source);
+                Object parsed = BrigadierCompat.parseArgument((ArgumentType<?>) argType, reader, source);
                 if (reader.canRead()) {
                     return null;
                 }
@@ -1295,7 +1296,7 @@ public final class ParameterizedChainBlueprint<S> {
             }
             try {
                 StringReader reader = new StringReader(formatted);
-                Object parsed = ((ArgumentType) argType).parse(reader, source);
+                Object parsed = BrigadierCompat.parseArgument((ArgumentType<?>) argType, reader, source);
                 if (reader.canRead()) return null;
                 Object stored = parsed != null ? parsed : OpaqueArgumentRule.NULL_PARSED_VALUE;
                 if (stored == OpaqueArgumentRule.NULL_PARSED_VALUE || isKnownImmutableStaticArg(stored)) {

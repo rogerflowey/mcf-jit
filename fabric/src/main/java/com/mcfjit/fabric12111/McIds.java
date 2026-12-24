@@ -17,11 +17,19 @@ final class McIds {
     private McIds() {}
 
     static net.minecraft.resources.Identifier fromNamespaceAndPath(String namespace, String path) {
+        //? if >=1.21 {
         return net.minecraft.resources.Identifier.fromNamespaceAndPath(namespace, path);
+        //? } else {
+        //return new net.minecraft.resources.Identifier(namespace, path);
+        //? }
     }
 
     static net.minecraft.resources.Identifier parse(String raw) {
+        //? if >=1.21 {
         return net.minecraft.resources.Identifier.parse(raw);
+        //? } else {
+        //return new net.minecraft.resources.Identifier(raw);
+        //? }
     }
 
     @Nullable
@@ -40,7 +48,7 @@ final class McIds {
     }
 
     static net.minecraft.resources.Identifier toMcId(ResourceId id) {
-        return net.minecraft.resources.Identifier.fromNamespaceAndPath(id.namespace(), id.path());
+        return fromNamespaceAndPath(id.namespace(), id.path());
     }
 
     static net.minecraft.resources.Identifier keyId(ResourceKey<?> key) {

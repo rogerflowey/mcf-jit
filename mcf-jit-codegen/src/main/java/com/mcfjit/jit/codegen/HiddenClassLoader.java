@@ -1,6 +1,8 @@
 package com.mcfjit.jit.codegen;
 
 import com.mcfjit.ir.model.ConstPool;
+import com.mcfjit.jit.abi.CompiledMacroEntry;
+import com.mcfjit.jit.abi.CompiledPlainEntry;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.util.CheckClassAdapter;
 
@@ -50,8 +52,22 @@ public final class HiddenClassLoader {
             Class<?> hiddenClass,
             MethodHandle entryHandle,
             int bytecodeSize,
-            int constPoolSize
+            int constPoolSize,
+            MethodHandle checkedEntryHandle,
+            MethodHandle faultTokenSetter,
+            CompiledPlainEntry plainEntry,
+            CompiledMacroEntry macroEntry
     ) {
+        /** Source-compatible 4-arg constructor without optional checked/SAM bridges. */
+        public LoadedClass(
+                Class<?> hiddenClass,
+                MethodHandle entryHandle,
+                int bytecodeSize,
+                int constPoolSize
+        ) {
+            this(hiddenClass, entryHandle, bytecodeSize, constPoolSize, null, null, null, null);
+        }
+
         /** Source-compatible constructor extracting size metrics without retaining raw buffers. */
         public LoadedClass(
                 Class<?> hiddenClass,
@@ -61,9 +77,26 @@ public final class HiddenClassLoader {
         ) {
             this(hiddenClass, entryHandle,
                     bytecode != null ? bytecode.length : 0,
-                    constPool != null ? constPool.size() : 0);
+                    constPool != null ? constPool.size() : 0,
+                    null, null, null, null);
+        }
+
+        /** Binds the runtime slot fault token once before publishing {@link #checkedEntryHandle()}. */
+        public void bindFaultToken(Object token) {
+            if (faultTokenSetter != null) {
+                try {
+                    faultTokenSetter.invokeExact(token);
+                } catch (VirtualMachineError vme) {
+                    throw vme;
+                } catch (Throwable t) {
+                    throw new IllegalStateException("Failed to bind fault token on hidden class", t);
+                }
+            }
         }
     }
+
+    public static final String CHECKED_ENTRY_NAME = "$runChecked";
+    public static final String FAULT_TOKEN_FIELD = "$mcfjitFaultToken";
 
     public static LoadedClass defineHidden(
             byte[] bytecode,
@@ -81,7 +114,23 @@ public final class HiddenClassLoader {
             );
             Class<?> cls = hiddenLookup.lookupClass();
             MethodHandle mh = hiddenLookup.findStatic(cls, entryMethodName, entryMethodType);
-            return new LoadedClass(cls, mh, bytecode.length, constPool.size());
+            MethodHandle checkedMh = null;
+            MethodHandle tokenSetter = null;
+            CompiledPlainEntry plainEntry = null;
+            CompiledMacroEntry macroEntry = null;
+            try {
+                checkedMh = hiddenLookup.findStatic(cls, CHECKED_ENTRY_NAME, entryMethodType);
+                tokenSetter = hiddenLookup.findStaticSetter(cls, FAULT_TOKEN_FIELD, Object.class);
+            } catch (NoSuchMethodException | NoSuchFieldException ignored) {
+                // Predicates / legacy classes without $runChecked stay fully compatible.
+            }
+            if (CompiledPlainEntry.class.isAssignableFrom(cls)) {
+                plainEntry = (CompiledPlainEntry) hiddenLookup.findConstructor(cls, MethodType.methodType(void.class)).invoke();
+            } else if (CompiledMacroEntry.class.isAssignableFrom(cls)) {
+                macroEntry = (CompiledMacroEntry) hiddenLookup.findConstructor(cls, MethodType.methodType(void.class)).invoke();
+            }
+            return new LoadedClass(cls, mh, bytecode.length, constPool.size(),
+                    checkedMh, tokenSetter, plainEntry, macroEntry);
         } catch (VirtualMachineError vme) {
             throw vme;
         } catch (Throwable t) {

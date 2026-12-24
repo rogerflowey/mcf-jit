@@ -46,7 +46,9 @@ import net.minecraft.commands.functions.InstantiatedFunction;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
+//? if >=1.20.5 {
 import net.minecraft.core.component.DataComponents;
+//? }
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.*;
@@ -54,7 +56,9 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.MinecraftServer;
+//? if >=1.20.5 {
 import net.minecraft.server.ReloadableServerRegistries;
+//? }
 import net.minecraft.server.ServerFunctionLibrary;
 import net.minecraft.server.ServerFunctionManager;
 import net.minecraft.server.ServerScoreboard;
@@ -79,7 +83,9 @@ import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+//? if >=1.20.5 {
 import net.minecraft.world.item.component.CustomData;
+//? }
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
@@ -246,9 +252,15 @@ class Pre050FabricFixesTest {
         @Override public Commands getCommands() { return cmds; }
         @Override public ServerFunctionManager getFunctions() { return fns; }
         @Override public CommandStorage getCommandStorage() { return storage; }
+        //? if >=1.20.5 {
         @Override public ReloadableServerRegistries.Holder reloadableRegistries() {
             return new ReloadableServerRegistries.Holder(RegistryAccess.EMPTY);
         }
+        //? } else {
+        //@Override public net.minecraft.world.level.storage.loot.LootDataManager getLootData() {
+        //    return new net.minecraft.world.level.storage.loot.LootDataManager();
+        //}
+        //? }
         //? if >=1.21.11 {
         @Override public PermissionSet getFunctionCompilationPermissions() {
             return LevelBasedPermissionSet.GAMEMASTER;
@@ -584,7 +596,11 @@ class Pre050FabricFixesTest {
         int lastDelaySet = -1;
 
         TestDisplay() { super(null, null); }
+        //? if >=1.20.5 {
         @Override protected void defineSynchedData(net.minecraft.network.syncher.SynchedEntityData.Builder b) {}
+        //? } else {
+        //@Override protected void defineSynchedData() {}
+        //? }
         @Override protected void updateRenderSubState(boolean b, float f) {}
         @Override public Brightness mcfjit$getBrightnessOverride() { return null; }
         @Override public void mcfjit$setBrightnessOverride(Brightness b) {}
@@ -605,7 +621,11 @@ class Pre050FabricFixesTest {
         ItemStack shown = ItemStack.EMPTY;
         TestItemDisplay() { super(null, null); }
         @Override public net.minecraft.world.entity.SlotAccess getSlot(int slot) {
-            return slot == 0 ? net.minecraft.world.entity.SlotAccess.of(() -> shown, s -> shown = s) : null;
+            if (slot != 0) return null;
+            return new net.minecraft.world.entity.SlotAccess() {
+                @Override public ItemStack get() { return shown; }
+                @Override public boolean set(ItemStack s) { shown = s; return true; }
+            };
         }
     }
 
@@ -702,10 +722,17 @@ class Pre050FabricFixesTest {
         //StubPlainFn(net.minecraft.resources.ResourceLocation id) { this.fnId = id; }
         //@Override public net.minecraft.resources.ResourceLocation id() { return fnId; }
         //? }
+        //? if >=1.20.5 {
         @Override public InstantiatedFunction<CommandSourceStack> instantiate(
                 CompoundTag args, CommandDispatcher<CommandSourceStack> disp) {
             return null;
         }
+        //? } else {
+        //@Override public InstantiatedFunction<CommandSourceStack> instantiate(
+        //        CompoundTag args, CommandDispatcher<CommandSourceStack> disp, CommandSourceStack source) {
+        //    return null;
+        //}
+        //? }
     }
 
     private static final class StubFnLib extends ServerFunctionLibrary {
@@ -936,12 +963,17 @@ class Pre050FabricFixesTest {
         assertNotNull(MixinScoreboard.class.getDeclaredMethod(
                 "mcfjit$beforePackPlayerScores",
                 org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable.class));
-        //? } else {
+        //? } else if >=1.20.5 {
         //assertNotNull(Scoreboard.class.getDeclaredMethod("savePlayerScores",
         //        net.minecraft.core.HolderLookup.Provider.class));
         //assertNotNull(MixinScoreboard.class.getDeclaredMethod(
         //        "mcfjit$beforeSavePlayerScores",
         //        net.minecraft.core.HolderLookup.Provider.class,
+        //        org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable.class));
+        //? } else {
+        //assertNotNull(Scoreboard.class.getDeclaredMethod("savePlayerScores"));
+        //assertNotNull(MixinScoreboard.class.getDeclaredMethod(
+        //        "mcfjit$beforeSavePlayerScores",
         //        org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable.class));
         //? }
         assertNotNull(MixinScoreboard.class.getDeclaredMethod(
@@ -1554,7 +1586,11 @@ class Pre050FabricFixesTest {
         EntitySelector selfSel = EntityArgument.entity().parse(new StringReader("@s"));
         assertEquals(SelectorPlan.SELF, unpacker.unpackEntitySelector(selfSel));
         EntitySelector anyTypeSel = new EntitySelector(
+                //? if >=1.20.5 {
                 1, true, false, List.of(),
+                //? } else {
+                //1, true, false, (java.util.function.Predicate<Entity>) Mc121ArgUnpacker.DEFAULT_ES_PRED,
+                //? }
                 net.minecraft.advancements.criterion.MinMaxBounds.Doubles.ANY,
                 java.util.function.Function.identity(),
                 null, EntitySelector.ORDER_ARBITRARY,
@@ -1699,6 +1735,7 @@ class Pre050FabricFixesTest {
         assertEquals(IntTag.valueOf(4), NbtRuntimeOps.tryFastReadEntityNbtPath(env.level, player, CompiledPath.parse("SelectedItemSlot")));
         assertEquals(Boolean.FALSE, NbtRuntimeOps.tryFastEntityDataExists(stand, CompiledPath.parse("SelectedItemSlot")));
 
+        //? if >=1.20.5 {
         // P3-1: CUSTOM_DATA fast path is patch-exact (getComponentsPatch().get(DataComponents.CUSTOM_DATA))
         ItemStack stack = new ItemStack(Items.STONE);
         withMainHand(player, stack);
@@ -1721,6 +1758,7 @@ class Pre050FabricFixesTest {
                 itemDisp, CompiledPath.parse("item.components.\"minecraft:custom_data\"")));
         assertNull(NbtRuntimeOps.tryFastReadEntityNbtPath(
                 env.level, player, CompiledPath.parse("SelectedItem.components.\"minecraft:custom_data\".power")));
+        //? }
     }
 
     private static TestPlayer withMainHand(TestPlayer player, ItemStack stack) {

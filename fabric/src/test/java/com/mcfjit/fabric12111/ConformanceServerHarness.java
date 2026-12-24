@@ -352,7 +352,7 @@ final class ConformanceServerHarness {
         }
 
         // Capture conf:st command storage
-        CompoundTag st = server.getCommandStorage().get(net.minecraft.resources.Identifier.parse("conf:st"));
+        CompoundTag st = server.getCommandStorage().get(McIds.parse("conf:st"));
         snap.put("storage:conf:st", st != null ? st.toString() : "{}");
 
         return snap;

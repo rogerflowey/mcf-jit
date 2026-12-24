@@ -4,10 +4,12 @@ plugins {
 }
 
 val mcVersion = stonecutter.current.version
+val isPre1205 = stonecutter.eval(mcVersion, "<1.20.5")
 val isPre1216 = stonecutter.eval(mcVersion, "<1.21.6")
 group = "com.mcfjit.turbo"
 
 val fabricApiVersion = when (mcVersion) {
+    "1.20.4" -> "0.97.3+1.20.4"
     "1.21.1" -> "0.116.19+1.21.1"
     "1.21.4" -> "0.119.4+1.21.4"
     "1.21.8" -> "0.136.1+1.21.8"
@@ -16,6 +18,7 @@ val fabricApiVersion = when (mcVersion) {
 }
 
 val minecraftDependency = when (mcVersion) {
+    "1.20.4" -> "1.20.4"
     "1.21.1" -> ">=1.21 <=1.21.1"
     "1.21.4" -> "1.21.4"
     "1.21.8" -> "1.21.8"
@@ -37,9 +40,16 @@ if (isPre1216) {
     tasks.named<JavaCompile>("compileJava") {
         exclude("com/mcfjit/turbo/nbt/FilteringValueOutput.java")
         exclude("com/mcfjit/turbo/nbt/NoOpValueOutput.java")
+        if (isPre1205) {
+            exclude("com/mcfjit/turbo/mixin/AccessorEnchantmentsPredicate.java")
+        }
     }
     tasks.named<JavaCompile>("compileTestJava") {
         exclude("com/mcfjit/turbo/nbt/FilteringValueOutputTest.java")
+    }
+} else {
+    tasks.named<JavaCompile>("compileJava") {
+        exclude("com/mcfjit/turbo/mixin/MixinPlayerFilterGuard.java")
     }
 }
 

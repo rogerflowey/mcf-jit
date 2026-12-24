@@ -45,6 +45,14 @@ public abstract class MixinLivingEntityFilterGuard {
     @Unique
     private static final DataResult<Tag> DPTURBO$SKIPPED_BRAIN = DataResult.success(EndTag.INSTANCE);
 
+    //? if >=1.21 {
+    @Unique
+    private static final String DPTURBO$ATTRIBUTES_KEY = "attributes";
+    //? } else {
+    //@Unique
+    //private static final String DPTURBO$ATTRIBUTES_KEY = "Attributes";
+    //? }
+
     @Shadow
     @Final
     private Map<Holder<MobEffect>, MobEffectInstance> activeEffects;
@@ -136,7 +144,7 @@ public abstract class MixinLivingEntityFilterGuard {
     //        Operation<ListTag> original,
     //        @Local(argsOnly = true) CompoundTag output
     //) {
-    //    if (FilteringCompoundTag.shouldSkipKey(output, "attributes")) {
+    //    if (FilteringCompoundTag.shouldSkipKey(output, DPTURBO$ATTRIBUTES_KEY)) {
     //        return new ListTag();
     //    }
     //    return original.call(instance);

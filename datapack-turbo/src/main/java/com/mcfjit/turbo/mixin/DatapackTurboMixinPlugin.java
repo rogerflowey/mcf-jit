@@ -23,19 +23,34 @@ public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
     private static final String PRE_1216_FULL_NAME = MIXIN_PREFIX + PRE_1216_SIMPLE_NAME;
     private static final String POST_1216_SIMPLE_NAME = "MixinPlayerValueOutputFilterGuard";
     private static final String POST_1216_FULL_NAME = MIXIN_PREFIX + POST_1216_SIMPLE_NAME;
+    private static final String POST_1205_ENCH_SIMPLE_NAME = "AccessorEnchantmentsPredicate";
+    private static final String POST_1205_ENCH_FULL_NAME = MIXIN_PREFIX + POST_1205_ENCH_SIMPLE_NAME;
+    private static final String POST_1205_CUSTOM_DATA_SIMPLE_NAME = "AccessorCustomDataTag";
+    private static final String POST_1205_CUSTOM_DATA_FULL_NAME = MIXIN_PREFIX + POST_1205_CUSTOM_DATA_SIMPLE_NAME;
+    private static final String POST_1216_ENTITY_CUSTOM_DATA_SIMPLE_NAME = "AccessorEntityCustomData";
+    private static final String POST_1216_ENTITY_CUSTOM_DATA_FULL_NAME = MIXIN_PREFIX + POST_1216_ENTITY_CUSTOM_DATA_SIMPLE_NAME;
+    private static final String PRE_1216_MARKER_DATA_SIMPLE_NAME = "AccessorMarkerData";
+    private static final String PRE_1216_MARKER_DATA_FULL_NAME = MIXIN_PREFIX + PRE_1216_MARKER_DATA_SIMPLE_NAME;
     //? if >=1.21.6 {
     private static final boolean COMPILED_POST_1216 = true;
     //? } else {
     //private static final boolean COMPILED_POST_1216 = false;
     //? }
+    //? if >=1.20.5 {
+    private static final boolean COMPILED_POST_1205 = true;
+    //? } else {
+    //private static final boolean COMPILED_POST_1205 = false;
+    //? }
 
     private boolean isPre1216;
     private boolean isPost1216;
+    private boolean isPost1205;
 
     @Override
     public void onLoad(String mixinPackage) {
         this.isPre1216 = !COMPILED_POST_1216 && hasClassResource(PRE_1216_FULL_NAME);
         this.isPost1216 = COMPILED_POST_1216 && hasClassResource(POST_1216_FULL_NAME);
+        this.isPost1205 = COMPILED_POST_1205 && hasClassResource(POST_1205_ENCH_FULL_NAME);
     }
 
     @Override
@@ -45,11 +60,14 @@ public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
-        if (PRE_1216_FULL_NAME.equals(mixinClassName)) {
+        if (PRE_1216_FULL_NAME.equals(mixinClassName) || PRE_1216_MARKER_DATA_FULL_NAME.equals(mixinClassName)) {
             return this.isPre1216 && hasClassResource(mixinClassName);
         }
-        if (POST_1216_FULL_NAME.equals(mixinClassName)) {
+        if (POST_1216_FULL_NAME.equals(mixinClassName) || POST_1216_ENTITY_CUSTOM_DATA_FULL_NAME.equals(mixinClassName)) {
             return this.isPost1216 && hasClassResource(mixinClassName);
+        }
+        if (POST_1205_ENCH_FULL_NAME.equals(mixinClassName) || POST_1205_CUSTOM_DATA_FULL_NAME.equals(mixinClassName)) {
+            return this.isPost1205 && hasClassResource(mixinClassName);
         }
         return true;
     }
@@ -60,13 +78,20 @@ public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public List<String> getMixins() {
+        java.util.ArrayList<String> extra = new java.util.ArrayList<>(4);
         if (this.isPre1216) {
-            return List.of(PRE_1216_SIMPLE_NAME);
+            extra.add(PRE_1216_SIMPLE_NAME);
+            extra.add(PRE_1216_MARKER_DATA_SIMPLE_NAME);
         }
         if (this.isPost1216) {
-            return List.of(POST_1216_SIMPLE_NAME);
+            extra.add(POST_1216_SIMPLE_NAME);
+            extra.add(POST_1216_ENTITY_CUSTOM_DATA_SIMPLE_NAME);
         }
-        return null;
+        if (this.isPost1205) {
+            extra.add(POST_1205_ENCH_SIMPLE_NAME);
+            extra.add(POST_1205_CUSTOM_DATA_SIMPLE_NAME);
+        }
+        return extra.isEmpty() ? null : extra;
     }
 
     @Override

@@ -27,8 +27,10 @@ import net.minecraft.world.Stopwatch;
 import net.minecraft.world.Stopwatches;
 //? }
 import net.minecraft.world.entity.Entity;
+//? if >=1.20.5 {
 import net.minecraft.world.inventory.SlotRange;
 import net.minecraft.world.inventory.SlotRanges;
+//? }
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
@@ -340,6 +342,7 @@ public final class BlockRuntimeOps {
             String slotSpec,
             String itemPredRaw
     ) {
+        //? if >=1.20.5 {
         SlotRange slotRange = SlotRanges.nameToIds(slotSpec);
         if (slotRange == null) return -1;
         Predicate<ItemStack> pred = EntityRuntimeOps.resolveItemPredicate(level, itemPredRaw);
@@ -363,6 +366,9 @@ public final class BlockRuntimeOps {
             }
         }
         return total;
+        //? } else {
+        //return -1;
+        //? }
     }
 
     public static boolean isChunkLoaded(ServerLevel level, double x, double y, double z) {
@@ -570,10 +576,17 @@ public final class BlockRuntimeOps {
                                 BlockEntity dBe = level.getBlockEntity(dPos);
                                 if (sBe != null || dBe != null) {
                                     if (sBe == null || dBe == null) return -1;
+                                    //? if >=1.20.5 {
                                     if (!Objects.equals(sBe.components(), dBe.components())) return -1;
                                     CompoundTag sTag = sBe.saveCustomOnly(level.registryAccess());
                                     CompoundTag dTag = dBe.saveCustomOnly(level.registryAccess());
                                     if (!Objects.equals(sTag, dTag)) return -1;
+                                    //? } else {
+                                    //if (sBe.getType() != dBe.getType()) return -1;
+                                    //CompoundTag sTag = sBe.saveWithoutMetadata();
+                                    //CompoundTag dTag = dBe.saveWithoutMetadata();
+                                    //if (!Objects.equals(sTag, dTag)) return -1;
+                                    //? }
                                 }
                             }
                             matched++;
@@ -593,9 +606,14 @@ public final class BlockRuntimeOps {
         if (!isPosLoaded(level, pos)) return -1;
         BlockEntity be = level.getBlockEntity(pos);
         if (be == null) return -1;
-        CompoundTag tag = be.saveWithFullMetadata(level.registryAccess());
         CompiledPath path = (CompiledPath) pathObj;
-        return (path == null || path.isEmpty()) ? 1 : NbtRuntimeOps.countMcTagPath(level, tag, path);
+        if (path == null || path.isEmpty()) return 1;
+        Integer fast = NbtRuntimeOps.tryFastBlockDataExists(be, path);
+        if (fast != null) return fast;
+        String topKey = path.hasDynamicSegments() ? null : NbtRuntimeOps.extractTopLevelKey(path);
+        CompoundTag tag = com.mcfjit.turbo.nbt.EntityNbtFilterBridge.saveBlockEntityFilteredSingle(
+                be, level.registryAccess(), topKey);
+        return NbtRuntimeOps.countMcTagPath(level, tag, path);
     }
 
     public static ServerLevel resolveLevel(ServerLevel currentLevel, String dimStr) {

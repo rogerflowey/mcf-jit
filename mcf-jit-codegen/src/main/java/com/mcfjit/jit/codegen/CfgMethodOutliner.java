@@ -248,7 +248,9 @@ final class CfgMethodOutliner {
         ClassWriter cw = prologueSpec != null
                 ? new SafeClassWriter(ClassWriter.COMPUTE_FRAMES, prologueSpec.frameClassLoader())
                 : new SafeClassWriter();
-        String[] ifaces = prologueSpec != null ? new String[]{prologueSpec.interfaceInternalName()} : null;
+        String[] ifaces = prologueSpec != null
+                ? new String[]{prologueSpec.interfaceInternalName()}
+                : McfBytecodeCompiler.entryInterfaces(isMacro);
         cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", ifaces);
         cw.visitSource(lf.sourceFile(), null);
         if (prologueSpec != null) {
@@ -260,6 +262,9 @@ final class CfgMethodOutliner {
         compiler.emitLoweredMethod(cw, entryAccess, entryName, entryDesc, isMacro,
                 lf, pool, resolver, -1, -1, false, nonPropMap, classState, 0, null,
                 false, null, writeBackLastResult);
+        if (prologueSpec == null) {
+            McfBytecodeCompiler.emitEntryBridges(cw, className, entryName, entryDesc, isMacro, compiler.abi());
+        }
         compiler.emitPendingClassHelpers(cw, classState);
         cw.visitEnd();
         byte[] bytes = cw.toByteArray();
@@ -416,7 +421,9 @@ final class CfgMethodOutliner {
         ClassWriter cw = computeFrames
                 ? new SafeClassWriter(ClassWriter.COMPUTE_FRAMES, frameLoader)
                 : new SafeClassWriter(0, frameLoader);
-        String[] ifaces = prologueSpec != null ? new String[]{prologueSpec.interfaceInternalName()} : null;
+        String[] ifaces = prologueSpec != null
+                ? new String[]{prologueSpec.interfaceInternalName()}
+                : McfBytecodeCompiler.entryInterfaces(isMacro);
         cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", ifaces);
         cw.visitSource(lf.sourceFile(), null);
         if (prologueSpec != null) {
@@ -440,7 +447,9 @@ final class CfgMethodOutliner {
                 cw, compiler, lf, pool, classState, className, entryName, entryDesc, regionDesc, isMacro,
                 regions, regionEntries, u, varToPrimSpillIdx, varToRefSpillIdx,
                 primSpillVars, refSpillVars, splitBudgetBytes, writeBackLastResult, prologueSpec != null);
-
+        if (prologueSpec == null) {
+            McfBytecodeCompiler.emitEntryBridges(cw, className, entryName, entryDesc, isMacro, compiler.abi());
+        }
         compiler.emitPendingClassHelpers(cw, classState);
         cw.visitEnd();
         byte[] bytes = cw.toByteArray();

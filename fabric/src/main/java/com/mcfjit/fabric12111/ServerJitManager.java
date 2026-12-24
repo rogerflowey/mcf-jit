@@ -57,6 +57,10 @@ import net.minecraft.server.ServerFunctionLibrary;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.gamerules.GameRules;
+//? if <1.20.5 {
+//import net.minecraft.world.level.storage.loot.LootDataResolver;
+//import net.minecraft.world.level.storage.loot.LootDataType;
+//? }
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.Vec3;
@@ -247,7 +251,11 @@ public final class ServerJitManager implements AutoCloseable {
         final CommandDispatcher<CommandSourceStack> dispatcher;
         final CommandSourceStack compileSource;
         final Map<net.minecraft.resources.Identifier, List<String>> rawSources;
+        //? if >=1.20.5 {
         final HolderGetter.Provider reloadableRegistries;
+        //? } else {
+        //final LootDataResolver reloadableRegistries;
+        //? }
         final DynamicOps<JsonElement> predicateJsonOps;
         final Mc121ArgUnpacker argUnpacker;
         final BoundedReadCache<ResourceId, Optional<JsonPredicateLowerer.ResolvedPredicate>> predicateCache;
@@ -260,7 +268,11 @@ public final class ServerJitManager implements AutoCloseable {
                 @Nullable CommandDispatcher<CommandSourceStack> dispatcher,
                 @Nullable CommandSourceStack compileSource,
                 Map<net.minecraft.resources.Identifier, List<String>> rawSources,
+                //? if >=1.20.5 {
                 @Nullable HolderGetter.Provider reloadableRegistries,
+                //? } else {
+                //@Nullable LootDataResolver reloadableRegistries,
+                //? }
                 @Nullable DynamicOps<JsonElement> predicateJsonOps
         ) {
             this.library = library;
@@ -1285,7 +1297,7 @@ public final class ServerJitManager implements AutoCloseable {
 
         CommandDispatcher<CommandSourceStack> disp = safeGetDispatcher(server);
         CommandSourceStack compSrc = safeGetCompileSource(server);
-        HolderGetter.Provider regLookup = safeGetReloadableRegistries(server);
+        var regLookup = safeGetReloadableRegistries(server);
         DynamicOps<JsonElement> predOps = safeGetPredicateJsonOps(server);
 
         ServerGeneration newGen = new ServerGeneration(
@@ -2421,7 +2433,11 @@ public final class ServerJitManager implements AutoCloseable {
         CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
                 state, level, exec, x, y, z, yaw, pitch, ctxFlags, CommandResultCallback.EMPTY);
         try {
+            //? if >=1.20.5 {
             InstantiatedFunction<CommandSourceStack> inst = fn.instantiate(macroArgs, disp);
+            //? } else {
+            //InstantiatedFunction<CommandSourceStack> inst = fn.instantiate(macroArgs, disp, css);
+            //? }
             CommandDispatchRuntimeOps.runSynchronouslyInFreshContext(level, state,
                     ctx -> ctx.queueNext(new CommandQueueEntry<>(
                             new Frame(0, CommandResultCallback.EMPTY, ctx.frameControlForDepth(0)),
@@ -2710,13 +2726,18 @@ public final class ServerJitManager implements AutoCloseable {
             try {
                 var mcId = McIds.tryBuild(id.namespace(), id.path());
                 if (mcId == null) return Optional.empty();
+                //? if >=1.20.5 {
                 ResourceKey<LootItemCondition> rk = ResourceKey.create(Registries.PREDICATE, mcId);
                 Optional<Holder.Reference<LootItemCondition>> opt = gen.reloadableRegistries
                         .lookup(Registries.PREDICATE)
                         .flatMap(reg -> reg.get(rk));
                 if (opt.isEmpty()) return Optional.empty();
                 LootItemCondition cond = opt.get().value();
-                JsonElement json = LootItemCondition.DIRECT_CODEC
+                //? } else {
+                //LootItemCondition cond = gen.reloadableRegistries.getElement(LootDataType.PREDICATE, mcId);
+                //if (cond == null) return Optional.empty();
+                //? }
+                JsonElement json = PredicateRuntimeBridge.conditionCodec()
                         .encodeStart(gen.predicateJsonOps, cond)
                         .result().orElse(null);
                 return json != null
@@ -3059,6 +3080,7 @@ public final class ServerJitManager implements AutoCloseable {
         return CommandDispatchRuntimeOps.createFunctionCompileSource(srv);
     }
 
+    //? if >=1.20.5 {
     @Nullable
     private static HolderGetter.Provider safeGetReloadableRegistries(@Nullable MinecraftServer srv) {
         if (srv == null) return null;
@@ -3069,6 +3091,17 @@ public final class ServerJitManager implements AutoCloseable {
             return null;
         }
     }
+    //? } else {
+    //@Nullable
+    //private static LootDataResolver safeGetReloadableRegistries(@Nullable MinecraftServer srv) {
+    //    if (srv == null) return null;
+    //    try {
+    //        return srv.getLootData();
+    //    } catch (NullPointerException ignored) {
+    //        return null;
+    //    }
+    //}
+    //? }
 
     private static DynamicOps<JsonElement> safeGetPredicateJsonOps(@Nullable MinecraftServer srv) {
         if (srv == null) return JsonOps.INSTANCE;

@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/rogerflowey/mcf-jit/actions/workflows/ci.yml/badge.svg)](https://github.com/rogerflowey/mcf-jit/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/rogerflowey/mcf-jit?include_prereleases&style=flat&color=2ea043)](https://github.com/rogerflowey/mcf-jit/releases)
-[![Minecraft](https://img.shields.io/badge/Minecraft-1.21.1%E2%80%931.21.11%20%7C%2026.1.2%E2%80%9326.4.1-blue?style=flat)](docs/ARCHITECTURE.md#supported-version-matrix--module-breakdown)
+[![Minecraft](https://img.shields.io/badge/Minecraft-1.20.4%20%7C%201.21.1%E2%80%931.21.11%20%7C%2026.1.2%E2%80%9326.4.1-blue?style=flat)](docs/ARCHITECTURE.md#supported-version-matrix--module-breakdown)
 [![Fabric](https://img.shields.io/badge/Loader-Fabric-dbd0b4?style=flat)](https://fabricmc.net/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat)](LICENSE)
 
@@ -22,7 +22,7 @@
 
 **MCF-JIT & Datapack Turbo** 专门解决 Fabric 服务端与单人世界的这块核心瓶颈：
 
-- **显著提速，大幅降低 GC 压力** — 重度 `.mcfunction` 负载提速 **5×–27×**，成就触发器提速 **36×–250×**，主线程堆分配降低 **~100×**，真实多人 CTM/RPG 地图整服 MSPT 降低 **16%–30%**。
+- **显著提速，大幅降低 GC 压力** — 重度 `.mcfunction` 负载提速 **5×–23×**（5 大真实包几何均值 **12.1×**），成就触发器提速 **36×–250×**，主线程堆分配降低 **~134×**，真实多人 RPG/CTM 地图**纯数据包 CPU 提速 1.3×–2.1×**（整服 MSPT 最高降 **-35%**）。
 - **100% 原版比特级一致** — 经 40,000+ 真实函数、差分模糊测试与多人实机游玩验证，支持安全 `/reload`，第三方模组命令自动透明回退原版。
 - **纯服务端生效，零侵入叠加** — 原版客户端无需装任何模组即可直连（单人游戏同样适用）。全活跃 MC 版本 **零 `@Overwrite`、零 `@Redirect` Mixin**，实测与 **Lithium + Moonrise + FerriteCore + Krypton** 超线性协同。
 - **可审计、可自行复现验证** — 内置游戏内 `/mcfjit audit` 与 `/dpturbo audit` 自检命令，并提供一条命令将**任意数据包**与纯原版做比特级差分校验的脚本。
@@ -44,7 +44,7 @@
 
 | Minecraft 版本 | Java 版本 | 加载器与前置 | 维护分支 |
 |---|:---:|---|---|
-| **`1.21.1`**、**`1.21.4`**、**`1.21.8`**、**`1.21.11`** | **Java 21+** | Fabric Loader `>=0.18.0` + Fabric API | `main`（`v0.5.x`） |
+| **`1.20.4`**、**`1.21.1`**、**`1.21.4`**、**`1.21.8`**、**`1.21.11`** | **Java 21+** | Fabric Loader `>=0.18.0` + Fabric API | `main`（`v0.5.x`） |
 | **`26.1.2`**、**`26.3`**、**`26.4.1`** | **Java 25+** | Fabric Loader `>=0.19.0` + Fabric API | `main`（`v0.5.x`） |
 | **`1.20.1`** *（长期维护）* | **Java 17+** | Fabric Loader `>=0.18.0` + Fabric API | [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1)（`v0.3.0-alpha.1`） |
 
@@ -58,30 +58,33 @@
 
 ## 性能亮点
 
-所有数据均在真实无头 Fabric 专用服务端测得，并通过记分板、实体与成就的比特级一致性校验。
+以下 `v0.5.1` 数据均在真实无头 Fabric 专用服务端（插电满频、严格串行无干扰）测得，并通过记分板、实体与成就的比特级一致性校验。
 
-### 真实多人地图与优化全家桶叠加实测（`async-profiler`）
+### 真实多人 RPG / CTM 地图与优化全家桶叠加实测（`v0.5.1`，`async-profiler`）
 
-| 场景 | 地图规模 | 对照基线 MSPT | **MCF-JIT + Turbo** | 实测提升 |
-|---|---|---:|---:|---:|
-| **Ascension: Aftertide**（`1.21.8`） | 1,580 函数、215 宏、54 谓词 | 6.13 ms *（原版）* | **4.29 ms** *（P99 -38.1%）* | **MSPT -30.0%** *（命令 CPU 1.63×）* |
-| **Across The Time II**（`1.21.11`，2 人） | 40,205 函数、3,502 成就、827 谓词 | 11.92 ms *（原版）* | **9.51 ms** *（空闲 -48.1%）* | **MSPT -20.2%** *（NBT/谓词 2.28×）* |
-| **Apiary CTM**（`1.21.11`，4 人） | 24 个数据包、662 函数、114 成就 | 8.02 ms *（原版）* | **6.70 ms** | **MSPT -16.5%** *（命令 CPU 1.61×）* |
-| **Apiary CTM + 全家桶**（`1.21.11`，4 人） | 叠加 `Lithium + Moonrise + FerriteCore + Krypton` | 7.33 ms *（全家桶）* | **6.04 ms** *（+ MCF-JIT）* | **再降 -17.7% MSPT** *（选择器 -95.2%）* |
+| 场景 | 地图规模 | 整服 MSPT *（基线 → MCF-JIT）* | **纯数据包部分 CPU** *（占比 → 加速）* |
+|---|---|---:|---:|
+| **Across The Time II**（`1.21.11`，2 人） | 40,205 函数、3,502 成就、827 谓词 | 11.81 → **7.85 ms**（**-33.5%**，P50 -35.1%） | 占 64.0% → **2.10×** *（-52.4%，选择器 4.01×）* |
+| **Ascension: Aftertide**（`1.21.8`，单人） | 1,580 函数、215 宏、54 谓词 | 6.68 → **4.37 ms**（**-34.7%**，P99 -39.8%） | 占 78.6% → **1.58×** *（-36.7%，`ctimer` 1.83×）* |
+| **Apiary CTM**（`1.21.11`，4 人） | 24 个数据包、662 函数、114 成就 | 7.70 → **7.47 ms** *（-2.9%，空闲 -11.2%）* | 占 22.1% → **1.28×** *（-22.0%，`ctimer` 1.63×）* |
+| **Apiary CTM + 全家桶**（`1.21.11`，4 人） | 叠加 `Lithium + Moonrise + FerriteCore + Krypton` | 7.10 → **6.25 ms**（再降 **-11.9%** / 较原版 **-18.8%**） | 占 30.6% → **1.47×** *（-32.0%，Moonrise `@e` -92.6%）* |
 
-### 核心数据包与成就负载（`MC 1.21.11`，100% 比特级一致）
+> **为什么同时展示“整服 MSPT”和“纯数据包部分 CPU”？** 真实 RPG/CTM 地图中 21%–78% 的主线程时间花在实体 AI、区块与网络发包等非数据包逻辑上（阿姆达尔定律）。“纯数据包部分”通过 `async-profiler` `1000 Hz` `Server thread` wall-runnable 调用栈互斥归因得出；需注意其内部仍包含 `/setblock`、`/summon`、`/clear`、`/particle` 等叶命令触发的不可消除原版世界副作用。
+
+### 核心数据包与成就负载（`MC 1.21.11`，`v0.5.1`，100% 比特级一致）
 
 | 测试负载 | 负载特征 | 原版 | **MCF-JIT + Turbo** | 实测提速 |
 |---|---|---:|---:|---:|
-| **Stellarity** | 36 套光之女皇 Animated Java 实时骨骼宏 | 11.04 ms | **0.41 ms** | **26.9×** |
-| **Microbench** | 30× 200 步射线 + 180× 动态宏 + 计分板循环 | 9.13 ms | **0.84 ms** | **10.8×** |
-| **Pool & Billiards** | 6,108 行记分板神经网络每 Tick 执行 8 次 | 9.99 ms | **1.05 ms** | **9.6×** |
-| **Guns++** | 60× 256 路分数分发 + 40× 30 步弹道模拟 | 10.30 ms | **1.30 ms** | **7.9×** |
-| **BACAP 成就包** | 1,288 成就 — `LOCATION` / `INVENTORY_CHANGED`（每千次） | 563.3 / 278.5 ms | **7.04 / 7.62 ms** | **80.1× / 36.5×** |
-| **6 个未见热门盲测包** | 严格防过拟合盲测（*DnT*、*Titans*、*Doors* 等） | `1.00×` | — | **3.45× 几何均值** *（6/6 精确）* |
+| **Pool & Billiards** | 6,108 行记分板神经网络每 Tick 执行 8 次 *（中位数）* | 12.05 ms | **0.53 ms** | **22.7×** |
+| **Stellarity** | 36 套光之女皇 Animated Java 实时骨骼宏 *（中位数）* | 11.42 ms | **0.58 ms** | **19.7×** |
+| **Guns++** | 60× 256 路分数分发 + 40× 30 步弹道模拟 *（中位数）* | 11.06 ms | **0.78 ms** | **14.2×** |
+| **Microbench** | 30× 200 步射线 + 180× 动态宏 + 计分板循环 *（中位数）* | 10.20 ms | **1.23 ms** | **8.3×** |
+| **Bookshelf Suite** | 100× 数学/向量宏 + 24× `bs.raycast:run` *（中位数）* | 6.66 ms | **1.34 ms** | **5.0×** |
+| **6 个未见热门盲测包** | 严格防过拟合盲测（*DnT*、*Doors*、*SkyVoid*、*Titans* 等） | `1.00×` | — | **4.29× 几何均值** *（6/6 精确）* |
+| **BACAP 成就包** *（v0.3 参考）* | 1,288 成就 — `LOCATION` / `INVENTORY_CHANGED`（每千次） | 563.3 / 278.5 ms | **7.04 / 7.62 ms** | **80.1× / 36.5×** |
 
-- **跨版本与同服竞品对比**：在 **MC `26.3`**（JDK 25）上，5 大真实包几何均值达 **`8.97×`**（同服 **Bellows `1.1.3`** `1.18×`、独立 Turbo `1.05×`）；在 **MC `1.20.1`**（JDK 17）上，综合套件达 **`7.69×`**，真实 6 包多人服数据包+成就 CPU 降 **`-35%`**（**Radon `0.6.13`** 仅 `1.02×`）。
-- **堆分配骤降**：在仓库自带的可复现评测套件（`evaluation/datapack/`）中，服务端主线程每 Tick 堆分配在 `1.21.11` 上降低 **111.8×**、在 `26.4.1` 上降低 **107.7×**（10/10 比特级一致）。
+- **跨版本与同服竞品对比**：在 **MC `26.3`**（JDK 25，`v0.5.1`）上，5 大真实包均值达 **`9.98×`** / 稳态 **`12.02×`**（同服 **Bellows `1.1.3`** `1.24×`、独立 Turbo `1.04×`）；在 **MC `1.20.1`**（JDK 17，`legacy` 分支 `v0.3.0-alpha.1`）上，综合套件达 **`7.69×`**，真实 6 包多人服数据包+成就 CPU 降 **`-35%`**（**Radon `0.6.13`** 仅 `1.02×`）。
+- **堆分配骤降**：在仓库自带的可复现评测套件（`evaluation/datapack/`，`v0.5.1`）中，服务端主线程每 Tick 堆分配在 `1.21.11` 上降低 **134.5×**、在 `26.4.1` 上降低 **133.1×**（10/10 比特级一致；`INVENTORY_CHANGED` **172.9× / 175.5×**）。
 
 → **查看全版本完整跑分、同服竞品对比与 Profiler 细项：[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
 
@@ -89,7 +92,7 @@
 
 ## 兼容性与安全性
 
-- **零 `@Overwrite` / `@Redirect` Mixin**：实测与 **`Lithium 0.21.4` + `Moonrise 0.9.0-beta.4` + `FerriteCore 8.2.0` + `Krypton 0.2.10`** 零冲突共存，高强度跨区块实机游玩后 **23/23 实体索引 0 漂移**，且在全家桶基础上再降 **-17.7% MSPT**（相对各自独立收益呈 **1.81× 超线性协同**，直接消除 Moonrise 下无索引 `@e` 扫描的开销）。
+- **零 `@Overwrite` / `@Redirect` Mixin**：实测与 **`Lithium 0.21.4` + `Moonrise 0.9.0-beta.4` + `FerriteCore 8.2.0` + `Krypton 0.2.10`** 零冲突共存，高强度跨区块实机游玩后 **23/23 实体索引 0 漂移**，且在全家桶基础上再降 **-11.9% MSPT**（较原版 **-18.8%**，呈 **1.75× 超线性协同**，将 Moonrise 下无索引 `@e` 扫描压低 **-92.6%**）。
 - **`/reload` 与关服零泄漏**：编译产物采用可卸载 JVM `HiddenClass` + `SwitchPoint`；在 `/reload`、世界卸载和关服时，旧字节码、实体索引、NBT 过滤缓存与执行态对象池均会确定性释放，不撑爆 Metaspace。
 - **后台异步编译不卡服**：超长函数与 Tier-4 宏在独立后台线程编译，就绪前无缝走原版执行，避免重载瞬时掉帧。
 - **模组命令透明兜底**：遇到暂未原生编译或第三方模组自定义命令时，自动回退至缓存的 Brigadier 分发路径，确保语义完全一致。
@@ -134,7 +137,7 @@
   Fabric 与 Datapack Turbo 适配 ──  零 @Overwrite Mixin、实体/成就二级索引、全版本通用按需实体 NBT 序列化
 ```
 
-全部 7 个活跃目标版本（JDK 21 `1.21.1`–`1.21.11` 与 JDK 25 `26.1.2`–`26.4.1`）共享同一套零 `net.minecraft.*` 依赖的 Java 21 核心。
+全部 8 个活跃目标版本（JDK 21 `1.20.4`、`1.21.1`–`1.21.11` 与 JDK 25 `26.1.2`–`26.4.1`）共享同一套零 `net.minecraft.*` 依赖的 Java 21 核心。
 
 → **查看完整系统架构图、模块划分与版本矩阵：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
 
@@ -165,13 +168,13 @@
 <details>
 <summary><strong>从源码构建</strong></summary>
 
-#### MC `1.21.1` / `1.21.4` / `1.21.8` / `1.21.11`（Gradle 8 + JDK 21）
+#### MC `1.20.4` / `1.21.1` / `1.21.4` / `1.21.8` / `1.21.11`（Gradle 8 + JDK 21）
 
 ```bash
-# 运行全部 5 个共享核心 + 4 个 MC 1.21.x 版本的全量 JUnit 5 单测
+# 运行全部 5 个共享核心 + 5 个 MC 1.20.4/1.21.x 版本的全量 JUnit 5 单测
 ./gradlew :mcf-ir:test :mcf-brigadier-frontend:test :mcf-jit-codegen:test :mcf-jit-runtime:test :datapack-turbo-common:test :datapack-turbo:chiseledTest :fabric:chiseledTest
 
-# 构建全部 8 个生产环境 Fabric JAR
+# 构建全部 10 个生产环境 Fabric JAR
 ./gradlew :datapack-turbo:chiseledRemapJar :fabric:chiseledRemapJar
 ```
 

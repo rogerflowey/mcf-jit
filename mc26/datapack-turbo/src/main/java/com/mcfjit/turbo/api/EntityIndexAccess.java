@@ -211,6 +211,54 @@ public interface EntityIndexAccess {
     int indexedTagCount();
 
     /**
+     * Returns a cached contiguous {@link Entity} array snapshot of the smallest live candidate bucket
+     * for {@code positiveType} / {@code requiredTags}, {@code EMPTY} if any positive constraint is empty,
+     * or {@code null} if inactive or unsupported. Callers MUST NOT mutate the returned array.
+     */
+    @Nullable
+    default Entity[] smallestCandidateBucketArray(
+            @Nullable EntityType<?> positiveType,
+            @Nullable Set<String> requiredTags,
+            boolean requireTrackingOrder
+    ) {
+        return null;
+    }
+
+    /**
+     * Returns a cached contiguous {@link Entity} array snapshot of the smallest live tag bucket
+     * for {@code requiredTags}, or {@code null} if inactive/unconstrained/unsupported.
+     */
+    @Nullable
+    default Entity[] smallestTagBucketArray(
+            @Nullable Set<String> requiredTags,
+            boolean requireTrackingOrder
+    ) {
+        return null;
+    }
+
+    /**
+     * Monotonic generation bumped whenever a new tag ID is assigned or the index is cleared.
+     */
+    default int tagRegistryGeneration() {
+        return 0;
+    }
+
+    /**
+     * Returns the dense bitset tag ID for {@code tag} in this level, or {@code -1} if unassigned.
+     */
+    default int getTagId(@Nullable String tag) {
+        return -1;
+    }
+
+    /**
+     * Returns {@code true} if the dense bitset tag-ID table reached capacity (so unassigned tags
+     * may still exist on entities and must fall back to {@link Set#contains(Object)}).
+     */
+    default boolean hasTagIdCapReached() {
+        return true;
+    }
+
+    /**
      * Returns the number of distinct non-empty entity types currently indexed.
      */
     int indexedTypeCount();

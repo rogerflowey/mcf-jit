@@ -6,7 +6,11 @@ import com.mcfjit.turbo.advancement.TriggerEvalCache;
 import net.minecraft.advancements.criterion.LocationPredicate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
+//? if >=1.20.5 {
 import net.minecraft.core.HolderSet;
+//? } else {
+//import net.minecraft.resources.ResourceKey;
+//? }
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.StructureManager;
 import net.minecraft.world.level.biome.Biome;
@@ -63,6 +67,7 @@ public abstract class MixinLocationPredicate {
         return original.call(level, pos);
     }
 
+    //? if >=1.20.5 {
     @WrapOperation(
             method = "matches(Lnet/minecraft/server/level/ServerLevel;DDD)Z",
             at = @At(
@@ -82,4 +87,25 @@ public abstract class MixinLocationPredicate {
         }
         return original.call(structureManager, pos, structures);
     }
+    //? } else {
+    //@WrapOperation(
+    //        method = "matches(Lnet/minecraft/server/level/ServerLevel;DDD)Z",
+    //        at = @At(
+    //                value = "INVOKE",
+    //                target = "Lnet/minecraft/world/level/StructureManager;getStructureWithPieceAt(Lnet/minecraft/core/BlockPos;Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/level/levelgen/structure/StructureStart;"
+    //        )
+    //)
+    //private StructureStart dpturbo$cachedStructureCheck(
+    //        StructureManager structureManager,
+    //        BlockPos pos,
+    //        ResourceKey<Structure> structure,
+    //        Operation<StructureStart> original
+    //) {
+    //    TriggerEvalCache cache = TriggerEvalCache.current();
+    //    if (cache != null) {
+    //        return cache.getStructureWithPieceAt(structureManager, pos, structure, original);
+    //    }
+    //    return original.call(structureManager, pos, structure);
+    //}
+    //? }
 }

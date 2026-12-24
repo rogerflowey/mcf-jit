@@ -87,7 +87,11 @@ public abstract class MixinFunctionCommand {
         // and NEVER double-fire returnValueConsumer.onFailure() when isReturn == true (FallthroughTask
         // is already queued by FunctionCommand.queueFunctionsAsReturn to invoke frame.returnFailure()).
         try {
+            //? if >=1.20.5 {
             InstantiatedFunction<CommandSourceStack> inst = mcFn.instantiate(arguments, cssDispatcher);
+            //? } else {
+            //InstantiatedFunction<CommandSourceStack> inst = mcFn.instantiate(arguments, cssDispatcher, css);
+            //? }
             new CallFunction<>(inst, returnValueConsumer, isReturn).execute(css, execCtx, frame);
         } catch (FunctionInstantiationException e) {
             CommandSyntaxException cse = FunctionCommand.ERROR_FUNCTION_INSTANTATION_FAILURE

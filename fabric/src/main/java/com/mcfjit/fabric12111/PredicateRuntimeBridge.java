@@ -12,6 +12,7 @@ import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.PredicateBytecodeCompiler;
 import com.mcfjit.turbo.advancement.TriggerEvalCache;
+import com.mojang.serialization.Codec;
 import com.mojang.serialization.DataResult;
 import com.mojang.serialization.DynamicOps;
 import com.mojang.serialization.JsonOps;
@@ -29,9 +30,28 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+//? if >=1.21.5 {
+import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
+import net.minecraft.advancements.criterion.DataComponentMatchers;
+import net.minecraft.advancements.criterion.EntityEquipmentPredicate;
+import net.minecraft.advancements.criterion.EntityPredicate;
+import net.minecraft.advancements.criterion.ItemPredicate;
+import net.minecraft.advancements.criterion.MinMaxBounds;
+import net.minecraft.core.HolderSet;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.component.predicates.CustomDataPredicate;
+import net.minecraft.core.component.predicates.DataComponentPredicate;
+import net.minecraft.core.component.predicates.DataComponentPredicates;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtUtils;
+import net.minecraft.world.item.component.CustomData;
+//? }
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
@@ -42,11 +62,17 @@ import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.scores.Team;
 import net.minecraft.world.level.storage.loot.LootContext;
+//? if <1.20.5 {
+//import net.minecraft.world.level.storage.loot.LootDataType;
+//import net.minecraft.world.level.storage.loot.predicates.LootItemConditions;
+//? }
 import net.minecraft.world.level.storage.loot.LootParams;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
 import net.minecraft.world.level.storage.loot.predicates.DamageSourceCondition;
+//? if >=1.20.5 {
 import net.minecraft.world.level.storage.loot.predicates.EnchantmentActiveCheck;
+//? }
 import net.minecraft.world.level.storage.loot.predicates.EntityHasScoreCondition;
 import net.minecraft.world.level.storage.loot.predicates.LocationCheck;
 import net.minecraft.world.level.storage.loot.predicates.LootItemBlockStatePropertyCondition;
@@ -289,16 +315,23 @@ public final class PredicateRuntimeBridge {
                 entity.getX(), entity.getY(), entity.getZ(), cond, !isNonRecursiveLeaf(cond));
     }
 
+    static Codec<LootItemCondition> conditionCodec() {
+        //? if >=1.20.5 {
+        return LootItemCondition.DIRECT_CODEC;
+        //? } else {
+        //return LootItemConditions.CODEC;
+        //? }
+    }
+
     private static CompiledNamedPredicate compileNamedPredicateForSelector(ServerLevel level, ResourceId predId) {
-        Optional<Holder.Reference<LootItemCondition>> holderOpt = lookupNamedPredicate(level, predId);
-        if (holderOpt.isEmpty()) {
+        LootItemCondition vanillaCond = lookupNamedPredicateValue(level, predId);
+        if (vanillaCond == null) {
             return new CompiledNamedPredicate(NamedPredState.MISSING, null, null, null);
         }
-        LootItemCondition vanillaCond = holderOpt.get().value();
         try {
             ServerJitManager mgr = ServerJitManager.get(level.getServer());
             DynamicOps<JsonElement> ops = RegistryOps.create(JsonOps.INSTANCE, level.registryAccess());
-            DataResult<JsonElement> encoded = LootItemCondition.DIRECT_CODEC.encodeStart(ops, vanillaCond);
+            DataResult<JsonElement> encoded = conditionCodec().encodeStart(ops, vanillaCond);
             JsonElement rootJson = encoded.result().orElse(null);
             if (rootJson == null) {
                 return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, null, vanillaCond);
@@ -337,13 +370,25 @@ public final class PredicateRuntimeBridge {
     static JsonPredicateLowerer.ResolvedPredicate resolveNamedPredicateFromServer(
             ServerLevel level, DynamicOps<JsonElement> ops, ResourceId id
     ) {
-        Optional<Holder.Reference<LootItemCondition>> opt = lookupNamedPredicate(level, id);
-        if (opt.isEmpty()) return null;
-        LootItemCondition cond = opt.get().value();
-        JsonElement encoded = LootItemCondition.DIRECT_CODEC.encodeStart(ops, cond).result().orElse(null);
+        LootItemCondition cond = lookupNamedPredicateValue(level, id);
+        if (cond == null) return null;
+        JsonElement encoded = conditionCodec().encodeStart(ops, cond).result().orElse(null);
         return encoded != null ? JsonPredicateLowerer.ResolvedPredicate.of(encoded, cond) : null;
     }
 
+    @Nullable
+    private static LootItemCondition lookupNamedPredicateValue(ServerLevel level, ResourceId id) {
+        //? if >=1.20.5 {
+        return lookupNamedPredicate(level, id).map(Holder.Reference::value).orElse(null);
+        //? } else {
+        //if (level == null || level.getServer() == null) return null;
+        //var mcId = McIds.tryBuild(id.namespace(), id.path());
+        //if (mcId == null) return null;
+        //return level.getServer().getLootData().getElement(LootDataType.PREDICATE, mcId);
+        //? }
+    }
+
+    //? if >=1.20.5 {
     private static Optional<Holder.Reference<LootItemCondition>> lookupNamedPredicate(ServerLevel level, ResourceId id) {
         if (level == null || level.getServer() == null) return Optional.empty();
         var mcId = McIds.tryBuild(id.namespace(), id.path());
@@ -353,6 +398,7 @@ public final class PredicateRuntimeBridge {
                 .lookup(Registries.PREDICATE)
                 .flatMap(reg -> reg.get(key));
     }
+    //? }
 
     // =========================================================================
     // 2. WORLD / GLOBAL PURE PREDICATE QUERIES (LICM-HOISTABLE)
@@ -1014,17 +1060,14 @@ public final class PredicateRuntimeBridge {
         List<String> ids = (List<String>) effectIdsObj;
         ServerLevel level = (exec.level() instanceof ServerLevel sl) ? sl : null;
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
+        //? if >=1.21.2 {
         Optional<List<Holder<MobEffect>>> optHolders = caches.predEffectLists.get(ids);
         if (optHolders == null) {
             optHolders = caches.predEffectLists.computeIfAbsent(ids, list -> {
                 List<Holder<MobEffect>> out = new ArrayList<>(list.size());
                 for (String s : list) {
                     var id = McIds.tryParse(s);
-                    //? if >=1.21.2 {
                     Optional<Holder.Reference<MobEffect>> opt = (id == null) ? Optional.empty() : BuiltInRegistries.MOB_EFFECT.get(id);
-                    //? } else {
-                    //Optional<Holder.Reference<MobEffect>> opt = (id == null) ? Optional.empty() : BuiltInRegistries.MOB_EFFECT.getHolder(id);
-                    //? }
                     if (opt.isEmpty()) return Optional.empty();
                     out.add(opt.get());
                 }
@@ -1037,6 +1080,47 @@ public final class PredicateRuntimeBridge {
             if (!le.hasEffect(holders.get(i))) return false;
         }
         return true;
+        //? } else if >=1.20.5 {
+        //Optional<List<Holder<MobEffect>>> optHolders = caches.predEffectLists.get(ids);
+        //if (optHolders == null) {
+        //    optHolders = caches.predEffectLists.computeIfAbsent(ids, list -> {
+        //        List<Holder<MobEffect>> out = new ArrayList<>(list.size());
+        //        for (String s : list) {
+        //            var id = McIds.tryParse(s);
+        //            Optional<Holder.Reference<MobEffect>> opt = (id == null) ? Optional.empty() : BuiltInRegistries.MOB_EFFECT.getHolder(id);
+        //            if (opt.isEmpty()) return Optional.empty();
+        //            out.add(opt.get());
+        //        }
+        //        return Optional.of(List.copyOf(out));
+        //    });
+        //}
+        //if (optHolders == null || optHolders.isEmpty()) return false;
+        //List<Holder<MobEffect>> holders = optHolders.get();
+        //for (int i = 0; i < holders.size(); i++) {
+        //    if (!le.hasEffect(holders.get(i))) return false;
+        //}
+        //return true;
+        //? } else {
+        //Optional<List<MobEffect>> optEffects = caches.predEffectLists.get(ids);
+        //if (optEffects == null) {
+        //    optEffects = caches.predEffectLists.computeIfAbsent(ids, list -> {
+        //        List<MobEffect> out = new ArrayList<>(list.size());
+        //        for (String s : list) {
+        //            var id = McIds.tryParse(s);
+        //            Optional<MobEffect> opt = (id == null) ? Optional.empty() : BuiltInRegistries.MOB_EFFECT.getOptional(id);
+        //            if (opt.isEmpty()) return Optional.empty();
+        //            out.add(opt.get());
+        //        }
+        //        return Optional.of(List.copyOf(out));
+        //    });
+        //}
+        //if (optEffects == null || optEffects.isEmpty()) return false;
+        //List<MobEffect> effects = optEffects.get();
+        //for (int i = 0; i < effects.size(); i++) {
+        //    if (!le.hasEffect(effects.get(i))) return false;
+        //}
+        //return true;
+        //? }
     }
 
     // === STAGE 3C: BUCKET-A ENTITY PREDICATE QUERIES ===
@@ -1094,6 +1178,103 @@ public final class PredicateRuntimeBridge {
      * {@link McfJitPredicateFastPathProvider} mixed partial-native evaluation), delegates directly
      * to {@code cond.test(lc)} so custom seeded RNG and all loot parameters are preserved bit-for-bit.
      */
+    //? if >=1.21.5 {
+    private record FastEquipSlot(
+            EquipmentSlot slot,
+            @Nullable HolderSet<Item> items,
+            MinMaxBounds.Ints count,
+            @Nullable CompoundTag expectedCustomData,
+            @Nullable ItemPredicate fallbackPred
+    ) {}
+
+    static final class FastEquipmentCheck {
+        final FastEquipSlot[] slots;
+
+        FastEquipmentCheck(FastEquipSlot[] slots) {
+            this.slots = slots;
+        }
+
+        boolean test(@Nullable Entity exec) {
+            if (!(exec instanceof LivingEntity living)) {
+                return false;
+            }
+            for (int i = 0; i < slots.length; i++) {
+                FastEquipSlot s = slots[i];
+                ItemStack stack = living.getItemBySlot(s.slot);
+                if (s.fallbackPred != null) {
+                    if (!s.fallbackPred.test(stack)) return false;
+                    continue;
+                }
+                if (s.items != null && !s.items.contains(stack.getItemHolder())) return false;
+                if (!s.count.matches(stack.getCount())) return false;
+                if (s.expectedCustomData != null) {
+                    CustomData cd = stack.get(DataComponents.CUSTOM_DATA);
+                    CompoundTag actual = EntityNbtFilterBridge.readCustomDataReadOnly(cd);
+                    if (actual == null || !NbtUtils.compareNbt(s.expectedCustomData, actual, true)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+    }
+
+    @Nullable
+    private static FastEquipSlot buildFastEquipSlot(EquipmentSlot slot, ItemPredicate pred) {
+        DataComponentMatchers matchers = pred.components();
+        if (matchers.exact().isEmpty()) {
+            Map<DataComponentPredicate.Type<?>, DataComponentPredicate> partial = matchers.partial();
+            if (partial.isEmpty()) {
+                return new FastEquipSlot(slot, pred.items().orElse(null), pred.count(), null, null);
+            }
+            if (partial.size() == 1) {
+                DataComponentPredicate p = partial.get(DataComponentPredicates.CUSTOM_DATA);
+                if (p instanceof CustomDataPredicate cdp) {
+                    CompoundTag expected = cdp.value().tag();
+                    if (!expected.isEmpty()) {
+                        return new FastEquipSlot(slot, pred.items().orElse(null), pred.count(), expected, null);
+                    }
+                }
+            }
+        }
+        return new FastEquipSlot(slot, null, pred.count(), null, pred);
+    }
+
+    @Nullable
+    private static FastEquipmentCheck tryCompileFastEquipment(LootItemCondition cond) {
+        if (!(cond instanceof LootItemEntityPropertyCondition epc)
+                || epc.entityTarget() != LootContext.EntityTarget.THIS) {
+            return null;
+        }
+        EntityPredicate ep = epc.predicate().orElse(null);
+        if (ep == null || ep.equipment().isEmpty()) {
+            return null;
+        }
+        if (ep.entityType().isPresent() || ep.distanceToPlayer().isPresent() || ep.movement().isPresent()
+                || ep.effects().isPresent() || ep.nbt().isPresent() || ep.flags().isPresent()
+                || ep.subPredicate().isPresent() || ep.periodicTick().isPresent()
+                || ep.vehicle().isPresent() || ep.passenger().isPresent() || ep.targetedEntity().isPresent()
+                || ep.team().isPresent() || ep.slots().isPresent() || !ep.components().isEmpty()) {
+            return null;
+        }
+        var loc = ep.location();
+        if (loc.located().isPresent() || loc.steppingOn().isPresent()
+                || loc.affectsMovement().isPresent()) {
+            return null;
+        }
+        EntityEquipmentPredicate eq = ep.equipment().get();
+        List<FastEquipSlot> list = new ArrayList<>(4);
+        eq.head().ifPresent(p -> list.add(buildFastEquipSlot(EquipmentSlot.HEAD, p)));
+        eq.chest().ifPresent(p -> list.add(buildFastEquipSlot(EquipmentSlot.CHEST, p)));
+        eq.legs().ifPresent(p -> list.add(buildFastEquipSlot(EquipmentSlot.LEGS, p)));
+        eq.feet().ifPresent(p -> list.add(buildFastEquipSlot(EquipmentSlot.FEET, p)));
+        eq.body().ifPresent(p -> list.add(buildFastEquipSlot(EquipmentSlot.BODY, p)));
+        eq.mainhand().ifPresent(p -> list.add(buildFastEquipSlot(EquipmentSlot.MAINHAND, p)));
+        eq.offhand().ifPresent(p -> list.add(buildFastEquipSlot(EquipmentSlot.OFFHAND, p)));
+        return list.isEmpty() ? null : new FastEquipmentCheck(list.toArray(new FastEquipSlot[0]));
+    }
+    //? }
+
     public static boolean evalDecodedPredicate(
             JitExecState state,
             ServerLevel level,
@@ -1104,6 +1285,21 @@ public final class PredicateRuntimeBridge {
         if (!(compiledCondition instanceof LootItemCondition cond)) {
             return false;
         }
+        //? if >=1.21.5 {
+        if (cond instanceof LootItemEntityPropertyCondition) {
+            ServerRuntimeCaches caches = ServerRuntimeCaches.forStateOrNull(state, level);
+            if (caches != null) {
+                Optional<FastEquipmentCheck> opt = caches.predFastEquip.get(cond);
+                if (opt == null) {
+                    opt = Optional.ofNullable(tryCompileFastEquipment(cond));
+                    caches.predFastEquip.put(cond, opt);
+                }
+                if (opt.isPresent()) {
+                    return opt.get().test(exec);
+                }
+            }
+        }
+        //? }
         if (state != null && state.lootContext instanceof LootContext lc) {
             return cond.test(lc);
         }
@@ -1127,6 +1323,7 @@ public final class PredicateRuntimeBridge {
         }
         if (predId == null) return false;
         ServerRuntimeCaches caches = ServerRuntimeCaches.forStateOrNull(state, level);
+        //? if >=1.20.5 {
         Optional<Holder.Reference<LootItemCondition>> opt;
         if (caches != null) {
             opt = caches.namedPredicates.get(predId);
@@ -1138,6 +1335,19 @@ public final class PredicateRuntimeBridge {
         }
         if (opt == null || opt.isEmpty()) return false;
         LootItemCondition cond = opt.get().value();
+        //? } else {
+        //Optional<LootItemCondition> opt;
+        //if (caches != null) {
+        //    opt = caches.namedPredicates.get(predId);
+        //    if (opt == null) {
+        //        opt = caches.namedPredicates.computeIfAbsent(predId, id -> Optional.ofNullable(lookupNamedPredicateValue(level, id)));
+        //    }
+        //} else {
+        //    opt = Optional.ofNullable(lookupNamedPredicateValue(level, predId));
+        //}
+        //if (opt == null || opt.isEmpty()) return false;
+        //LootItemCondition cond = opt.get();
+        //? }
         boolean trackVisited = !isNonRecursiveLeaf(cond);
         if (state != null && state.lootContext instanceof LootContext lc) {
             if (!trackVisited) {
@@ -1213,7 +1423,9 @@ public final class PredicateRuntimeBridge {
                 || cond instanceof DamageSourceCondition
                 || cond instanceof MatchTool
                 || cond instanceof LootItemKilledByPlayerCondition
+                //? if >=1.20.5 {
                 || cond instanceof EnchantmentActiveCheck
+                //? }
                 || cond instanceof LootItemBlockStatePropertyCondition
                 || cond instanceof ValueCheckCondition;
     }
@@ -1237,7 +1449,7 @@ public final class PredicateRuntimeBridge {
                     ? RegistryOps.create(JsonOps.INSTANCE, level.registryAccess())
                     : JsonOps.INSTANCE;
             JsonElement elem = JsonParser.parseString(raw);
-            return LootItemCondition.DIRECT_CODEC.parse(ops, elem).result();
+            return conditionCodec().parse(ops, elem).result();
         } catch (RuntimeException ex) {
             try {
                 Object tree = JsonSnbtCodec.parseJsonOrSnbt(raw);
@@ -1246,7 +1458,7 @@ public final class PredicateRuntimeBridge {
                         ? RegistryOps.create(JsonOps.INSTANCE, level.registryAccess())
                         : JsonOps.INSTANCE;
                 JsonElement elem = JsonParser.parseString(json);
-                return LootItemCondition.DIRECT_CODEC.parse(ops, elem).result();
+                return conditionCodec().parse(ops, elem).result();
             } catch (RuntimeException ignored) {
                 return Optional.empty();
             }

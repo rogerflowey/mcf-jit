@@ -6,7 +6,9 @@ import com.mcfjit.turbo.common.DenseIdList;
 import com.mcfjit.turbo.common.HolderSetBucket;
 import com.mcfjit.turbo.common.SharedCriterionRegistry;
 import com.mcfjit.turbo.common.SharedHolderSetIndex;
+//? if >=1.20.5 {
 import com.mcfjit.turbo.mixin.AccessorEnchantmentsPredicate;
+//? }
 import net.minecraft.advancements.CriterionTrigger;
 import net.minecraft.advancements.criterion.ContextAwarePredicate;
 import net.minecraft.advancements.criterion.EnchantmentPredicate;
@@ -16,17 +18,21 @@ import net.minecraft.advancements.criterion.InventoryChangeTrigger;
 import net.minecraft.advancements.criterion.ItemPredicate;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
+//? if >=1.20.5 {
 import net.minecraft.core.component.DataComponents;
+//? }
 //? if >=1.21.5 {
 import net.minecraft.core.component.predicates.DataComponentPredicate;
 import net.minecraft.core.component.predicates.DataComponentPredicates;
 import net.minecraft.core.component.predicates.EnchantmentsPredicate;
 import net.minecraft.core.component.predicates.TrimPredicate;
-//? } else {
+//? } else if >=1.20.5 {
 //import net.minecraft.advancements.criterion.ItemEnchantmentsPredicate;
 //import net.minecraft.advancements.criterion.ItemSubPredicate;
 //import net.minecraft.advancements.criterion.ItemSubPredicates;
 //import net.minecraft.advancements.criterion.ItemTrimPredicate;
+//? } else {
+//import net.minecraft.world.item.EnchantedBookItem;
 //? }
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.PlayerAdvancements;
@@ -36,7 +42,9 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+//? if >=1.20.5 {
 import net.minecraft.world.item.enchantment.ItemEnchantments;
+//? }
 import net.minecraft.world.level.storage.loot.LootContext;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import net.minecraft.world.level.storage.loot.predicates.LootItemEntityPropertyCondition;
@@ -141,12 +149,20 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
 
         DenseIdList itemSet = emptyStack ? null : shared.byItem.rawBucket(changedStack.getItem());
         DenseIdList pendingSet = shared.byItem.rawPending();
+        //? if >=1.20.5 {
         boolean checkEnch = !emptyStack && !shared.requiresEnchantments.isEmpty()
                 && !changedStack.getOrDefault(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY).isEmpty();
         boolean checkStoredEnch = !emptyStack && !shared.requiresStoredEnchantments.isEmpty()
                 && !changedStack.getOrDefault(DataComponents.STORED_ENCHANTMENTS, ItemEnchantments.EMPTY).isEmpty();
         boolean checkTrim = !emptyStack && !shared.requiresTrim.isEmpty()
                 && changedStack.get(DataComponents.TRIM) != null;
+        //? } else {
+        //boolean checkEnch = !emptyStack && !shared.requiresEnchantments.isEmpty()
+        //        && !changedStack.getEnchantmentTags().isEmpty();
+        //boolean checkStoredEnch = !emptyStack && !shared.requiresStoredEnchantments.isEmpty()
+        //        && !EnchantedBookItem.getEnchantments(changedStack).isEmpty();
+        //boolean checkTrim = false;
+        //? }
 
         BitSet active = bucket.activeCriteria;
         Object[] metas = shared.registry.rawMetadata();
@@ -392,12 +408,20 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
         List<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>> out = new ArrayList<>();
         if (!emptyStack) {
             DenseIdList itemSet = shared.byItem.rawBucket(changedStack.getItem());
+            //? if >=1.20.5 {
             boolean checkEnch = !shared.requiresEnchantments.isEmpty()
                     && !changedStack.getOrDefault(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY).isEmpty();
             boolean checkStoredEnch = !shared.requiresStoredEnchantments.isEmpty()
                     && !changedStack.getOrDefault(DataComponents.STORED_ENCHANTMENTS, ItemEnchantments.EMPTY).isEmpty();
             boolean checkTrim = !shared.requiresTrim.isEmpty()
                     && changedStack.get(DataComponents.TRIM) != null;
+            //? } else {
+            //boolean checkEnch = !shared.requiresEnchantments.isEmpty()
+            //        && !changedStack.getEnchantmentTags().isEmpty();
+            //boolean checkStoredEnch = !shared.requiresStoredEnchantments.isEmpty()
+            //        && !EnchantedBookItem.getEnchantments(changedStack).isEmpty();
+            //boolean checkTrim = false;
+            //? }
             if (itemSet != null) appendActive(shared, itemSet, active, metas, false, 0, false, out);
             if (checkEnch) appendActive(shared, shared.requiresEnchantments, active, metas, false, 0, false, out);
             if (checkStoredEnch) appendActive(shared, shared.requiresStoredEnchantments, active, metas, false, 0, false, out);
@@ -533,8 +557,8 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
         if (!pred.count().isAny() && !pred.count().matches(0)) {
             return true;
         }
-        if (pred.items().isPresent()) {
-            HolderSet<Item> hs = pred.items().get();
+        HolderSet<Item> hs = PredicateConstraintExtractor.extractItemHolderSet(pred);
+        if (hs != null) {
             if (!PredicateConstraintExtractor.isHolderSetFullyBound(hs)) {
                 return false;
             }
@@ -552,16 +576,13 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
         return classifyComponentGate(pred) != ComponentGate.NONE;
     }
 
+    //? if >=1.21.5 {
     /**
      * Pure static check proving that {@code pred} requires at least one enchantment (and therefore
      * rejects {@link ItemEnchantments#EMPTY}), while statically checking that every referenced
      * {@link HolderSet} is fully bound first. Fails closed ({@code false}) if unbound.
      */
-    //? if >=1.21.5 {
     static boolean staticallyRequiresNonEmptyEnchantments(EnchantmentsPredicate pred) {
-    //? } else {
-    //static boolean staticallyRequiresNonEmptyEnchantments(ItemEnchantmentsPredicate pred) {
-    //? }
         List<EnchantmentPredicate> list = getEnchantmentPredicates(pred);
         if (list == null || list.isEmpty()) {
             return false;
@@ -578,22 +599,14 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
 
     @SuppressWarnings("unchecked")
     @Nullable
-    //? if >=1.21.5 {
     private static List<EnchantmentPredicate> getEnchantmentPredicates(EnchantmentsPredicate pred) {
-    //? } else {
-    //private static List<EnchantmentPredicate> getEnchantmentPredicates(ItemEnchantmentsPredicate pred) {
-    //? }
         if ((Object) pred instanceof AccessorEnchantmentsPredicate acc) {
             return acc.dpturbo$getEnchantments();
         }
         try {
             Field f = enchantmentsListField;
             if (f == null) {
-                //? if >=1.21.5 {
                 f = EnchantmentsPredicate.class.getDeclaredField("enchantments");
-                //? } else {
-                //f = ItemEnchantmentsPredicate.class.getDeclaredField("enchantments");
-                //? }
                 f.setAccessible(true);
                 enchantmentsListField = f;
             }
@@ -602,6 +615,41 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
             return null;
         }
     }
+    //? } else if >=1.20.5 {
+    //static boolean staticallyRequiresNonEmptyEnchantments(ItemEnchantmentsPredicate pred) {
+    //    List<EnchantmentPredicate> list = getEnchantmentPredicates(pred);
+    //    if (list == null || list.isEmpty()) {
+    //        return false;
+    //    }
+    //    for (int i = 0, n = list.size(); i < n; i++) {
+    //        EnchantmentPredicate ep = list.get(i);
+    //        if (ep.enchantments().isPresent()
+    //                && !PredicateConstraintExtractor.isHolderSetFullyBound(ep.enchantments().get())) {
+    //            return false;
+    //        }
+    //    }
+    //    return true;
+    //}
+    //
+    //@SuppressWarnings("unchecked")
+    //@Nullable
+    //private static List<EnchantmentPredicate> getEnchantmentPredicates(ItemEnchantmentsPredicate pred) {
+    //    if ((Object) pred instanceof AccessorEnchantmentsPredicate acc) {
+    //        return acc.dpturbo$getEnchantments();
+    //    }
+    //    try {
+    //        Field f = enchantmentsListField;
+    //        if (f == null) {
+    //            f = ItemEnchantmentsPredicate.class.getDeclaredField("enchantments");
+    //            f.setAccessible(true);
+    //            enchantmentsListField = f;
+    //        }
+    //        return (List<EnchantmentPredicate>) f.get(pred);
+    //    } catch (ReflectiveOperationException e) {
+    //        return null;
+    //    }
+    //}
+    //? }
 
     enum ComponentGate {
         NONE,
@@ -631,7 +679,7 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
             return ComponentGate.REQUIRES_STORED_ENCHANTMENTS;
         }
         return ComponentGate.NONE;
-        //? } else {
+        //? } else if >=1.20.5 {
         //Map<ItemSubPredicate.Type<?>, ItemSubPredicate> subPreds = pred.subPredicates();
         //if (subPreds.isEmpty()) {
         //    return ComponentGate.NONE;
@@ -649,6 +697,32 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
         //if (storedPred instanceof ItemEnchantmentsPredicate.StoredEnchantments sp
         //        && staticallyRequiresNonEmptyEnchantments(sp)) {
         //    return ComponentGate.REQUIRES_STORED_ENCHANTMENTS;
+        //}
+        //return ComponentGate.NONE;
+        //? } else {
+        //if (!pred.enchantments().isEmpty()) {
+        //    boolean allBound = true;
+        //    for (EnchantmentPredicate ep : pred.enchantments()) {
+        //        if (ep.enchantment().isPresent() && !ep.enchantment().get().isBound()) {
+        //            allBound = false;
+        //            break;
+        //        }
+        //    }
+        //    if (allBound) {
+        //        return ComponentGate.REQUIRES_ENCHANTMENTS;
+        //    }
+        //}
+        //if (!pred.storedEnchantments().isEmpty()) {
+        //    boolean allBound = true;
+        //    for (EnchantmentPredicate ep : pred.storedEnchantments()) {
+        //        if (ep.enchantment().isPresent() && !ep.enchantment().get().isBound()) {
+        //            allBound = false;
+        //            break;
+        //        }
+        //    }
+        //    if (allBound) {
+        //        return ComponentGate.REQUIRES_STORED_ENCHANTMENTS;
+        //    }
         //}
         //return ComponentGate.NONE;
         //? }
@@ -792,10 +866,10 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
                 if (!pred.count().isAny() && pred.count().matches(0)) {
                     return new StaticCriterion(listener, false, 0, null, KIND_WILDCARD, false);
                 }
-                Optional<HolderSet<Item>> setOpt = pred.items();
-                if (setOpt.isPresent()) {
+                HolderSet<Item> hs = PredicateConstraintExtractor.extractItemHolderSet(pred);
+                if (hs != null) {
                     return new StaticCriterion(
-                            listener, false, 0, holderSetValues(setOpt.get()), KIND_BY_ITEM, false
+                            listener, false, 0, holderSetValues(hs), KIND_BY_ITEM, false
                     );
                 }
                 ComponentGate gate = classifyComponentGate(pred);
@@ -820,10 +894,10 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
                 var count = pred.count();
                 boolean validCount = count.max().isEmpty()
                         && (count.min().isEmpty() || count.min().get() >= 1);
-                if (!validCount || pred.items().isEmpty()) {
+                HolderSet<Item> hs = PredicateConstraintExtractor.extractItemHolderSet(pred);
+                if (!validCount || hs == null) {
                     return new StaticCriterion(listener, false, 0, null, KIND_WILDCARD, false);
                 }
-                HolderSet<Item> hs = pred.items().get();
                 if (PredicateConstraintExtractor.isHolderSetBound(hs)) {
                     int sz = hs.size();
                     if (sz == 0) {

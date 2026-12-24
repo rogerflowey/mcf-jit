@@ -37,6 +37,18 @@ public record ResourceId(String namespace, String path) implements Comparable<Re
     }
 
     @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof ResourceId other)) return false;
+        return this.path.equals(other.path) && this.namespace.equals(other.namespace);
+    }
+
+    @Override
+    public int hashCode() {
+        return 31 * this.namespace.hashCode() + this.path.hashCode();
+    }
+
+    @Override
     public String toString() {
         return namespace + ":" + path;
     }

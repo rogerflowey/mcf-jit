@@ -65,7 +65,7 @@ public final class OpaqueArgumentRule<S> implements Rule<CommandTrackedInput<S>,
         ScopedBrigadierReader reader = new ScopedBrigadierReader(input, strictGetStringTaint);
         Object value;
         try {
-            value = argumentType.parse(reader, input.source());
+            value = BrigadierCompat.parseArgument(argumentType, reader, input.source());
         } catch (CommandSyntaxException | RuntimeException e) {
             input.setCursor(start);
             return null;
