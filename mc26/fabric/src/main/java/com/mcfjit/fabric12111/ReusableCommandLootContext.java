@@ -2,20 +2,37 @@ package com.mcfjit.fabric12111;
 
 import com.mcfjit.fabric12111.mixin.InvokerContextMap;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.turbo.advancement.PositionPredicateAccess;
+import com.mcfjit.turbo.mixin.AccessorCompositeLootItemCondition;
+//? if >=26.3 {
+import net.minecraft.advancements.predicates.LocationPredicate;
+import net.minecraft.core.HolderSet;
+//? } else {
+//import net.minecraft.advancements.criterion.LocationPredicate;
+//import java.util.List;
+//? }
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.context.ContextKey;
 import net.minecraft.util.context.ContextMap;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.storage.loot.LootContext;
 import net.minecraft.world.level.storage.loot.LootParams;
+import net.minecraft.world.level.storage.loot.functions.LootItemFunction;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
+import net.minecraft.world.level.storage.loot.predicates.AllOfCondition;
+import net.minecraft.world.level.storage.loot.predicates.AnyOfCondition;
+import net.minecraft.world.level.storage.loot.predicates.CompositeLootItemCondition;
+import net.minecraft.world.level.storage.loot.predicates.InvertedLootItemCondition;
+import net.minecraft.world.level.storage.loot.predicates.LocationCheck;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.util.AbstractMap;
 import java.util.AbstractSet;
 import java.util.Iterator;
@@ -46,6 +63,162 @@ import java.util.Set;
 final class ReusableCommandLootContext implements JitExecState.ResettableCallback {
 
     static final int MAX_POOL_DEPTH = 8;
+
+    @Nullable
+    private static final Field REFLECTIVE_COMPOSITE_TERMS_FIELD = findCompositeTermsField();
+
+    @Nullable
+    private static Field findCompositeTermsField() {
+        try {
+            Field f = CompositeLootItemCondition.class.getDeclaredField("terms");
+            f.setAccessible(true);
+            return f;
+        } catch (ReflectiveOperationException ex) {
+            return null;
+        }
+    }
+
+    //? if >=26.3 {
+    @SuppressWarnings("unchecked")
+    @Nullable
+    static HolderSet<LootItemCondition> getCompositeTerms(CompositeLootItemCondition comp) {
+        if (comp instanceof AccessorCompositeLootItemCondition acc) {
+            return acc.dpturbo$getTerms();
+        }
+        Field f = REFLECTIVE_COMPOSITE_TERMS_FIELD;
+        if (f != null) {
+            try {
+                Object val = f.get(comp);
+                if (val instanceof HolderSet<?> hs) {
+                    return (HolderSet<LootItemCondition>) hs;
+                }
+            } catch (IllegalAccessException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+    //? } else {
+    //@SuppressWarnings("unchecked")
+    //@Nullable
+    //static List<LootItemCondition> getCompositeTerms(CompositeLootItemCondition comp) {
+    //    if (comp instanceof AccessorCompositeLootItemCondition acc) {
+    //        return acc.dpturbo$getTerms();
+    //    }
+    //    Field f = REFLECTIVE_COMPOSITE_TERMS_FIELD;
+    //    if (f != null) {
+    //        try {
+    //            Object val = f.get(comp);
+    //            if (val instanceof List<?> list) {
+    //                return (List<LootItemCondition>) list;
+    //            }
+    //        } catch (IllegalAccessException ignored) {
+    //            return null;
+    //        }
+    //    }
+    //    return null;
+    //}
+    //? }
+
+    static boolean evalLocationCheckDirect(
+            LocationCheck loc,
+            ServerLevel level,
+            double ox, double oy, double oz
+    ) {
+        if (level == null) return false;
+        Optional<LocationPredicate> predOpt = loc.predicate();
+        if (predOpt.isEmpty()) {
+            return true;
+        }
+        LocationPredicate lp = predOpt.get();
+        var off = loc.offset();
+        double lx = ox + off.getX();
+        double ly = oy + off.getY();
+        double lz = oz + off.getZ();
+        var dimOpt = lp.dimension();
+        if (dimOpt.isPresent() && dimOpt.get() != level.dimension()) {
+            return false;
+        }
+        var posOpt = lp.position();
+        boolean posChecked = false;
+        if (posOpt.isPresent()) {
+            Object pp = posOpt.get();
+            if (pp instanceof PositionPredicateAccess ppa) {
+                if (!ppa.dpturbo$x().matches(lx)
+                        || !ppa.dpturbo$y().matches(ly)
+                        || !ppa.dpturbo$z().matches(lz)) {
+                    return false;
+                }
+                posChecked = true;
+            }
+        } else {
+            posChecked = true;
+        }
+        if (posChecked
+                && lp.biomes().isEmpty()
+                && lp.structures().isEmpty()
+                && lp.smokey().isEmpty()
+                && lp.light().isEmpty()
+                && lp.block().isEmpty()
+                && lp.fluid().isEmpty()
+                && lp.canSeeSky().isEmpty()) {
+            return true;
+        }
+        return lp.matches(level, lx, ly, lz);
+    }
+
+    static boolean evalConditionDirect(
+            LootItemCondition cond,
+            LootContext ctx,
+            ServerLevel level,
+            double ox, double oy, double oz
+    ) {
+        if (cond instanceof AllOfCondition all) {
+            var terms = getCompositeTerms(all);
+            if (terms != null) {
+                for (int i = 0, n = terms.size(); i < n; i++) {
+                    //? if >=26.3 {
+                    LootItemCondition term = terms.get(i).value();
+                    //? } else {
+                    //LootItemCondition term = terms.get(i);
+                    //? }
+                    if (!evalConditionDirect(term, ctx, level, ox, oy, oz)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return all.test(ctx);
+        }
+        if (cond instanceof AnyOfCondition any) {
+            var terms = getCompositeTerms(any);
+            if (terms != null) {
+                for (int i = 0, n = terms.size(); i < n; i++) {
+                    //? if >=26.3 {
+                    LootItemCondition term = terms.get(i).value();
+                    //? } else {
+                    //LootItemCondition term = terms.get(i);
+                    //? }
+                    if (evalConditionDirect(term, ctx, level, ox, oy, oz)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            return any.test(ctx);
+        }
+        if (cond instanceof InvertedLootItemCondition inv) {
+            //? if >=26.3 {
+            return !evalConditionDirect(inv.term().value(), ctx, level, ox, oy, oz);
+            //? } else {
+            //return !evalConditionDirect(inv.term(), ctx, level, ox, oy, oz);
+            //? }
+        }
+        if (cond instanceof LocationCheck loc) {
+            return evalLocationCheckDirect(loc, level, ox, oy, oz);
+        }
+        return cond.test(ctx);
+    }
 
     @Nullable
     private static final Constructor<ContextMap> REFLECTIVE_CONTEXT_MAP_CTOR = findContextMapCtor();
@@ -234,13 +407,82 @@ final class ReusableCommandLootContext implements JitExecState.ResettableCallbac
                         return false;
                     }
                     try {
-                        result = cond.test(ctx);
+                        result = evalConditionDirect(cond, ctx, level, x, y, z);
                     } finally {
                         ctx.popVisitedElement(entry);
                     }
                 } else {
-                    result = cond.test(ctx);
+                    result = evalConditionDirect(cond, ctx, level, x, y, z);
                 }
+                threw = false;
+                return result;
+            } finally {
+                this.map.thisEntity = null;
+                if (threw) {
+                    invalidateContext();
+                }
+            }
+        }
+
+        ItemStack applyModifier(
+                ServerLevel level,
+                @Nullable Entity exec,
+                double x, double y, double z,
+                LootItemFunction modifier,
+                ItemStack stack
+        ) {
+            Vec3 origin = this.cachedOrigin;
+            if (origin == null
+                    || Double.doubleToRawLongBits(this.cachedX) != Double.doubleToRawLongBits(x)
+                    || Double.doubleToRawLongBits(this.cachedY) != Double.doubleToRawLongBits(y)
+                    || Double.doubleToRawLongBits(this.cachedZ) != Double.doubleToRawLongBits(z)) {
+                origin = new Vec3(x, y, z);
+                this.cachedOrigin = origin;
+                this.cachedX = x;
+                this.cachedY = y;
+                this.cachedZ = z;
+            }
+            this.map.origin = origin;
+            this.map.thisEntity = exec;
+
+            MinecraftServer srv = level.getServer();
+            Object resolver = srv != null ? srv.reloadableRegistries() : null;
+
+            LootContext ctx = this.cachedCtx;
+            if (ctx == null || this.cachedLevel != level || this.cachedResolver != resolver) {
+                ContextMap cm = this.contextMap;
+                if (cm == null) {
+                    cm = createContextMap(this.map);
+                    if (cm == null) {
+                        this.map.thisEntity = null;
+                        return applyModifierFresh(level, exec, x, y, z, modifier, stack);
+                    }
+                    this.contextMap = cm;
+                }
+                LootParams params = new LootParams(level, cm, Map.of(), 0.0f);
+                ctx = new LootContext.Builder(params).create(Optional.empty());
+                this.cachedParams = params;
+                this.cachedCtx = ctx;
+                this.cachedLevel = level;
+                this.cachedResolver = resolver;
+                this.contextBuilds++;
+            } else {
+                this.contextHits++;
+            }
+
+            boolean threw = true;
+            try {
+                LootContext.VisitedEntry<?> entry = LootContext.createVisitedEntry(modifier);
+                boolean pushed = ctx.pushVisitedElement(entry);
+                ItemStack result;
+                try {
+                    result = modifier.apply(stack, ctx);
+                } finally {
+                    if (pushed) {
+                        ctx.popVisitedElement(entry);
+                    }
+                }
+                result.limitSize(result.getMaxStackSize());
                 threw = false;
                 return result;
             } finally {
@@ -307,6 +549,68 @@ final class ReusableCommandLootContext implements JitExecState.ResettableCallbac
         }
     }
 
+    ItemStack applyModifier(
+            ServerLevel level,
+            @Nullable Entity exec,
+            double x, double y, double z,
+            LootItemFunction modifier,
+            ItemStack stack
+    ) {
+        int d = this.depth;
+        if (d >= MAX_POOL_DEPTH) {
+            this.freshFallbacks++;
+            return applyModifierFresh(level, exec, x, y, z, modifier, stack);
+        }
+        FrameSlot slot = this.slots[d];
+        if (slot == null) {
+            slot = new FrameSlot();
+            this.slots[d] = slot;
+        }
+        this.depth = d + 1;
+        try {
+            return slot.applyModifier(level, exec, x, y, z, modifier, stack);
+        } finally {
+            this.depth = d;
+        }
+    }
+
+    static ItemStack applyModifier(
+            @Nullable JitExecState state,
+            ServerLevel level,
+            @Nullable Entity exec,
+            double x, double y, double z,
+            LootItemFunction modifier,
+            ItemStack stack
+    ) {
+        if (state != null) {
+            return forState(state).applyModifier(level, exec, x, y, z, modifier, stack);
+        }
+        return applyModifierFresh(level, exec, x, y, z, modifier, stack);
+    }
+
+    private static LootParams buildDirectCommandLootParams(
+            ServerLevel level,
+            @Nullable Entity exec,
+            double x, double y, double z,
+            boolean forModifier
+    ) {
+        TwoSlotParamMap map = new TwoSlotParamMap();
+        map.origin = new Vec3(x, y, z);
+        map.thisEntity = exec;
+        ContextMap cm = createContextMap(map);
+        if (cm != null) {
+            return new LootParams(level, cm, Map.of(), 0.0f);
+        }
+        return new LootParams.Builder(level)
+                .withParameter(LootContextParams.ORIGIN, map.origin)
+                .withOptionalParameter(LootContextParams.THIS_ENTITY, exec)
+                //? if >=26.4 {
+                .create(forModifier ? LootContextParamSets.COMMAND_MODIFIER : LootContextParamSets.COMMAND_PREDICATE);
+                //? } else {
+                //.create(LootContextParamSets.COMMAND);
+                //? }
+    }
+
     static boolean evalFresh(
             ServerLevel level,
             @Nullable Entity exec,
@@ -314,14 +618,10 @@ final class ReusableCommandLootContext implements JitExecState.ResettableCallbac
             LootItemCondition cond,
             boolean trackVisited
     ) {
-        LootParams params = new LootParams.Builder(level)
-                .withParameter(LootContextParams.ORIGIN, new Vec3(x, y, z))
-                .withOptionalParameter(LootContextParams.THIS_ENTITY, exec)
-                //? if >=26.4 {
-                .create(LootContextParamSets.COMMAND_PREDICATE);
-                //? } else {
-                //.create(LootContextParamSets.COMMAND);
-                //? }
+        if (!trackVisited && cond instanceof LocationCheck loc) {
+            return evalLocationCheckDirect(loc, level, x, y, z);
+        }
+        LootParams params = buildDirectCommandLootParams(level, exec, x, y, z, false);
         LootContext ctx = new LootContext.Builder(params).create(Optional.empty());
         if (trackVisited) {
             LootContext.VisitedEntry<?> entry = LootContext.createVisitedEntry(cond);
@@ -329,12 +629,35 @@ final class ReusableCommandLootContext implements JitExecState.ResettableCallbac
                 return false;
             }
             try {
-                return cond.test(ctx);
+                return evalConditionDirect(cond, ctx, level, x, y, z);
             } finally {
                 ctx.popVisitedElement(entry);
             }
         }
-        return cond.test(ctx);
+        return evalConditionDirect(cond, ctx, level, x, y, z);
+    }
+
+    static ItemStack applyModifierFresh(
+            ServerLevel level,
+            @Nullable Entity exec,
+            double x, double y, double z,
+            LootItemFunction modifier,
+            ItemStack stack
+    ) {
+        LootParams params = buildDirectCommandLootParams(level, exec, x, y, z, true);
+        LootContext ctx = new LootContext.Builder(params).create(Optional.empty());
+        LootContext.VisitedEntry<?> entry = LootContext.createVisitedEntry(modifier);
+        boolean pushed = ctx.pushVisitedElement(entry);
+        ItemStack result;
+        try {
+            result = modifier.apply(stack, ctx);
+        } finally {
+            if (pushed) {
+                ctx.popVisitedElement(entry);
+            }
+        }
+        result.limitSize(result.getMaxStackSize());
+        return result;
     }
 
     @Override

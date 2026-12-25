@@ -238,6 +238,13 @@ public final class RuntimeBridgeContract {
                     + "DDDLjava/lang/Object;Ljava/lang/String;Z)V");
     public static final MethodSpec ENTITY_DATA_EXISTS = register(BridgeDomain.ENTITY, "entityDataExists",
             abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)Z");
+    public static final MethodSpec CHECK_ENTITY_ITEMS_SLOT = register(BridgeDomain.ENTITY, "checkEntityItemsSlot",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;)I");
+
+    // ---- 3b. BLOCK Domain (linked slot overloads) ----
+
+    public static final MethodSpec CHECK_BLOCK_ITEMS_SLOT = register(BridgeDomain.BLOCK, "checkBlockItemsSlot",
+            abi -> "(" + abi.levelDesc() + "DDDLjava/lang/Object;)I");
 
     // ---- 4. NBT Domain ----
 

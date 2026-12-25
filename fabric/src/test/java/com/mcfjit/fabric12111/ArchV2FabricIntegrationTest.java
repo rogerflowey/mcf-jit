@@ -909,15 +909,19 @@ class ArchV2FabricIntegrationTest {
         assertTrue(hashCodeCalls.get() > 0,
                 "P1-B5: Non-leaf/custom LootItemCondition MUST track visited in evalDecodedPredicate");
 
-        // Standard Vanilla leaves are classified non-recursive (skipping pushVisitedElement / EntityPredicate.hashCode()),
-        // while composites / custom conditions stay tracked!
+        // Standard Vanilla leaves AND provably acyclic composites of standard leaves are classified non-recursive
+        // (skipping pushVisitedElement / EntityPredicate.hashCode()), while composites containing custom/reference
+        // conditions or unknown subclasses stay conservatively visited-tracked!
         assertTrue(PredicateRuntimeBridge.isNonRecursiveLeaf(new WeatherCheck(Optional.of(true), Optional.empty())));
         assertTrue(PredicateRuntimeBridge.isNonRecursiveLeaf(LootItemRandomChanceCondition.randomChance(0.5f).build()));
         assertFalse(PredicateRuntimeBridge.isNonRecursiveLeaf(spyLeaf));
-        LootItemCondition composite = AllOfCondition.allOf(
+        LootItemCondition acyclicComposite = AllOfCondition.allOf(
                 () -> new WeatherCheck(Optional.of(true), Optional.empty())).build();
-        assertFalse(PredicateRuntimeBridge.isNonRecursiveLeaf(composite),
-                "Composite conditions may contain ConditionReference and MUST remain visited-tracked");
+        assertTrue(PredicateRuntimeBridge.isNonRecursiveLeaf(acyclicComposite),
+                "Acyclic composite built solely from standard Vanilla leaves is proven non-recursive");
+        LootItemCondition compositeWithCustom = AllOfCondition.allOf(() -> spyLeaf).build();
+        assertFalse(PredicateRuntimeBridge.isNonRecursiveLeaf(compositeWithCustom),
+                "Composite conditions containing custom/ConditionReference terms MUST remain visited-tracked");
         assertFalse(PredicateRuntimeBridge.isNonRecursiveLeaf(spyLeaf),
                 "Unknown/custom LootItemCondition subclasses must conservatively remain visited-tracked in evalPredicateById");
     }

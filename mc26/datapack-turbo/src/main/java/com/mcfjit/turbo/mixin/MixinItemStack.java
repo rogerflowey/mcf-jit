@@ -1,0 +1,73 @@
+package com.mcfjit.turbo.mixin;
+
+import com.mcfjit.turbo.nbt.EncodedItemStackCache;
+import com.mcfjit.turbo.nbt.VersionedComponentMap;
+import net.minecraft.core.component.PatchedDataComponentMap;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.world.item.ItemStack;
+import org.jetbrains.annotations.Nullable;
+import org.spongepowered.asm.mixin.Final;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
+
+/**
+ * Intrinsic per-{@link ItemStack} transient NBT encoding cache (zero global map).
+ * Validated by exact {@code (count, componentVersion, registryOpsIdentity)} triple and reclaimed
+ * automatically when the {@link ItemStack} is garbage-collected.
+ */
+@Mixin(ItemStack.class)
+public abstract class MixinItemStack implements EncodedItemStackCache {
+
+    @Shadow
+    @Final
+    private PatchedDataComponentMap components;
+
+    @Unique
+    @Nullable
+    private transient CompoundTag dpturbo$cachedTag;
+
+    @Unique
+    private transient int dpturbo$cachedCount;
+
+    @Unique
+    private transient int dpturbo$cachedCompVer;
+
+    @Unique
+    @Nullable
+    private transient Object dpturbo$cachedRegAccess;
+
+    @Override
+    public boolean dpturbo$isComponentVersioned() {
+        return ((Object) this.components) instanceof VersionedComponentMap;
+    }
+
+    @Override
+    public int dpturbo$getComponentVersion() {
+        PatchedDataComponentMap map = this.components;
+        return ((Object) map) instanceof VersionedComponentMap versioned
+                ? versioned.dpturbo$getVersion()
+                : 0;
+    }
+
+    @Override
+    @Nullable
+    public CompoundTag dpturbo$getCachedEncodedTag(int count, int compVer, Object opsKey) {
+        CompoundTag tag = this.dpturbo$cachedTag;
+        if (tag != null
+                && this.dpturbo$cachedCount == count
+                && this.dpturbo$cachedCompVer == compVer
+                && this.dpturbo$cachedRegAccess == opsKey) {
+            return tag;
+        }
+        return null;
+    }
+
+    @Override
+    public void dpturbo$setCachedEncodedTag(CompoundTag tag, int count, int compVer, Object opsKey) {
+        this.dpturbo$cachedCount = count;
+        this.dpturbo$cachedCompVer = compVer;
+        this.dpturbo$cachedRegAccess = opsKey;
+        this.dpturbo$cachedTag = tag;
+    }
+}

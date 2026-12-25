@@ -1123,7 +1123,9 @@ class AdvancementIndexTest {
                 "AccessorEntityCustomData",
                 "AccessorEnchantmentsPredicate",
                 "AccessorCustomDataTag",
-                "InvokerBaseContainerBlockEntity"), plugin.getMixins());
+                "InvokerBaseContainerBlockEntity",
+                "MixinPatchedDataComponentMap",
+                "MixinItemStack"), plugin.getMixins());
         assertFalse(plugin.shouldApplyMixin(
                 "net.minecraft.world.entity.player.Player",
                 "com.mcfjit.turbo.mixin.MixinPlayerFilterGuard"));
@@ -1137,7 +1139,9 @@ class AdvancementIndexTest {
         //        "AccessorMarkerData",
         //        "AccessorEnchantmentsPredicate",
         //        "AccessorCustomDataTag",
-        //        "InvokerBaseContainerBlockEntity"), plugin.getMixins());
+        //        "InvokerBaseContainerBlockEntity",
+        //        "MixinPatchedDataComponentMap",
+        //        "MixinItemStack"), plugin.getMixins());
         //assertTrue(plugin.shouldApplyMixin(
         //        "net.minecraft.world.entity.player.Player",
         //        "com.mcfjit.turbo.mixin.MixinPlayerFilterGuard"));

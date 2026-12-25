@@ -834,6 +834,16 @@ public final class MockRuntimeOps {
         return total;
     }
 
+    public static int checkEntityItemsSlot(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object specObj
+    ) {
+        ItemCheckSpec spec = (ItemCheckSpec) specObj;
+        return checkEntityItems(level, exec, x, y, z, spec.targetRef(), spec.slotSpec(), spec.itemPred());
+    }
+
     public static int checkBlockItems(
             MockWorld level,
             double bx, double by, double bz,
@@ -841,6 +851,15 @@ public final class MockRuntimeOps {
             String itemPred
     ) {
         return level.countBlockItems(bx, by, bz, slotSpec, itemPred);
+    }
+
+    public static int checkBlockItemsSlot(
+            MockWorld level,
+            double bx, double by, double bz,
+            Object specObj
+    ) {
+        ItemCheckSpec spec = (ItemCheckSpec) specObj;
+        return checkBlockItems(level, bx, by, bz, spec.slotSpec(), spec.itemPred());
     }
 
     public static boolean isChunkLoaded(MockWorld level, double x, double y, double z) {

@@ -46,9 +46,13 @@ import net.minecraft.world.level.storage.loot.LootContext;
 import net.minecraft.world.level.storage.loot.LootParams;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
+import net.minecraft.world.level.storage.loot.predicates.AllOfCondition;
+import net.minecraft.world.level.storage.loot.predicates.AnyOfCondition;
+import net.minecraft.world.level.storage.loot.predicates.CompositeLootItemCondition;
 import net.minecraft.world.level.storage.loot.predicates.DamageSourceCondition;
 import net.minecraft.world.level.storage.loot.predicates.EnchantmentActiveCheck;
 import net.minecraft.world.level.storage.loot.predicates.EntityHasScoreCondition;
+import net.minecraft.world.level.storage.loot.predicates.InvertedLootItemCondition;
 import net.minecraft.world.level.storage.loot.predicates.LocationCheck;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import net.minecraft.world.level.storage.loot.predicates.LootItemEntityPropertyCondition;
@@ -97,6 +101,7 @@ public final class PredicateRuntimeBridge {
 
     private static final class SelectorPredThreadSlot {
         final JitExecState state = new JitExecState();
+        final ReusableCommandLootContext fallbackLootCtx = new ReusableCommandLootContext();
         int depth;
         int lastTick = Integer.MIN_VALUE;
         long lastReloadEpoch = Long.MIN_VALUE;
@@ -241,7 +246,8 @@ public final class PredicateRuntimeBridge {
             NamedPredState state,
             @Nullable HiddenClassLoader.LoadedClass loadedClass,
             @Nullable MethodHandle exactHandle,
-            @Nullable LootItemCondition vanillaCondition
+            @Nullable LootItemCondition vanillaCondition,
+            boolean trackVisited
     ) {}
 
     @Nullable
@@ -333,16 +339,34 @@ public final class PredicateRuntimeBridge {
         LootItemCondition cond = entry.vanillaCondition();
         if (cond == null) return false;
         SELECTOR_VANILLA_FALLBACKS.incrementAndGet();
-        return filter.negated() != evalLootCondition(null, entityLevel, entity,
-                entity.getX(), entity.getY(), entity.getZ(), cond, !isNonRecursiveLeaf(cond));
+        MinecraftServer srv = entityLevel.getServer();
+        boolean onServerThread = srv != null && srv.isSameThread();
+        boolean res;
+        if (onServerThread) {
+            SelectorPredThreadSlot tlSlot = TL_PRED_STATE.get();
+            int tick = srv.getTickCount();
+            if (tlSlot.lastTick != tick || tlSlot.lastReloadEpoch != epoch) {
+                tlSlot.state.invalidateBlockCache();
+                tlSlot.fallbackLootCtx.resetForPool();
+                tlSlot.lastTick = tick;
+                tlSlot.lastReloadEpoch = epoch;
+            }
+            res = tlSlot.fallbackLootCtx.eval(entityLevel, entity,
+                    entity.getX(), entity.getY(), entity.getZ(), cond, entry.trackVisited());
+        } else {
+            res = ReusableCommandLootContext.evalFresh(entityLevel, entity,
+                    entity.getX(), entity.getY(), entity.getZ(), cond, entry.trackVisited());
+        }
+        return filter.negated() != res;
     }
 
     private static CompiledNamedPredicate compileNamedPredicateForSelector(ServerLevel level, ResourceId predId) {
         Optional<Holder.Reference<LootItemCondition>> holderOpt = lookupNamedPredicate(level, predId);
         if (holderOpt.isEmpty()) {
-            return new CompiledNamedPredicate(NamedPredState.MISSING, null, null, null);
+            return new CompiledNamedPredicate(NamedPredState.MISSING, null, null, null, false);
         }
         LootItemCondition vanillaCond = holderOpt.get().value();
+        boolean trackVisited = !isNonRecursiveLeaf(vanillaCond);
         try {
             ServerJitManager mgr = ServerJitManager.getIfPresent(level.getServer());
             DynamicOps<JsonElement> ops = (level.registryAccess() != null)
@@ -361,19 +385,19 @@ public final class PredicateRuntimeBridge {
                     el -> LootItemCondition.DIRECT_CODEC.parse(ops, el).result().orElse(null));
             PredicateSpecs.LowerResult lr = JsonPredicateLowerer.DEFAULT.lowerNamed(predId, lowerOpts);
             if (lr.nativeLeafCount() == 0 && !lr.fullyNative()) {
-                return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, null, vanillaCond);
+                return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, null, vanillaCond, trackVisited);
             }
             ServerRuntimeCaches caches = mgr != null ? mgr.caches() : ServerRuntimeCaches.forLevel(level);
             HiddenClassLoader.LoadedClass loaded = PRED_COMPILER.compileAndLoad(
                     predId.toString(), lr.expr(), null,
                     entry -> linkPredicateConstPoolEntry(caches, entry));
             MethodHandle exact = loaded.entryHandle().asType(EXACT_PREDICATE_TYPE);
-            return new CompiledNamedPredicate(NamedPredState.COMPILED, loaded, exact, vanillaCond);
+            return new CompiledNamedPredicate(NamedPredState.COMPILED, loaded, exact, vanillaCond, trackVisited);
         } catch (VirtualMachineError vme) {
             throw vme;
         } catch (Throwable t) {
             ServerJitManager.LOGGER.debug("Selector predicate {} falling back to Vanilla: {}", predId, t.toString());
-            return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, null, vanillaCond);
+            return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, null, vanillaCond, trackVisited);
         }
     }
 
@@ -1392,7 +1416,12 @@ public final class PredicateRuntimeBridge {
     }
 
     static boolean isNonRecursiveLeaf(LootItemCondition cond) {
-        return cond instanceof LootItemEntityPropertyCondition
+        return isNonRecursiveCondition(cond, 0);
+    }
+
+    private static boolean isNonRecursiveCondition(LootItemCondition cond, int depth) {
+        if (cond == null || depth > 16) return false;
+        if (cond instanceof LootItemEntityPropertyCondition
                 || cond instanceof LocationCheck
                 || cond instanceof WeatherCheck
                 || cond instanceof TimeCheck
@@ -1404,11 +1433,41 @@ public final class PredicateRuntimeBridge {
                 || cond instanceof EnchantmentActiveCheck
                 //? if >=26.3 {
                 || cond instanceof MatchBlock
-                || cond instanceof IntValueCheck;
+                || cond instanceof IntValueCheck
                 //? } else {
                 //|| cond instanceof LootItemBlockStatePropertyCondition
-                //|| cond instanceof ValueCheckCondition;
+                //|| cond instanceof ValueCheckCondition
                 //? }
+        ) {
+            return true;
+        }
+        if (cond instanceof InvertedLootItemCondition inv) {
+            //? if >=26.3 {
+            Holder<LootItemCondition> h = inv.term();
+            if (h instanceof Holder.Reference<?>) return false;
+            return isNonRecursiveCondition(h.value(), depth + 1);
+            //? } else {
+            //return isNonRecursiveCondition(inv.term(), depth + 1);
+            //? }
+        }
+        if (cond instanceof AllOfCondition || cond instanceof AnyOfCondition) {
+            var terms = ReusableCommandLootContext.getCompositeTerms((CompositeLootItemCondition) cond);
+            if (terms == null) return false;
+            for (int i = 0, n = terms.size(); i < n; i++) {
+                //? if >=26.3 {
+                Holder<LootItemCondition> h = terms.get(i);
+                if (h instanceof Holder.Reference<?> || !isNonRecursiveCondition(h.value(), depth + 1)) {
+                    return false;
+                }
+                //? } else {
+                //if (!isNonRecursiveCondition(terms.get(i), depth + 1)) {
+                //    return false;
+                //}
+                //? }
+            }
+            return true;
+        }
+        return false;
     }
 
     static boolean evalLootCondition(
