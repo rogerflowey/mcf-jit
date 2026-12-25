@@ -34,6 +34,7 @@ import net.minecraft.commands.arguments.coordinates.Coordinates;
 import net.minecraft.commands.arguments.coordinates.LocalCoordinates;
 import net.minecraft.commands.arguments.coordinates.WorldCoordinate;
 import net.minecraft.commands.arguments.coordinates.WorldCoordinates;
+import net.minecraft.commands.arguments.item.ItemPredicateArgument;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.core.Holder;
@@ -41,9 +42,14 @@ import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.server.bossevents.CustomBossEvent;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
+import net.minecraft.world.entity.ai.attributes.AttributeMap;
+import net.minecraft.world.entity.ai.attributes.AttributeModifier;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.storage.CommandStorage;
 import net.minecraft.commands.execution.CommandQueueEntry;
 import net.minecraft.commands.execution.CustomCommandExecutor;
 import net.minecraft.commands.execution.EntryAction;
@@ -85,6 +91,7 @@ import java.lang.reflect.Method;
 import java.util.*;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * {@link com.mcfjit.jit.abi.BridgeDomain#COMMAND} static runtime bridge (ADR-2, ADR-3, ADR-4, ADR-7):
@@ -314,17 +321,40 @@ public final class CommandDispatchRuntimeOps {
         }
     }
 
-    static final int MACRO_CMD_PIC_MAX = 32;
+    static final int MACRO_CMD_PIC_ARRAY_MAX = 8;
+    static final int MACRO_CMD_PIC_MAX = 256;
+    static final int MACRO_CMD_PIC_MAX_CMD_LEN = 512;
+
+    /**
+     * Pre-parsed zero-{@code ExecutionContext} direct dispatch plan for hot {@code $(cmd)} macro
+     * invocations matching:
+     * <ul>
+     *   <li>{@code function <id>}</li>
+     *   <li>{@code function <id> with storage <ns> [<path>]}</li>
+     *   <li>{@code execute (if|unless) data storage <condNs> <condPath> run function <id> [with storage <argNs> [<argPath>]]}</li>
+     * </ul>
+     */
+    record MacroDirectFunctionPlan(
+            @Nullable net.minecraft.resources.Identifier condMcId,
+            @Nullable CompiledPath condPath,
+            boolean condUnless,
+            ResolvedFunctionTarget fnTarget,
+            @Nullable net.minecraft.resources.Identifier withMcId,
+            @Nullable CompiledPath withPath,
+            boolean sameStorage
+    ) {}
+
+    private record MacroPicKey(String trimmedCmd, @Nullable Object permKey) {}
 
     record MacroCmdPicEntry(
             String trimmedCmd,
             @Nullable Object permKey,
             long cacheEpoch,
-            @Nullable ResolvedFunctionTarget directFn,
+            @Nullable MacroDirectFunctionPlan directPlan,
             @Nullable CachedCommandEntry cachedEntry
     ) {}
 
-    /** Pre-linked compile-time carrier for {@link MacroTemplateSlot} with Tier-4 line cache and bounded {@code $(cmd)} PIC. */
+    /** Pre-linked compile-time carrier for {@link MacroTemplateSlot} with Tier-4 line cache and bounded LRU {@code $(cmd)} PIC. */
     static final class LinkedMacroSlot {
         final MacroTemplateSlot slot;
         final String normalizedTemplate;
@@ -334,11 +364,24 @@ public final class CommandDispatchRuntimeOps {
         volatile List<String> tier4FnParams;
         volatile MacroCmdPicEntry lastPicHit;
         volatile MacroCmdPicEntry[] cmdPic;
+        volatile boolean hasLru;
+        long lruEpoch;
+        @Nullable LinkedHashMap<MacroPicKey, MacroCmdPicEntry> cmdLru;
 
         LinkedMacroSlot(MacroTemplateSlot slot) {
             this.slot = slot;
             this.normalizedTemplate = normalizeMacroTemplate(slot.rawTemplate());
             this.isBareMacroVar = this.normalizedTemplate != null && isSingleBareMacroVar(this.normalizedTemplate);
+        }
+
+        int picSize() {
+            if (hasLru) {
+                synchronized (this) {
+                    return cmdLru == null ? 0 : cmdLru.size();
+                }
+            }
+            MacroCmdPicEntry[] arr = cmdPic;
+            return arr == null ? 0 : arr.length;
         }
     }
 
@@ -540,42 +583,246 @@ public final class CommandDispatchRuntimeOps {
         try {
             List<ParsedCommandNode<CommandSourceStack>> nodes = top.getNodes();
             int n = nodes.size();
-            //? if >=1.21 {
-            if ("attribute".equals(root) && n == 6
-                    && "modifier".equals(nodes.get(3).getNode().getName())
-                    && "remove".equals(nodes.get(4).getNode().getName())) {
-                EntitySelector targetSel = top.getArgument("target", EntitySelector.class);
-                Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
-                net.minecraft.resources.Identifier modId =
-                        top.getArgument("id", net.minecraft.resources.Identifier.class);
+            if ("attribute".equals(root) && n >= 4) {
+                String sub = nodes.get(3).getNode().getName();
+                if ((n == 4 || n == 5) && "get".equals(sub)) {
+                    EntitySelector targetSel = top.getArgument("target", EntitySelector.class);
+                    Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
+                    double scale = n == 5 ? top.getArgument("scale", Double.class) : 1.0;
+                    return (state, execLevel, css) -> {
+                        if (!css.isSilent()) return false;
+                        Entity target;
+                        try {
+                            target = targetSel.findSingleEntity(css);
+                        } catch (CommandSyntaxException ex) {
+                            state.lastSuccess = false;
+                            state.lastResult = 0;
+                            return true;
+                        }
+                        if (!(target instanceof LivingEntity living) || !living.getAttributes().hasAttribute(attr)) {
+                            state.lastSuccess = false;
+                            state.lastResult = 0;
+                            return true;
+                        }
+                        state.lastSuccess = true;
+                        state.lastResult = (int) (living.getAttributeValue(attr) * scale);
+                        return true;
+                    };
+                }
+                if ("base".equals(sub) && n >= 5) {
+                    String baseOp = nodes.get(4).getNode().getName();
+                    if ((n == 5 || n == 6) && "get".equals(baseOp)) {
+                        EntitySelector targetSel = top.getArgument("target", EntitySelector.class);
+                        Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
+                        double scale = n == 6 ? top.getArgument("scale", Double.class) : 1.0;
+                        return (state, execLevel, css) -> {
+                            if (!css.isSilent()) return false;
+                            Entity target;
+                            try {
+                                target = targetSel.findSingleEntity(css);
+                            } catch (CommandSyntaxException ex) {
+                                state.lastSuccess = false;
+                                state.lastResult = 0;
+                                return true;
+                            }
+                            if (!(target instanceof LivingEntity living) || !living.getAttributes().hasAttribute(attr)) {
+                                state.lastSuccess = false;
+                                state.lastResult = 0;
+                                return true;
+                            }
+                            state.lastSuccess = true;
+                            state.lastResult = (int) (living.getAttributeBaseValue(attr) * scale);
+                            return true;
+                        };
+                    }
+                    if (n == 6 && "set".equals(baseOp)) {
+                        EntitySelector targetSel = top.getArgument("target", EntitySelector.class);
+                        Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
+                        double value = top.getArgument("value", Double.class);
+                        return (state, execLevel, css) -> {
+                            if (!css.isSilent()) return false;
+                            Entity target;
+                            try {
+                                target = targetSel.findSingleEntity(css);
+                            } catch (CommandSyntaxException ex) {
+                                state.lastSuccess = false;
+                                state.lastResult = 0;
+                                return true;
+                            }
+                            if (!(target instanceof LivingEntity living)) {
+                                state.lastSuccess = false;
+                                state.lastResult = 0;
+                                return true;
+                            }
+                            AttributeInstance inst = living.getAttributes().getInstance(attr);
+                            if (inst == null) {
+                                state.lastSuccess = false;
+                                state.lastResult = 0;
+                                return true;
+                            }
+                            inst.setBaseValue(value);
+                            state.lastSuccess = true;
+                            state.lastResult = 1;
+                            return true;
+                        };
+                    }
+                }
+                //? if >=1.21 {
+                if ("modifier".equals(sub) && n >= 6) {
+                    String modOp = nodes.get(4).getNode().getName();
+                    if (n == 6 && "remove".equals(modOp)) {
+                        EntitySelector targetSel = top.getArgument("target", EntitySelector.class);
+                        Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
+                        net.minecraft.resources.Identifier modId =
+                                top.getArgument("id", net.minecraft.resources.Identifier.class);
+                        return (state, execLevel, css) -> {
+                            if (!css.isSilent()) return false;
+                            Entity target;
+                            try {
+                                target = targetSel.findSingleEntity(css);
+                            } catch (CommandSyntaxException ex) {
+                                state.lastSuccess = false;
+                                state.lastResult = 0;
+                                return true;
+                            }
+                            if (!(target instanceof LivingEntity living)) {
+                                state.lastSuccess = false;
+                                state.lastResult = 0;
+                                return true;
+                            }
+                            AttributeInstance inst = living.getAttributes().getInstance(attr);
+                            if (inst == null) {
+                                state.lastSuccess = false;
+                                state.lastResult = 0;
+                                return true;
+                            }
+                            boolean removed = inst.removeModifier(modId);
+                            state.lastSuccess = removed;
+                            state.lastResult = removed ? 1 : 0;
+                            return true;
+                        };
+                    }
+                    if ((n == 7 || n == 8) && "value".equals(modOp)
+                            && "get".equals(nodes.get(5).getNode().getName())) {
+                        EntitySelector targetSel = top.getArgument("target", EntitySelector.class);
+                        Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
+                        net.minecraft.resources.Identifier modId =
+                                top.getArgument("id", net.minecraft.resources.Identifier.class);
+                        double scale = n == 8 ? top.getArgument("scale", Double.class) : 1.0;
+                        return (state, execLevel, css) -> {
+                            if (!css.isSilent()) return false;
+                            Entity target;
+                            try {
+                                target = targetSel.findSingleEntity(css);
+                            } catch (CommandSyntaxException ex) {
+                                state.lastSuccess = false;
+                                state.lastResult = 0;
+                                return true;
+                            }
+                            if (!(target instanceof LivingEntity living)) {
+                                state.lastSuccess = false;
+                                state.lastResult = 0;
+                                return true;
+                            }
+                            AttributeMap attrs = living.getAttributes();
+                            if (!attrs.hasAttribute(attr) || !attrs.hasModifier(attr, modId)) {
+                                state.lastSuccess = false;
+                                state.lastResult = 0;
+                                return true;
+                            }
+                            state.lastSuccess = true;
+                            state.lastResult = (int) (attrs.getModifierValue(attr, modId) * scale);
+                            return true;
+                        };
+                    }
+                    if (n == 8 && "add".equals(modOp)) {
+                        String opName = nodes.get(7).getNode().getName();
+                        AttributeModifier.Operation op = switch (opName) {
+                            case "add_value" -> AttributeModifier.Operation.ADD_VALUE;
+                            case "add_multiplied_base" -> AttributeModifier.Operation.ADD_MULTIPLIED_BASE;
+                            case "add_multiplied_total" -> AttributeModifier.Operation.ADD_MULTIPLIED_TOTAL;
+                            default -> null;
+                        };
+                        if (op == null) return null;
+                        EntitySelector targetSel = top.getArgument("target", EntitySelector.class);
+                        Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
+                        net.minecraft.resources.Identifier modId =
+                                top.getArgument("id", net.minecraft.resources.Identifier.class);
+                        double value = top.getArgument("value", Double.class);
+                        AttributeModifier prebuiltMod = new AttributeModifier(modId, value, op);
+                        return (state, execLevel, css) -> {
+                            if (!css.isSilent()) return false;
+                            Entity target;
+                            try {
+                                target = targetSel.findSingleEntity(css);
+                            } catch (CommandSyntaxException ex) {
+                                state.lastSuccess = false;
+                                state.lastResult = 0;
+                                return true;
+                            }
+                            if (!(target instanceof LivingEntity living)) {
+                                state.lastSuccess = false;
+                                state.lastResult = 0;
+                                return true;
+                            }
+                            AttributeInstance inst = living.getAttributes().getInstance(attr);
+                            if (inst == null || inst.hasModifier(modId)) {
+                                state.lastSuccess = false;
+                                state.lastResult = 0;
+                                return true;
+                            }
+                            inst.addPermanentModifier(prebuiltMod);
+                            state.lastSuccess = true;
+                            state.lastResult = 1;
+                            return true;
+                        };
+                    }
+                }
+                //? }
+            }
+            if ("clear".equals(root) && n >= 1 && n <= 4) {
+                if (n >= 2 && !"targets".equals(nodes.get(1).getNode().getName())) return null;
+                if (n >= 3 && !"item".equals(nodes.get(2).getNode().getName())) return null;
+                if (n == 4 && !"maxCount".equals(nodes.get(3).getNode().getName())) return null;
+                EntitySelector targetsSel = n >= 2 ? top.getArgument("targets", EntitySelector.class) : null;
+                Predicate<ItemStack> itemPred = n >= 3
+                        ? ItemPredicateArgument.getItemPredicate(top, "item")
+                        : stack -> true;
+                int maxCount = n == 4 ? top.getArgument("maxCount", Integer.class) : -1;
                 return (state, execLevel, css) -> {
                     if (!css.isSilent()) return false;
-                    Entity target;
-                    try {
-                        target = targetSel.findSingleEntity(css);
-                    } catch (CommandSyntaxException ex) {
-                        state.lastSuccess = false;
-                        state.lastResult = 0;
-                        return true;
+                    int total = 0;
+                    if (targetsSel == null) {
+                        if (!(css.getEntity() instanceof ServerPlayer sp)) {
+                            state.lastSuccess = false;
+                            state.lastResult = 0;
+                            return true;
+                        }
+                        total = sp.getInventory().clearOrCountMatchingItems(
+                                itemPred, maxCount, sp.inventoryMenu.getCraftSlots());
+                        sp.containerMenu.broadcastChanges();
+                        sp.inventoryMenu.slotsChanged(sp.getInventory());
+                    } else {
+                        Collection<ServerPlayer> players;
+                        try {
+                            players = targetsSel.findPlayers(css);
+                        } catch (CommandSyntaxException ex) {
+                            state.lastSuccess = false;
+                            state.lastResult = 0;
+                            return true;
+                        }
+                        for (ServerPlayer sp : players) {
+                            total += sp.getInventory().clearOrCountMatchingItems(
+                                    itemPred, maxCount, sp.inventoryMenu.getCraftSlots());
+                            sp.containerMenu.broadcastChanges();
+                            sp.inventoryMenu.slotsChanged(sp.getInventory());
+                        }
                     }
-                    if (!(target instanceof LivingEntity living)) {
-                        state.lastSuccess = false;
-                        state.lastResult = 0;
-                        return true;
-                    }
-                    AttributeInstance inst = living.getAttribute(attr);
-                    if (inst == null) {
-                        state.lastSuccess = false;
-                        state.lastResult = 0;
-                        return true;
-                    }
-                    boolean removed = inst.removeModifier(modId);
-                    state.lastSuccess = removed;
-                    state.lastResult = removed ? 1 : 0;
+                    state.lastSuccess = total > 0;
+                    state.lastResult = total;
                     return true;
                 };
             }
-            //? }
             if ("bossbar".equals(root) && (n == 4 || n == 5)
                     && "set".equals(nodes.get(1).getNode().getName())
                     && "players".equals(nodes.get(3).getNode().getName())) {
@@ -630,8 +877,8 @@ public final class CommandDispatchRuntimeOps {
                     return true;
                 };
             }
-            if ("effect".equals(root) && (n == 3 || n == 4)
-                    && "clear".equals(nodes.get(1).getNode().getName())) {
+            if ("effect".equals(root) && n >= 3 && "clear".equals(nodes.get(1).getNode().getName())
+                    && (n == 3 || n == 4)) {
                 EntitySelector targetsSel = top.getArgument("targets", EntitySelector.class);
                 Holder<MobEffect> effect = n == 4
                         ? ResourceArgument.getMobEffect(top, "effect") : null;
@@ -656,6 +903,56 @@ public final class CommandDispatchRuntimeOps {
                                     //: living.removeEffect(effect.value());
                                     //? }
                             if (ok) count++;
+                        }
+                    }
+                    state.lastSuccess = count > 0;
+                    state.lastResult = count;
+                    return true;
+                };
+            }
+            if ("effect".equals(root) && n >= 4 && n <= 7
+                    && "give".equals(nodes.get(1).getNode().getName())) {
+                EntitySelector targetsSel = top.getArgument("targets", EntitySelector.class);
+                Holder<MobEffect> effect = ResourceArgument.getMobEffect(top, "effect");
+                Integer seconds = null;
+                if (n >= 5) {
+                    String durNode = nodes.get(4).getNode().getName();
+                    if ("infinite".equals(durNode)) {
+                        seconds = -1;
+                    } else if ("seconds".equals(durNode)) {
+                        seconds = top.getArgument("seconds", Integer.class);
+                    } else {
+                        return null;
+                    }
+                }
+                int amplifier = n >= 6 ? top.getArgument("amplifier", Integer.class) : 0;
+                boolean showParticles = n < 7 || !top.getArgument("hideParticles", Boolean.class);
+                boolean inst = effect.value().isInstantenous();
+                int ticks = (seconds != null)
+                        ? (inst ? seconds : (seconds == -1 ? -1 : seconds * 20))
+                        : (inst ? 1 : 600);
+                return (state, execLevel, css) -> {
+                    if (!css.isSilent()) return false;
+                    Collection<? extends Entity> targets;
+                    try {
+                        targets = targetsSel.findEntities(css);
+                    } catch (CommandSyntaxException ex) {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return true;
+                    }
+                    Entity srcEnt = css.getEntity();
+                    int count = 0;
+                    for (Entity e : targets) {
+                        if (e instanceof LivingEntity living) {
+                            //? if >=1.20.5 {
+                            MobEffectInstance mei = new MobEffectInstance(effect, ticks, amplifier, false, showParticles);
+                            //? } else {
+                            //MobEffectInstance mei = new MobEffectInstance(effect.value(), ticks, amplifier, false, showParticles);
+                            //? }
+                            if (living.addEffect(mei, srcEnt)) {
+                                count++;
+                            }
                         }
                     }
                     state.lastSuccess = count > 0;
@@ -2243,59 +2540,368 @@ public final class CommandDispatchRuntimeOps {
 
     private record PackratLineCacheKey(String normalizedTemplate, List<String> fnParams) {}
 
+    private static int skipSpaces(String s, int pos) {
+        int n = s.length();
+        while (pos < n && s.charAt(pos) == ' ') pos++;
+        return pos;
+    }
+
+    private static int readSimpleTokenEnd(String s, int pos) {
+        int n = s.length();
+        while (pos < n && s.charAt(pos) != ' ') pos++;
+        return pos;
+    }
+
+    private static int readNbtPathTokenEnd(String s, int pos) {
+        int n = s.length();
+        int braces = 0;
+        int brackets = 0;
+        char quote = 0;
+        while (pos < n) {
+            char c = s.charAt(pos);
+            if (quote != 0) {
+                if (c == '\\' && pos + 1 < n) {
+                    pos += 2;
+                    continue;
+                }
+                if (c == quote) {
+                    quote = 0;
+                }
+                pos++;
+                continue;
+            }
+            if (c == ' ' && braces == 0 && brackets == 0) {
+                return pos;
+            }
+            if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '{') {
+                braces++;
+            } else if (c == '}') {
+                if (braces == 0) return -1;
+                braces--;
+            } else if (c == '[') {
+                brackets++;
+            } else if (c == ']') {
+                if (brackets == 0) return -1;
+                brackets--;
+            }
+            pos++;
+        }
+        return (quote == 0 && braces == 0 && brackets == 0) ? pos : -1;
+    }
+
+    private static boolean isDeterministicSingleTagPath(CompiledPath path) {
+        List<CompiledPath.PathSegment> segs = path.segments();
+        for (int i = 0; i < segs.size(); i++) {
+            CompiledPath.PathSegment seg = segs.get(i);
+            if (!(seg instanceof CompiledPath.PathSegment.FieldKey)
+                    && !(seg instanceof CompiledPath.PathSegment.Index)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasInvalidIdChars(String tok) {
+        for (int i = 0, n = tok.length(); i < n; i++) {
+            char c = tok.charAt(i);
+            if (c <= ' ' || c == '\\' || c == '{' || c == '}' || c == '"' || c == '\'') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Parses hot {@code $(cmd)} macro dispatch patterns directly into a zero-{@code ExecutionContext}
+     * {@link MacroDirectFunctionPlan}, supporting:
+     * <ul>
+     *   <li>{@code function <id>}</li>
+     *   <li>{@code function <id> with storage <ns> [<path>]}</li>
+     *   <li>{@code execute (if|unless) data storage <condNs> <condPath> run function <id> [with storage <argNs> [<argPath>]]}</li>
+     * </ul>
+     * Any other syntax or permission level &lt; 2 returns {@code null} and falls back cleanly to Brigadier.
+     */
     @Nullable
-    private static ResolvedFunctionTarget tryParseSimpleFunctionCommand(
-            String cmd, @Nullable CommandSourceStack permSrc
+    static MacroDirectFunctionPlan tryParseDirectMacroFunctionPlan(
+            String cmd, @Nullable CommandSourceStack permSrc, ServerRuntimeCaches caches
     ) {
         if (permSrc == null || approximatePermLevel(permSrc) < 2) {
             return null;
         }
-        if (!cmd.startsWith("function ") || cmd.length() <= 9) {
-            return null;
+        int len = cmd.length();
+        if (len < 10) return null;
+        for (int i = 0; i < len; i++) {
+            if (cmd.charAt(i) < ' ') return null;
         }
-        String rest = cmd.substring(9).trim();
-        if (rest.isEmpty()) {
-            return null;
-        }
-        for (int i = 0, n = rest.length(); i < n; i++) {
-            char c = rest.charAt(i);
-            if (c <= ' ' || c == '\\' || c == '{' || c == '}') {
+
+        int pos = 0;
+        net.minecraft.resources.Identifier condMcId = null;
+        CompiledPath condPath = null;
+        boolean condUnless = false;
+
+        if (cmd.startsWith("execute ")) {
+            pos = skipSpaces(cmd, 8);
+            int tokEnd = readSimpleTokenEnd(cmd, pos);
+            if (tokEnd <= pos) return null;
+            if (cmd.regionMatches(pos, "if", 0, 2) && tokEnd - pos == 2) {
+                condUnless = false;
+            } else if (cmd.regionMatches(pos, "unless", 0, 6) && tokEnd - pos == 6) {
+                condUnless = true;
+            } else {
                 return null;
             }
+            pos = skipSpaces(cmd, tokEnd);
+            tokEnd = readSimpleTokenEnd(cmd, pos);
+            if (tokEnd - pos != 4 || !cmd.regionMatches(pos, "data", 0, 4)) return null;
+
+            pos = skipSpaces(cmd, tokEnd);
+            tokEnd = readSimpleTokenEnd(cmd, pos);
+            if (tokEnd - pos != 7 || !cmd.regionMatches(pos, "storage", 0, 7)) return null;
+
+            pos = skipSpaces(cmd, tokEnd);
+            tokEnd = readSimpleTokenEnd(cmd, pos);
+            if (tokEnd <= pos) return null;
+            String condNsStr = cmd.substring(pos, tokEnd);
+            if (hasInvalidIdChars(condNsStr)) return null;
+            condMcId = caches.parseMcIdCached(condNsStr);
+            if (condMcId == null) return null;
+
+            pos = skipSpaces(cmd, tokEnd);
+            int pathEnd = readNbtPathTokenEnd(cmd, pos);
+            if (pathEnd <= pos) return null;
+            String condPathStr = cmd.substring(pos, pathEnd);
+            try {
+                condPath = CompiledPath.parseStrict(condPathStr);
+            } catch (RuntimeException ignored) {
+                return null;
+            }
+            if (condPath.isEmpty() || condPath.hasDynamicSegments()) return null;
+
+            pos = skipSpaces(cmd, pathEnd);
+            tokEnd = readSimpleTokenEnd(cmd, pos);
+            if (tokEnd - pos != 3 || !cmd.regionMatches(pos, "run", 0, 3)) return null;
+            pos = skipSpaces(cmd, tokEnd);
         }
+
+        int fnKwEnd = readSimpleTokenEnd(cmd, pos);
+        if (fnKwEnd - pos != 8 || !cmd.regionMatches(pos, "function", 0, 8)) {
+            return null;
+        }
+        pos = skipSpaces(cmd, fnKwEnd);
+        int fnTokEnd = readSimpleTokenEnd(cmd, pos);
+        if (fnTokEnd <= pos) return null;
+        String fnTok = cmd.substring(pos, fnTokEnd);
+        if (hasInvalidIdChars(fnTok)) return null;
+        ResolvedFunctionTarget fnTarget;
         try {
-            boolean isTag = rest.charAt(0) == '#';
-            String idPart = isTag ? rest.substring(1) : rest;
+            boolean isTag = fnTok.charAt(0) == '#';
+            String idPart = isTag ? fnTok.substring(1) : fnTok;
             if (idPart.isEmpty()) return null;
             ResourceId rid = ResourceId.parse(idPart);
-            return new ResolvedFunctionTarget(rid, idPart, isTag);
+            String canonical = rid.toString();
+            if (caches.parseMcIdCached(canonical) == null) return null;
+            fnTarget = new ResolvedFunctionTarget(rid, canonical, isTag);
         } catch (RuntimeException ignored) {
+            return null;
+        }
+
+        pos = skipSpaces(cmd, fnTokEnd);
+        net.minecraft.resources.Identifier withMcId = null;
+        CompiledPath withPath = null;
+        if (pos < len) {
+            int withEnd = readSimpleTokenEnd(cmd, pos);
+            if (withEnd - pos != 4 || !cmd.regionMatches(pos, "with", 0, 4)) return null;
+            pos = skipSpaces(cmd, withEnd);
+            int storEnd = readSimpleTokenEnd(cmd, pos);
+            if (storEnd - pos != 7 || !cmd.regionMatches(pos, "storage", 0, 7)) return null;
+            pos = skipSpaces(cmd, storEnd);
+            int nsEnd = readSimpleTokenEnd(cmd, pos);
+            if (nsEnd <= pos) return null;
+            String argNsStr = cmd.substring(pos, nsEnd);
+            if (hasInvalidIdChars(argNsStr)) return null;
+            withMcId = caches.parseMcIdCached(argNsStr);
+            if (withMcId == null) return null;
+
+            pos = skipSpaces(cmd, nsEnd);
+            if (pos >= len) {
+                withPath = CompiledPath.ROOT;
+            } else {
+                String argPathStr = cmd.substring(pos).trim();
+                try {
+                    withPath = CompiledPath.parseStrict(argPathStr);
+                } catch (RuntimeException ignored) {
+                    return null;
+                }
+                if (withPath.isEmpty() || withPath.hasDynamicSegments()
+                        || !isDeterministicSingleTagPath(withPath)) {
+                    return null;
+                }
+            }
+        }
+
+        boolean sameStorage = condMcId != null && withMcId != null
+                && (condMcId == withMcId || condMcId.equals(withMcId));
+        return new MacroDirectFunctionPlan(condMcId, condPath, condUnless, fnTarget, withMcId, withPath, sameStorage);
+    }
+
+    private static LinkedHashMap<MacroPicKey, MacroCmdPicEntry> createMacroPicLruMap() {
+        return new LinkedHashMap<>(32, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<MacroPicKey, MacroCmdPicEntry> eldest) {
+                return size() > MACRO_CMD_PIC_MAX;
+            }
+        };
+    }
+
+    @Nullable
+    private static MacroCmdPicEntry lookupMacroCmdPic(
+            LinkedMacroSlot linked, String cmd, @Nullable Object permKey, long epoch
+    ) {
+        MacroCmdPicEntry hit = linked.lastPicHit;
+        if (hit != null && hit.cacheEpoch() == epoch
+                && hit.trimmedCmd().equals(cmd)
+                && Objects.equals(hit.permKey(), permKey)) {
+            return hit;
+        }
+        if (!linked.hasLru) {
+            MacroCmdPicEntry[] arr = linked.cmdPic;
+            if (arr != null) {
+                for (int i = 0; i < arr.length; i++) {
+                    MacroCmdPicEntry cand = arr[i];
+                    if (cand.cacheEpoch() == epoch
+                            && cand.trimmedCmd().equals(cmd)
+                            && Objects.equals(cand.permKey(), permKey)) {
+                        linked.lastPicHit = cand;
+                        return cand;
+                    }
+                }
+            }
+            return null;
+        }
+        synchronized (linked) {
+            if (linked.lruEpoch != epoch || linked.cmdLru == null) {
+                return null;
+            }
+            MacroCmdPicEntry cand = linked.cmdLru.get(new MacroPicKey(cmd, permKey));
+            if (cand != null && cand.cacheEpoch() == epoch) {
+                linked.lastPicHit = cand;
+                return cand;
+            }
             return null;
         }
     }
 
     private static void recordMacroCmdPic(LinkedMacroSlot linked, MacroCmdPicEntry entry) {
         linked.lastPicHit = entry;
-        MacroCmdPicEntry[] prev = linked.cmdPic;
-        if (prev == null || prev.length == 0 || prev[0].cacheEpoch() != entry.cacheEpoch()) {
-            linked.cmdPic = new MacroCmdPicEntry[]{entry};
+        synchronized (linked) {
+            if (linked.hasLru) {
+                if (linked.lruEpoch != entry.cacheEpoch() || linked.cmdLru == null) {
+                    linked.cmdLru = createMacroPicLruMap();
+                    linked.lruEpoch = entry.cacheEpoch();
+                    linked.cmdPic = null;
+                }
+                linked.cmdLru.put(new MacroPicKey(entry.trimmedCmd(), entry.permKey()), entry);
+                return;
+            }
+            MacroCmdPicEntry[] prev = linked.cmdPic;
+            if (prev == null || prev.length == 0 || prev[0].cacheEpoch() != entry.cacheEpoch()) {
+                linked.cmdPic = new MacroCmdPicEntry[]{entry};
+                return;
+            }
+            for (int i = 0; i < prev.length; i++) {
+                MacroCmdPicEntry cur = prev[i];
+                if (cur.trimmedCmd().equals(entry.trimmedCmd()) && Objects.equals(cur.permKey(), entry.permKey())) {
+                    return;
+                }
+            }
+            if (prev.length < MACRO_CMD_PIC_ARRAY_MAX) {
+                MacroCmdPicEntry[] next = Arrays.copyOf(prev, prev.length + 1);
+                next[prev.length] = entry;
+                linked.cmdPic = next;
+                return;
+            }
+            LinkedHashMap<MacroPicKey, MacroCmdPicEntry> lru = createMacroPicLruMap();
+            for (int i = 0; i < prev.length; i++) {
+                MacroCmdPicEntry cur = prev[i];
+                lru.put(new MacroPicKey(cur.trimmedCmd(), cur.permKey()), cur);
+            }
+            lru.put(new MacroPicKey(entry.trimmedCmd(), entry.permKey()), entry);
+            linked.cmdLru = lru;
+            linked.lruEpoch = entry.cacheEpoch();
+            linked.cmdPic = null;
+            linked.hasLru = true;
+        }
+    }
+
+    private static void executeDirectMacroFunctionPlan(
+            JitExecState state, ServerLevel execLevel, MacroDirectFunctionPlan plan, String rawCmd
+    ) {
+        if (!state.strictQuota && state.remainingQuota <= 0) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
             return;
         }
-        for (int i = 0; i < prev.length; i++) {
-            MacroCmdPicEntry cur = prev[i];
-            if (cur.trimmedCmd().equals(entry.trimmedCmd()) && Objects.equals(cur.permKey(), entry.permKey())) {
+
+        CommandStorage storage = (plan.condMcId() != null || plan.withMcId() != null)
+                ? execLevel.getServer().getCommandStorage() : null;
+        if ((plan.condMcId() != null || plan.withMcId() != null) && storage == null) {
+            executeUncachedCommand(state, execLevel, rawCmd);
+            state.invalidateBlockCache();
+            return;
+        }
+
+        CompoundTag condRoot = null;
+        if (plan.condMcId() != null) {
+            condRoot = storage.get(plan.condMcId());
+            boolean exists = condRoot != null && NbtRuntimeOps.readMcTagPath(execLevel, condRoot, plan.condPath()) != null;
+            boolean pass = plan.condUnless() ? !exists : exists;
+            if (!pass) {
+                if (!state.strictQuota) {
+                    state.remainingQuota--;
+                }
+                state.lastSuccess = false;
+                state.lastResult = 0;
                 return;
             }
         }
-        if (prev.length < MACRO_CMD_PIC_MAX) {
-            MacroCmdPicEntry[] next = Arrays.copyOf(prev, prev.length + 1);
-            next[prev.length] = entry;
-            linked.cmdPic = next;
-        } else {
-            MacroCmdPicEntry[] next = Arrays.copyOf(prev, prev.length);
-            next[0] = entry;
-            linked.cmdPic = next;
+
+        CompoundTag argTag = null;
+        if (plan.withMcId() != null) {
+            CompoundTag withRoot = plan.sameStorage() ? condRoot : storage.get(plan.withMcId());
+            Tag raw;
+            if (plan.withPath().isEmpty()) {
+                raw = (withRoot != null) ? withRoot : new CompoundTag();
+            } else {
+                raw = (withRoot != null) ? NbtRuntimeOps.readMcTagPath(execLevel, withRoot, plan.withPath()) : null;
+            }
+            if (!(raw instanceof CompoundTag argCmp)) {
+                if (state.baseSource instanceof CommandSourceStack base && !base.isSilent()) {
+                    executeUncachedCommand(state, execLevel, rawCmd);
+                    state.invalidateBlockCache();
+                    return;
+                }
+                if (!state.strictQuota) {
+                    state.remainingQuota--;
+                }
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            argTag = plan.fnTarget().isTag() ? argCmp.copy() : argCmp;
         }
+
+        if (!state.strictQuota) {
+            state.remainingQuota--;
+        }
+        if (state.remainingQuota <= 0) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        dispatchResolvedFunction(state, execLevel, plan.fnTarget(), argTag);
+        state.invalidateBlockCache();
     }
 
     private static void executeMacroCommandWithPic(
@@ -2320,30 +2926,10 @@ public final class CommandDispatchRuntimeOps {
                 ? state.cachedEffectivePermKey
                 : (permSrc != null ? DEFAULT_UNPACKER.permissionCacheKey(permSrc) : null);
 
-        MacroCmdPicEntry hit = linked.lastPicHit;
-        if (hit == null || hit.cacheEpoch() != epoch
-                || !hit.trimmedCmd().equals(cmd)
-                || !Objects.equals(hit.permKey(), permKey)) {
-            hit = null;
-            MacroCmdPicEntry[] arr = linked.cmdPic;
-            if (arr != null) {
-                for (int i = 0; i < arr.length; i++) {
-                    MacroCmdPicEntry cand = arr[i];
-                    if (cand.cacheEpoch() == epoch
-                            && cand.trimmedCmd().equals(cmd)
-                            && Objects.equals(cand.permKey(), permKey)) {
-                        hit = cand;
-                        linked.lastPicHit = cand;
-                        break;
-                    }
-                }
-            }
-        }
-
+        MacroCmdPicEntry hit = lookupMacroCmdPic(linked, cmd, permKey, epoch);
         if (hit != null) {
-            if (hit.directFn() != null) {
-                dispatchResolvedFunction(state, execLevel, hit.directFn(), null);
-                state.invalidateBlockCache();
+            if (hit.directPlan() != null) {
+                executeDirectMacroFunctionPlan(state, execLevel, hit.directPlan(), cmd);
                 return;
             }
             if (hit.cachedEntry() != null) {
@@ -2355,12 +2941,15 @@ public final class CommandDispatchRuntimeOps {
             }
         }
 
-        ResolvedFunctionTarget directFn = tryParseSimpleFunctionCommand(cmd, permSrc);
-        if (directFn != null) {
-            recordMacroCmdPic(linked, new MacroCmdPicEntry(cmd, permKey, epoch, directFn, null));
-            dispatchResolvedFunction(state, execLevel, directFn, null);
-            state.invalidateBlockCache();
-            return;
+        if (ServerJitManager.resolve(state, execLevel) != null) {
+            MacroDirectFunctionPlan directPlan = tryParseDirectMacroFunctionPlan(cmd, permSrc, caches);
+            if (directPlan != null) {
+                if (cmd.length() <= MACRO_CMD_PIC_MAX_CMD_LEN) {
+                    recordMacroCmdPic(linked, new MacroCmdPicEntry(cmd, permKey, epoch, directPlan, null));
+                }
+                executeDirectMacroFunctionPlan(state, execLevel, directPlan, cmd);
+                return;
+            }
         }
 
         ContextChain<CommandSourceStack> chain = permSrc != null
@@ -2372,7 +2961,7 @@ public final class CommandDispatchRuntimeOps {
             return;
         }
         CachedCommandEntry entry = new CachedCommandEntry(cmd, chain, permKey, null);
-        if (cmd.length() <= 256) {
+        if (cmd.length() <= MACRO_CMD_PIC_MAX_CMD_LEN) {
             recordMacroCmdPic(linked, new MacroCmdPicEntry(cmd, permKey, epoch, null, entry));
         }
         executeCachedEntry(state, execLevel, entry);

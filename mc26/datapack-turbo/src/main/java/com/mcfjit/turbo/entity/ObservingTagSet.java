@@ -36,9 +36,14 @@ public final class ObservingTagSet extends HashSet<String> {
     @Nullable
     private ServerLevelEntityIndex trackedIndex;
 
-    /** Dense tag-ID bitset (IDs 0..63 in {@code tagBits0}, 64..127 in {@code tagBits1}, 128+ in {@code extraTagBits}). */
+    /**
+     * Dense tag-ID bitset (IDs 0..63 in {@code tagBits0}, 64..127 in {@code tagBits1},
+     * 128..191 in {@code tagBits2}, 192..255 in {@code tagBits3}, 256+ in {@code extraTagBits}).
+     */
     public long tagBits0;
     public long tagBits1;
+    public long tagBits2;
+    public long tagBits3;
     @Nullable
     private long[] extraTagBits;
 
@@ -110,26 +115,58 @@ public final class ObservingTagSet extends HashSet<String> {
                 && (((this.tagBits0 & exc0) | (this.tagBits1 & exc1)) == 0L);
     }
 
+    public boolean matchesTagMasks(
+            long req0, long req1, long req2, long req3,
+            long exc0, long exc1, long exc2, long exc3
+    ) {
+        return ((this.tagBits0 & req0) == req0)
+                && ((this.tagBits1 & req1) == req1)
+                && ((this.tagBits2 & req2) == req2)
+                && ((this.tagBits3 & req3) == req3)
+                && (((this.tagBits0 & exc0) | (this.tagBits1 & exc1)
+                    | (this.tagBits2 & exc2) | (this.tagBits3 & exc3)) == 0L);
+    }
+
+    public boolean matchesExcludedTagMasks(long exc0, long exc1, long exc2, long exc3) {
+        return (((this.tagBits0 & exc0) | (this.tagBits1 & exc1)
+                | (this.tagBits2 & exc2) | (this.tagBits3 & exc3)) == 0L);
+    }
+
     public boolean hasTagBit(int id) {
-        if (id < 64) {
-            return (this.tagBits0 & (1L << id)) != 0L;
-        }
+        if (id < 0) return false;
         if (id < 128) {
+            if (id < 64) {
+                return (this.tagBits0 & (1L << id)) != 0L;
+            }
             return (this.tagBits1 & (1L << (id - 64))) != 0L;
         }
+        if (id < 256) {
+            if (id < 192) {
+                return (this.tagBits2 & (1L << (id - 128))) != 0L;
+            }
+            return (this.tagBits3 & (1L << (id - 192))) != 0L;
+        }
         long[] extra = this.extraTagBits;
-        int wi = (id - 128) >>> 6;
+        int wi = (id - 256) >>> 6;
         return extra != null && wi < extra.length && (extra[wi] & (1L << (id & 63))) != 0L;
     }
 
     void setTagBit(int id) {
         if (id < 0) return;
-        if (id < 64) {
-            this.tagBits0 |= (1L << id);
-        } else if (id < 128) {
-            this.tagBits1 |= (1L << (id - 64));
+        if (id < 128) {
+            if (id < 64) {
+                this.tagBits0 |= (1L << id);
+            } else {
+                this.tagBits1 |= (1L << (id - 64));
+            }
+        } else if (id < 256) {
+            if (id < 192) {
+                this.tagBits2 |= (1L << (id - 128));
+            } else {
+                this.tagBits3 |= (1L << (id - 192));
+            }
         } else {
-            int wi = (id - 128) >>> 6;
+            int wi = (id - 256) >>> 6;
             long[] extra = this.extraTagBits;
             if (extra == null) {
                 extra = new long[Math.max(4, wi + 1)];
@@ -144,12 +181,20 @@ public final class ObservingTagSet extends HashSet<String> {
 
     void clearTagBit(int id) {
         if (id < 0) return;
-        if (id < 64) {
-            this.tagBits0 &= ~(1L << id);
-        } else if (id < 128) {
-            this.tagBits1 &= ~(1L << (id - 64));
+        if (id < 128) {
+            if (id < 64) {
+                this.tagBits0 &= ~(1L << id);
+            } else {
+                this.tagBits1 &= ~(1L << (id - 64));
+            }
+        } else if (id < 256) {
+            if (id < 192) {
+                this.tagBits2 &= ~(1L << (id - 128));
+            } else {
+                this.tagBits3 &= ~(1L << (id - 192));
+            }
         } else {
-            int wi = (id - 128) >>> 6;
+            int wi = (id - 256) >>> 6;
             long[] extra = this.extraTagBits;
             if (extra != null && wi < extra.length) {
                 extra[wi] &= ~(1L << (id & 63));
@@ -160,7 +205,13 @@ public final class ObservingTagSet extends HashSet<String> {
     void resetTagBits() {
         this.tagBits0 = 0L;
         this.tagBits1 = 0L;
+        this.tagBits2 = 0L;
+        this.tagBits3 = 0L;
         this.extraTagBits = null;
+    }
+
+    boolean hasExtraTagBitsAllocated() {
+        return this.extraTagBits != null;
     }
 
     @Nullable
