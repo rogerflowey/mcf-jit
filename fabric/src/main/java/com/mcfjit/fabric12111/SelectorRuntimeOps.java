@@ -597,6 +597,14 @@ public final class SelectorRuntimeOps {
     }
 
     /**
+     * Compiles a {@link SelectorPlan} for a link-time bound {@code DirectNativeLeaf} without inserting
+     * into {@link ServerRuntimeCaches#HEADLESS_FALLBACK}.
+     */
+    static CompiledSelector buildCompiledSelectorForLeaf(SelectorPlan plan) {
+        return buildCompiledSelector(ServerRuntimeCaches.HEADLESS_FALLBACK, plan);
+    }
+
+    /**
      * Link-time {@link com.mcfjit.ir.model.ConstPool} mapper pre-compiling selector descriptors into
      * immutable {@link CompiledSelector} instances embedded directly in hidden-class {@code classData}.
      */

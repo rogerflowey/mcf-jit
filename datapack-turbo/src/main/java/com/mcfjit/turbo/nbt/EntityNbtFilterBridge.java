@@ -13,6 +13,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 //? if >=1.20.5 {
 import com.mcfjit.turbo.mixin.AccessorCustomDataTag;
 import com.mcfjit.turbo.mixin.InvokerBaseContainerBlockEntity;
+import com.mojang.serialization.DataResult;
 import net.minecraft.core.NonNullList;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.Registries;
@@ -32,7 +33,18 @@ import net.minecraft.world.level.storage.ValueInputContextHelper;
 //import com.mcfjit.turbo.mixin.AccessorMarkerData;
 //import net.minecraft.world.entity.Marker;
 //? }
+import com.mcfjit.turbo.mixin.AccessorBaseContainerBlockEntity;
 import com.mcfjit.turbo.mixin.AccessorMob;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.Container;
+import net.minecraft.world.LockCode;
+import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
+import net.minecraft.world.level.block.entity.BarrelBlockEntity;
+import net.minecraft.world.level.block.entity.BrewingStandBlockEntity;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
+import net.minecraft.world.level.block.entity.DispenserBlockEntity;
+import net.minecraft.world.level.block.entity.HopperBlockEntity;
+import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity;
 import net.minecraft.nbt.ByteTag;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.DoubleTag;
@@ -49,7 +61,6 @@ import net.minecraft.nbt.TagParser;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.server.MinecraftServer;
 //? if >=1.21.6 {
-import com.mojang.serialization.DataResult;
 import com.mojang.serialization.DynamicOps;
 import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.level.storage.TagValueOutput;
@@ -120,6 +131,7 @@ public final class EntityNbtFilterBridge {
     private static final int MAX_DIRECT_MULTI_KEYS = 16;
     //? if >=1.21.6 {
     private static final int MAX_ENTITY_TAG_COUNT = 1024;
+    private static final EquipmentSlot[] EQUIPMENT_SLOTS = EquipmentSlot.values();
     //? }
 
     private static final Object EMPTY_PREDICATE_KEYS = new Object();
@@ -714,6 +726,115 @@ public final class EntityNbtFilterBridge {
         }
     }
 
+    //? if >=1.20.5 {
+    /**
+     * Encodes a non-empty {@link ItemStack} using its intrinsic per-stack transient cache
+     * ({@link EncodedItemStackCache} + {@link VersionedComponentMap}, zero external map).
+     * <p>
+     * Cache validation checks {@code (count, componentVersion, registryOpsIdentity)}; returns
+     * a fresh {@link CompoundTag#copy()} on every hit so callers can safely mutate or add
+     * {@code "Slot"} tags without corrupting the cached entry. Never caches on
+     * {@link ItemStack#EMPTY}.
+     */
+    @Nullable
+    public static CompoundTag encodeItemStackCached(
+            @Nullable ItemStack stack,
+            @Nullable HolderLookup.Provider registries
+    ) {
+        if (stack == null || stack.isEmpty() || stack == ItemStack.EMPTY || registries == null) {
+            return null;
+        }
+        RegistryOps<Tag> ops = getOrCreateRegistryOps(registries);
+        int count = stack.getCount();
+        EncodedItemStackCache cache = (((Object) stack) instanceof EncodedItemStackCache c
+                && c.dpturbo$isComponentVersioned()) ? c : null;
+        int compVer = 0;
+        if (cache != null) {
+            compVer = cache.dpturbo$getComponentVersion();
+            CompoundTag cached = cache.dpturbo$getCachedEncodedTag(count, compVer, ops);
+            if (cached != null) {
+                return cached.copy();
+            }
+        }
+        DataResult<Tag> encoded = ItemStack.CODEC.encodeStart(ops, stack);
+        Tag raw = encoded.result().orElse(null);
+        if (!(raw instanceof CompoundTag encodedCmp)) {
+            return null;
+        }
+        if (cache != null) {
+            cache.dpturbo$setCachedEncodedTag(encodedCmp, count, compVer, ops);
+            return encodedCmp.copy();
+        }
+        return encodedCmp;
+    }
+    //? }
+
+    //? if >=1.21.6 {
+    @Nullable
+    static CompoundTag encodeEntityEquipmentCached(EntityEquipment eq, HolderLookup.Provider registries) {
+        boolean isPlayerEq = eq instanceof net.minecraft.world.entity.player.PlayerEquipment;
+        CompoundTag equipTag = new CompoundTag();
+        for (EquipmentSlot slot : EQUIPMENT_SLOTS) {
+            // PlayerEquipment overrides get(MAINHAND) to read Inventory.getSelectedItem(),
+            // while EntityEquipment.CODEC only serializes the backing EnumMap (never MAINHAND on players).
+            if (isPlayerEq && slot == EquipmentSlot.MAINHAND) {
+                continue;
+            }
+            ItemStack stack = eq.get(slot);
+            if (!stack.isEmpty()) {
+                CompoundTag encoded = encodeItemStackCached(stack, registries);
+                if (encoded == null) {
+                    return null;
+                }
+                equipTag.put(slot.getSerializedName(), encoded);
+            }
+        }
+        return equipTag;
+    }
+
+    @Nullable
+    static ListTag encodeNonNullListSlotsCached(NonNullList<ItemStack> items, HolderLookup.Provider registries) {
+        int size = items.size();
+        ListTag list = new ListTag();
+        for (int i = 0; i < size; i++) {
+            ItemStack stack = items.get(i);
+            if (!stack.isEmpty()) {
+                if (i > 255) {
+                    return null;
+                }
+                CompoundTag encoded = encodeItemStackCached(stack, registries);
+                if (encoded == null) {
+                    return null;
+                }
+                encoded.putByte("Slot", (byte) i);
+                list.add(encoded);
+            }
+        }
+        return list;
+    }
+
+    @Nullable
+    static ListTag encodeContainerSlotsCached(Container container, HolderLookup.Provider registries) {
+        int size = container.getContainerSize();
+        ListTag list = new ListTag();
+        for (int i = 0; i < size; i++) {
+            ItemStack stack = container.getItem(i);
+            if (!stack.isEmpty()) {
+                if (i > 255) {
+                    return null;
+                }
+                CompoundTag encoded = encodeItemStackCached(stack, registries);
+                if (encoded == null) {
+                    return null;
+                }
+                encoded.putByte("Slot", (byte) i);
+                list.add(encoded);
+            }
+        }
+        return list;
+    }
+    //? }
+
     private static void writeSelectedItem(Entity entity, CompoundTag out) {
         if (entity instanceof Player player) {
             Inventory inv = player.getInventory();
@@ -721,16 +842,20 @@ public final class EntityNbtFilterBridge {
                 //? if >=1.21.6 {
                 ItemStack selected = inv.getSelectedItem();
                 if (!selected.isEmpty()) {
-                    DataResult<Tag> encoded = ItemStack.CODEC.encodeStart(
-                            getOrCreateRegistryOps(entity.registryAccess()),
-                            selected
-                    );
-                    encoded.result().ifPresent(tag -> out.put(SELECTED_ITEM_KEY, tag));
+                    CompoundTag encoded = encodeItemStackCached(selected, entity.registryAccess());
+                    if (encoded != null) {
+                        out.put(SELECTED_ITEM_KEY, encoded);
+                    }
                 }
                 //? } else if >=1.20.5 {
                 //ItemStack selected = inv.getSelected();
                 //if (!selected.isEmpty()) {
-                //    out.put(SELECTED_ITEM_KEY, selected.save(entity.registryAccess()));
+                //    CompoundTag encoded = encodeItemStackCached(selected, entity.registryAccess());
+                //    if (encoded != null) {
+                //        out.put(SELECTED_ITEM_KEY, encoded);
+                //    } else {
+                //        out.put(SELECTED_ITEM_KEY, selected.save(entity.registryAccess()));
+                //    }
                 //}
                 //? } else {
                 //ItemStack selected = inv.getSelected();
@@ -756,11 +881,16 @@ public final class EntityNbtFilterBridge {
                 }
                 CompoundTag out = new CompoundTag();
                 if (!eq.isEmpty()) {
-                    DataResult<Tag> encoded = EntityEquipment.CODEC.encodeStart(
-                            getOrCreateRegistryOps(entity.registryAccess()),
-                            eq
-                    );
-                    encoded.result().ifPresent(tag -> out.put("equipment", tag));
+                    CompoundTag equipTag = encodeEntityEquipmentCached(eq, entity.registryAccess());
+                    if (equipTag != null) {
+                        out.put("equipment", equipTag);
+                    } else {
+                        DataResult<Tag> encoded = EntityEquipment.CODEC.encodeStart(
+                                getOrCreateRegistryOps(entity.registryAccess()),
+                                eq
+                        );
+                        encoded.result().ifPresent(tag -> out.put("equipment", tag));
+                    }
                 }
                 preserveEmptyFilterSideEffects(entity);
                 return out;
@@ -772,20 +902,49 @@ public final class EntityNbtFilterBridge {
             if (inv == null) {
                 return null;
             }
-            TagValueOutput tmp = createTagValueOutput(entity.registryAccess());
-            inv.save(tmp.list("Inventory", ItemStackWithSlot.CODEC));
+            ListTag list = encodeNonNullListSlotsCached(inv.getNonEquipmentItems(), entity.registryAccess());
+            CompoundTag out;
+            if (list != null) {
+                out = new CompoundTag();
+                out.put("Inventory", list);
+            } else {
+                TagValueOutput tmp = createTagValueOutput(entity.registryAccess());
+                inv.save(tmp.list("Inventory", ItemStackWithSlot.CODEC));
+                out = tmp.buildResult();
+            }
             preserveEmptyFilterSideEffects(entity);
-            return tmp.buildResult();
+            return out;
         }
         if ("EnderItems".equals(wantedKey) && entity instanceof Player player) {
             var ender = player.getEnderChestInventory();
             if (ender == null) {
                 return null;
             }
-            TagValueOutput tmp = createTagValueOutput(entity.registryAccess());
-            ender.storeAsSlots(tmp.list("EnderItems", ItemStackWithSlot.CODEC));
+            ListTag list = encodeContainerSlotsCached(ender, entity.registryAccess());
+            CompoundTag out;
+            if (list != null) {
+                out = new CompoundTag();
+                out.put("EnderItems", list);
+            } else {
+                TagValueOutput tmp = createTagValueOutput(entity.registryAccess());
+                ender.storeAsSlots(tmp.list("EnderItems", ItemStackWithSlot.CODEC));
+                out = tmp.buildResult();
+            }
             preserveEmptyFilterSideEffects(entity);
-            return tmp.buildResult();
+            return out;
+        }
+        if ("Item".equals(wantedKey) && entity instanceof ItemEntity ie) {
+            ItemStack stack = ie.getItem();
+            CompoundTag out = new CompoundTag();
+            if (!stack.isEmpty()) {
+                CompoundTag encoded = encodeItemStackCached(stack, entity.registryAccess());
+                if (encoded == null) {
+                    return null;
+                }
+                out.put("Item", encoded);
+            }
+            preserveEmptyFilterSideEffects(entity);
+            return out;
         }
         return null;
     }
@@ -912,15 +1071,95 @@ public final class EntityNbtFilterBridge {
     }
 
     /**
-     * Saves only a single top-level key from a {@link BlockEntity} using {@link FilteringValueOutput}
-     * and the cached {@link RegistryOps}{@code <Tag>} (MC &gt;=1.21.6), eliminating unnecessary
-     * container-slot and text-component serialization.
+     * Returns the raw {@link LockCode} field on {@code be} via {@link AccessorBaseContainerBlockEntity},
+     * or {@code null} when the mixin accessor is unavailable (e.g. non-Mixin unit test stubs).
+     */
+    @Nullable
+    public static LockCode getContainerLockKey(@Nullable BaseContainerBlockEntity be) {
+        if (((Object) be) instanceof AccessorBaseContainerBlockEntity acc) {
+            return acc.dpturbo$getLockKey();
+        }
+        return null;
+    }
+
+    /**
+     * Returns {@code true} iff {@code lock} represents an absent (unlocked) lock tag matching
+     * Vanilla's {@link LockCode#addToTag} omission rule for the active MC version.
+     */
+    public static boolean isLockAbsent(@Nullable LockCode lock) {
+        if (lock == null) {
+            return false;
+        }
+        //? if >=1.21.2 {
+        return lock == LockCode.NO_LOCK;
+        //? } else if >=1.20.5 {
+        //return lock == LockCode.NO_LOCK || lock.key().isEmpty();
+        //? } else {
+        //return lock == LockCode.NO_LOCK;
+        //? }
+    }
+
+    /**
+     * Returns {@code true} iff {@code be} is definitively unlocked (its {@code lock}/{@code Lock}
+     * NBT key is absent), or {@code false} if locked or unmixed.
+     */
+    public static boolean isContainerUnlocked(@Nullable BaseContainerBlockEntity be) {
+        LockCode lock = getContainerLockKey(be);
+        return lock != null && isLockAbsent(lock);
+    }
+
+    /**
+     * Direct in-place write to {@code BaseContainerBlockEntity.lockKey}.
+     *
+     * @return {@code true} if written via {@link AccessorBaseContainerBlockEntity}
+     */
+    public static boolean setContainerLockKey(BaseContainerBlockEntity be, LockCode lockKey) {
+        if (((Object) be) instanceof AccessorBaseContainerBlockEntity acc) {
+            acc.dpturbo$setLockKey(lockKey);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Direct in-place write to {@code BaseContainerBlockEntity.name} ({@code CustomName}).
+     *
+     * @return {@code true} if written via {@link AccessorBaseContainerBlockEntity}
+     */
+    public static boolean setContainerCustomName(BaseContainerBlockEntity be, @Nullable Component name) {
+        if (((Object) be) instanceof AccessorBaseContainerBlockEntity acc) {
+            acc.dpturbo$setName(name);
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean containerSavesEmptyItems(BlockEntity be) {
+        return be instanceof ChestBlockEntity
+                || be instanceof BarrelBlockEntity
+                || be instanceof DispenserBlockEntity
+                || be instanceof HopperBlockEntity
+                || be instanceof AbstractFurnaceBlockEntity
+                || be instanceof BrewingStandBlockEntity;
+    }
+
+    /**
+     * Saves only a single top-level key from a {@link BlockEntity} using direct field fast paths
+     * ({@code lock}/{@code Lock}, absent {@code CustomName}, {@code LootTable}/{@code LootTableSeed},
+     * empty/cached {@code Items}) or {@link FilteringValueOutput} with cached
+     * {@link RegistryOps}{@code <Tag>} (MC &gt;=1.21.6).
      */
     public static CompoundTag saveBlockEntityFilteredSingle(
             BlockEntity be,
-            HolderLookup.Provider registries,
+            @Nullable HolderLookup.Provider registries,
             @Nullable String wantedKey
     ) {
+        if (wantedKey != null) {
+            CompoundTag direct = trySaveBlockEntityDirectSingleKey(be, registries, wantedKey);
+            if (direct != null) {
+                return direct;
+            }
+        }
         //? if >=1.21.6 {
         TagValueOutput delegate = createTagValueOutput(registries);
         if (wantedKey != null) {
@@ -937,8 +1176,68 @@ public final class EntityNbtFilterBridge {
         //? }
     }
 
+    /**
+     * Saves only the specified top-level keys from a {@link BlockEntity} using
+     * {@link FilteringValueOutput} on MC &gt;=1.21.6 (or {@link #saveBlockEntityFilteredSingle}
+     * for single-key sets).
+     */
+    public static CompoundTag saveBlockEntityFilteredKeys(
+            BlockEntity be,
+            @Nullable HolderLookup.Provider registries,
+            Set<String> wantedKeys
+    ) {
+        if (wantedKeys == null) {
+            return saveBlockEntityFilteredSingle(be, registries, null);
+        }
+        int size = wantedKeys.size();
+        if (size == 0) {
+            return new CompoundTag();
+        }
+        if (size == 1) {
+            return saveBlockEntityFilteredSingle(be, registries, wantedKeys.iterator().next());
+        }
+        //? if >=1.21.6 {
+        TagValueOutput delegate = createTagValueOutput(registries);
+        FilteringValueOutput filtered = FilteringValueOutput.forKeys(delegate, wantedKeys);
+        be.saveWithFullMetadata(filtered);
+        return delegate.buildResult();
+        //? } else if >=1.20.5 {
+        //return be.saveWithFullMetadata(registries);
+        //? } else {
+        //return be.saveWithFullMetadata();
+        //? }
+    }
+
     @Nullable
-    private static CompoundTag trySaveBlockEntityDirectSingleKey(BlockEntity be, String singleKey) {
+    private static CompoundTag trySaveBlockEntityDirectSingleKey(
+            BlockEntity be,
+            @Nullable HolderLookup.Provider registries,
+            String singleKey
+    ) {
+        if (LockCode.TAG_LOCK.equals(singleKey) && be instanceof BaseContainerBlockEntity bcb) {
+            LockCode lock = getContainerLockKey(bcb);
+            if (lock != null) {
+                if (isLockAbsent(lock)) {
+                    return new CompoundTag();
+                }
+                //? if >=1.21.2 {
+                if (registries != null) {
+                    DataResult<Tag> encoded = LockCode.CODEC.encodeStart(getOrCreateRegistryOps(registries), lock);
+                    Tag raw = encoded.result().orElse(null);
+                    if (raw != null) {
+                        CompoundTag out = new CompoundTag();
+                        out.put(LockCode.TAG_LOCK, raw);
+                        return out;
+                    }
+                }
+                //? } else {
+                //CompoundTag out = new CompoundTag();
+                //lock.addToTag(out);
+                //return out;
+                //? }
+            }
+            return null;
+        }
         if ("CustomName".equals(singleKey) && be instanceof BaseContainerBlockEntity bcb) {
             if (bcb.getCustomName() == null) {
                 return new CompoundTag();
@@ -965,6 +1264,31 @@ public final class EntityNbtFilterBridge {
                 out.putLong("LootTableSeed", rc.getLootTableSeed());
             }
             return out;
+        }
+        if ("Items".equals(singleKey) && be instanceof BaseContainerBlockEntity bcb
+                && (containerSavesEmptyItems(be) || be instanceof ShulkerBoxBlockEntity)) {
+            if (be instanceof RandomizableContainer rc && rc.getLootTable() != null) {
+                return new CompoundTag();
+            }
+            if (bcb.isEmpty()) {
+                CompoundTag out = new CompoundTag();
+                if (containerSavesEmptyItems(be)) {
+                    out.put("Items", new ListTag());
+                }
+                return out;
+            }
+            //? if >=1.21.6 {
+            if (registries != null && ((Object) bcb) instanceof InvokerBaseContainerBlockEntity inv) {
+                ListTag list = encodeNonNullListSlotsCached(inv.dpturbo$getItems(), registries);
+                if (list != null) {
+                    CompoundTag out = new CompoundTag();
+                    if (!list.isEmpty() || containerSavesEmptyItems(be)) {
+                        out.put("Items", list);
+                    }
+                    return out;
+                }
+            }
+            //? }
         }
         return null;
     }
@@ -1007,7 +1331,7 @@ public final class EntityNbtFilterBridge {
             //? } else {
             //String singleKey = expected.getAllKeys().iterator().next();
             //? }
-            CompoundTag direct = trySaveBlockEntityDirectSingleKey(be, singleKey);
+            CompoundTag direct = trySaveBlockEntityDirectSingleKey(be, registries, singleKey);
             if (direct != null) {
                 TurboStats.recordNbtFilteredPredicate(server);
                 return direct;

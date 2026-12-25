@@ -5,6 +5,7 @@
   "plugin": "com.mcfjit.turbo.mixin.DatapackTurboMixinPlugin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
+    "AccessorBaseContainerBlockEntity",
     "AccessorCompositeLootItemCondition",
     "AccessorCustomDataTag",
     "AccessorEnchantmentsPredicate",
@@ -27,6 +28,7 @@
     "MixinEntitySelectorParser",
     "MixinExecuteCommand",
     "MixinInventoryChangeTrigger",
+    "MixinItemStack",
     "MixinItemUsedOnLocationTrigger",
     "MixinKilledTrigger",
     "MixinLivingEntityFilterGuard",
@@ -37,6 +39,7 @@
     "MixinNbtPathMatchObjectNode",
     "MixinNbtPathMatchRootObjectNode",
     "MixinNbtPredicate",
+    "MixinPatchedDataComponentMap",
     "MixinPlayerAdvancements",
     "MixinPlayerHurtEntityTrigger",
     "MixinPlayerInteractTrigger",

@@ -5,6 +5,7 @@
   "plugin": "com.mcfjit.turbo.mixin.DatapackTurboMixinPlugin",
   "compatibilityLevel": "JAVA_21",
   "mixins": [
+    "AccessorBaseContainerBlockEntity",
     "AccessorCompositeLootItemCondition",
     "AccessorContextAwarePredicate",
     "AccessorEntityDataAccessor",

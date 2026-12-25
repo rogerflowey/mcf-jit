@@ -324,6 +324,34 @@ public final class ExprBytecodeEmitter {
             return;
         }
 
+        // Link-time SlotRange + ItemPredicate binding for execute if/unless items
+        if (desc == OpRegistry.ITEMS_MATCH_ENTITY
+                && args.size() == 3
+                && args.get(0) instanceof Expr.Const cRef && cRef.value() instanceof EntityRef ref
+                && args.get(1) instanceof Expr.Const cSlot && cSlot.value() instanceof String slotSpec
+                && args.get(2) instanceof Expr.Const cPred && cPred.value() instanceof String itemPred) {
+            mv.visitVarInsn(ALOAD, c.levelSlot());
+            mv.visitVarInsn(ALOAD, c.executorSlot());
+            mv.visitVarInsn(DLOAD, c.xSlot());
+            mv.visitVarInsn(DLOAD, c.ySlot());
+            mv.visitVarInsn(DLOAD, c.zSlot());
+            emitConst(c, c.pool().add(new ItemCheckSpec(ref, slotSpec, itemPred)), "Ljava/lang/Object;");
+            RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.CHECK_ENTITY_ITEMS_SLOT);
+            return;
+        }
+        if (desc == OpRegistry.ITEMS_MATCH_BLOCK
+                && args.size() == 5
+                && args.get(3) instanceof Expr.Const cSlot && cSlot.value() instanceof String slotSpec
+                && args.get(4) instanceof Expr.Const cPred && cPred.value() instanceof String itemPred) {
+            mv.visitVarInsn(ALOAD, c.levelSlot());
+            emitExprAsDouble(c, args.get(0));
+            emitExprAsDouble(c, args.get(1));
+            emitExprAsDouble(c, args.get(2));
+            emitConst(c, c.pool().add(new ItemCheckSpec(null, slotSpec, itemPred)), "Ljava/lang/Object;");
+            RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.CHECK_BLOCK_ITEMS_SLOT);
+            return;
+        }
+
         if (desc.needsState()) mv.visitVarInsn(ALOAD, c.stateSlot());
         if (desc.needsLevel()) mv.visitVarInsn(ALOAD, c.levelSlot());
         if (desc.needsExecutor()) mv.visitVarInsn(ALOAD, c.executorSlot());

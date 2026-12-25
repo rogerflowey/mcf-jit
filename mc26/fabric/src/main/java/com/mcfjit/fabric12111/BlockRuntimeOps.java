@@ -423,6 +423,52 @@ public final class BlockRuntimeOps {
         return matchesResolvedBlock(bs, resolveDynamicBlockMatcher(caches, rawMatcher));
     }
 
+    public static int checkBlockItemsSlot(
+            ServerLevel level,
+            double bx, double by, double bz,
+            Object slotObj
+    ) {
+        if (slotObj instanceof EntityRuntimeOps.LinkedItemCheckSlot slot) {
+            int[] slotIds = slot.slotIds;
+            if (slotIds == null) return -1;
+            Predicate<ItemStack> pred = slot.resolvePredicate(level);
+            if (pred == null) return -1;
+
+            BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
+            pos.set(Mth.floor(bx), Mth.floor(by), Mth.floor(bz));
+            if (!isPosLoaded(level, pos)) return -1;
+            BlockEntity be = level.getBlockEntity(pos);
+            if (!(be instanceof Container container)) return -1;
+
+            int containerSize = container.getContainerSize();
+            int single = slot.singleSlotId;
+            if (single >= 0) {
+                if (single < containerSize) {
+                    ItemStack stack = container.getItem(single);
+                    if (!stack.isEmpty() && pred.test(stack)) {
+                        return stack.getCount();
+                    }
+                }
+                return 0;
+            }
+            int total = 0;
+            for (int i = 0; i < slotIds.length; i++) {
+                int idx = slotIds[i];
+                if (idx >= 0 && idx < containerSize) {
+                    ItemStack stack = container.getItem(idx);
+                    if (!stack.isEmpty() && pred.test(stack)) {
+                        total += stack.getCount();
+                    }
+                }
+            }
+            return total;
+        }
+        if (slotObj instanceof com.mcfjit.ir.model.ItemCheckSpec spec) {
+            return checkBlockItems(level, bx, by, bz, spec.slotSpec(), spec.itemPred());
+        }
+        return -1;
+    }
+
     public static int checkBlockItems(
             ServerLevel level,
             double bx, double by, double bz,
@@ -693,10 +739,9 @@ public final class BlockRuntimeOps {
         if (path == null || path.isEmpty()) return 1;
         Integer fast = NbtRuntimeOps.tryFastBlockDataExists(be, path);
         if (fast != null) return fast;
-        String topKey = NbtRuntimeOps.singleTopLevelKeyOrNull(path);
-        CompoundTag tag = topKey != null
-                ? com.mcfjit.turbo.nbt.EntityNbtFilterBridge.saveBlockEntityFilteredSingle(be, level.registryAccess(), topKey)
-                : be.saveWithFullMetadata(level.registryAccess());
+        java.util.Set<String> keys = path.hasDynamicSegments() ? null : NbtRuntimeOps.extractTopLevelKeysForMatch(path);
+        CompoundTag tag = com.mcfjit.turbo.nbt.EntityNbtFilterBridge.saveBlockEntityFilteredKeys(
+                be, level.registryAccess(), keys);
         return NbtRuntimeOps.countMcTagPath(level, tag, path);
     }
 
