@@ -530,7 +530,7 @@ public final class SemanticToCfgLowerer {
      * Known non-barrier {@code VANILLA_ACTION_CMD}s derived by {@code OperandEffectDeriver}
      * remain fully eligible for Layer-2 CFG inlining!
      */
-    private static boolean regionHasDirectOpaqueBarrier(Region region, IrPack pack) {
+    public static boolean regionHasDirectOpaqueBarrier(Region region, IrPack pack) {
         for (IrOp op : region.ops()) {
             if (op instanceof IrOp.Intrinsic intr) {
                 OpDesc desc = intr.desc();
@@ -799,11 +799,15 @@ public final class SemanticToCfgLowerer {
         return true;
     }
 
-    private static boolean mayTriggerOpaqueReturn(OpDesc desc) {
-        return desc == OpRegistry.OPAQUE_ACTION
-                || desc == OpRegistry.MACRO_TEMPLATE_LINE
-                || desc == OpRegistry.VANILLA_ACTION_CMD
-                || desc == OpRegistry.TEMPLATE_ACTION_CMD;
+    private static boolean mayTriggerOpaqueReturn(OpDesc desc, List<Expr> args, IrPack pack) {
+        if (desc == OpRegistry.OPAQUE_ACTION || desc == OpRegistry.MACRO_TEMPLATE_LINE) {
+            return true;
+        }
+        if (desc == OpRegistry.VANILLA_ACTION_CMD || desc == OpRegistry.TEMPLATE_ACTION_CMD) {
+            EffectSummary eff = desc.computeEffect(args, pack);
+            return eff.opaqueWorldBarrier() || eff.mayReturn();
+        }
+        return false;
     }
 
     private record ActiveStore(StoreMode mode, StateLoc sink, NumericType numType, double scale, int promotedIdx, int boundCtxSaveSlot, int sourceLine) {}
@@ -1582,6 +1586,7 @@ public final class SemanticToCfgLowerer {
                     }
                     emitFlushMask(flushMask, line);
 
+                    Callee effectiveTarget = call.target();
                     MacroCallDesc desc = null;
                     Object[] prepacked = null;
                     switch (call.target()) {
@@ -1589,16 +1594,33 @@ public final class SemanticToCfgLowerer {
                         case Callee.Tag ignored -> {}
                         case Callee.ParamMacro pm -> {
                             IrFunction callee = pack.function(pm.target());
-                            List<String> targetParams = callee != null
-                                    ? callee.params().stream().map(MacroParamSchema::name).toList()
-                                    : pm.boundArgNames();
-                            boolean borrowSafe = isMacroStorageBorrowSafe(
-                                    pm.argStorageNs(), pm.argStoragePath(), pm.target(), false, pack, effects);
-                            desc = new MacroCallDesc(pm.target(), pm.boundArgNames(), call.args(),
-                                    pm.argStorageNs(), pm.argStoragePath(), pm.argEntityTarget(), pm.argEntityPath(),
-                                    targetParams, false, null, null, borrowSafe);
-                            if (pm.argStorageNs() == null && pm.argEntityTarget() == null && !targetParams.isEmpty()) {
-                                prepacked = tryPrepackConstantMacroArgs(pm.boundArgNames(), call.args(), targetParams);
+                            if (callee == null) {
+                                // Fail-closed soundness: without the callee's authoritative MacroParamSchema
+                                // (e.g. closure truncation or oversized/missing callee), NEVER guess
+                                // targetParamNames from pm.boundArgNames() (which drops storage/entity args
+                                // or scrambles argument order). Demote safely to Callee.DynamicMacro so the
+                                // runtime builds the exact CompoundTag and binds against the real schema.
+                                containsOpaqueBarrier = true;
+                                emit(new LoweredInst.CtxMaterialize(line));
+                                effectiveTarget = new Callee.DynamicMacro(
+                                        pm.target(), pm.boundArgNames(),
+                                        pm.argStorageNs(), pm.argStoragePath(),
+                                        pm.argEntityTarget(), pm.argEntityPath());
+                                boolean borrowSafe = isMacroStorageBorrowSafe(
+                                        pm.argStorageNs(), pm.argStoragePath(), pm.target(), false, pack, effects);
+                                desc = new MacroCallDesc(pm.target(), pm.boundArgNames(), call.args(),
+                                        pm.argStorageNs(), pm.argStoragePath(), pm.argEntityTarget(), pm.argEntityPath(),
+                                        List.of(), false, null, null, borrowSafe);
+                            } else {
+                                List<String> targetParams = callee.params().stream().map(MacroParamSchema::name).toList();
+                                boolean borrowSafe = isMacroStorageBorrowSafe(
+                                        pm.argStorageNs(), pm.argStoragePath(), pm.target(), false, pack, effects);
+                                desc = new MacroCallDesc(pm.target(), pm.boundArgNames(), call.args(),
+                                        pm.argStorageNs(), pm.argStoragePath(), pm.argEntityTarget(), pm.argEntityPath(),
+                                        targetParams, false, null, null, borrowSafe);
+                                if (pm.argStorageNs() == null && pm.argEntityTarget() == null && !targetParams.isEmpty()) {
+                                    prepacked = tryPrepackConstantMacroArgs(pm.boundArgNames(), call.args(), targetParams);
+                                }
                             }
                         }
                         case Callee.DynamicMacro dm -> {
@@ -1622,7 +1644,7 @@ public final class SemanticToCfgLowerer {
                     }
 
                     boolean calleeMayRet = effects == null || effects.calleeMaySetReturn(call.target());
-                    emit(new LoweredInst.CallInst(call.target(), call.args(), call.callSiteId(),
+                    emit(new LoweredInst.CallInst(effectiveTarget, call.args(), call.callSiteId(),
                             desc, prepacked, needResult && calleeMayRet, exitBlockId, line,
                             insideReturnRun, calleeMayRet));
                     emitLoadMask(reloadMask, line);
@@ -1685,7 +1707,7 @@ public final class SemanticToCfgLowerer {
                     boolean intrReturnRun = insideReturnRun
                             && (desc == OpRegistry.FN_INVOKE_RESOLVED || desc == OpRegistry.FN_INVOKE_RESOLVED_WITH_DATA);
                     InlineFrame activeInline = inlineStack.peek();
-                    boolean explicitRet = activeInline != null && mayTriggerOpaqueReturn(desc);
+                    boolean explicitRet = activeInline != null && mayTriggerOpaqueReturn(desc, intr.args(), pack);
                     emit(new LoweredInst.IntrinsicInst(desc, intr.args(), intr.dstLocal(), cap, line, intrReturnRun, explicitRet));
 
                     emitLoadMask(reloadMask, line);
@@ -2496,7 +2518,7 @@ public final class SemanticToCfgLowerer {
                         canBatch = false;
                     } else if (inst instanceof LoweredInst.IntrinsicInst ii) {
                         OpDesc desc = ii.desc();
-                        if (mayTriggerOpaqueReturn(desc)) {
+                        if (mayTriggerOpaqueReturn(desc, ii.args(), pack)) {
                             bodyMayReturn = true;
                             canBatch = false;
                         } else if (ShadowSpillPolicy.isEligibleBarrier(ii)

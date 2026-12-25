@@ -5,6 +5,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 //? if >=1.21.6 {
 import com.mcfjit.turbo.nbt.FilteringValueOutput;
+import com.mcfjit.turbo.nbt.LivingEntityEquipmentAccess;
 import com.mcfjit.turbo.nbt.PatchingValueInput;
 import com.mcfjit.turbo.nbt.SelectiveNbtKeys;
 import net.minecraft.world.entity.EntityEquipment;
@@ -43,8 +44,13 @@ import java.util.Map;
  * Strictly guards {@code Map.isEmpty()} by field identity ({@code instance == this.activeEffects})
  * so unrelated {@code Map.isEmpty()} calls (Vanilla or modded) can never be swallowed.
  */
+//? if >=1.21.6 {
 @Mixin(LivingEntity.class)
-public abstract class MixinLivingEntityFilterGuard {
+public abstract class MixinLivingEntityFilterGuard implements LivingEntityEquipmentAccess {
+//? } else {
+//@Mixin(LivingEntity.class)
+//public abstract class MixinLivingEntityFilterGuard {
+//? }
 
     @Unique
     private static final DataResult<Tag> DPTURBO$SKIPPED_BRAIN = DataResult.success(EndTag.INSTANCE);
@@ -65,6 +71,11 @@ public abstract class MixinLivingEntityFilterGuard {
     @Shadow
     @Final
     protected EntityEquipment equipment;
+
+    @Override
+    public EntityEquipment dpturbo$getEquipment() {
+        return this.equipment;
+    }
     //? }
 
     //? if >=1.21.6 {

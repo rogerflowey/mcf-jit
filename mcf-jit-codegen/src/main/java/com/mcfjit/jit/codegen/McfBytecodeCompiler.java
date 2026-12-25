@@ -3,6 +3,7 @@ package com.mcfjit.jit.codegen;
 import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
+import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.analysis.SelectorAliasAnalysis;
 import com.mcfjit.ir.lower.BasicBlock;
 import com.mcfjit.ir.lower.LoweredFunction;
@@ -230,6 +231,18 @@ public final class McfBytecodeCompiler {
             boolean isMacro,
             RuntimeAbiSpec abi
     ) {
+        emitEntryBridges(cw, className, entryName, methodDesc, isMacro, abi, false);
+    }
+
+    static void emitEntryBridges(
+            ClassWriter cw,
+            String className,
+            String entryName,
+            String methodDesc,
+            boolean isMacro,
+            RuntimeAbiSpec abi,
+            boolean invokeCallsChecked
+    ) {
         String stateInternal = abi.execStateInternalName();
         String levelInternal = abi.levelInternalName();
         String entityInternal = abi.entityInternalName();
@@ -303,7 +316,8 @@ public final class McfBytecodeCompiler {
         if (isMacro) {
             br.visitVarInsn(ALOAD, 13);
         }
-        br.visitMethodInsn(INVOKESTATIC, className, entryName, methodDesc, false);
+        br.visitMethodInsn(INVOKESTATIC, className,
+                invokeCallsChecked ? HiddenClassLoader.CHECKED_ENTRY_NAME : entryName, methodDesc, false);
         br.visitInsn(RETURN);
         br.visitMaxs(0, 0);
         br.visitEnd();
@@ -1323,6 +1337,21 @@ public final class McfBytecodeCompiler {
             int reservedExtraParamSlots, EmitTargetContext.LocalSlot[] unboxedMacroArgs,
             boolean needsLazyMacroArray, String boxHelperDesc, boolean writeBackLastResultOnExit
     ) {
+        emitLoweredMethod(cw, access, methodName, methodDesc, isMacro, lf, pool, resolver,
+                extraIntParamIrLocal, returnIntIrLocal, materializeCtxOnExit, nonPropLoopByBlock,
+                classState, reservedExtraParamSlots, unboxedMacroArgs, needsLazyMacroArray,
+                boxHelperDesc, writeBackLastResultOnExit, null);
+    }
+
+    void emitLoweredMethod(
+            ClassWriter cw, int access, String methodName, String methodDesc, boolean isMacro,
+            LoweredFunction lf, ConstPool.Builder pool, CallSiteResolver resolver,
+            int extraIntParamIrLocal, int returnIntIrLocal, boolean materializeCtxOnExit,
+            Map<Integer, int[]> nonPropLoopByBlock, ClassEmitState classState,
+            int reservedExtraParamSlots, EmitTargetContext.LocalSlot[] unboxedMacroArgs,
+            boolean needsLazyMacroArray, String boxHelperDesc, boolean writeBackLastResultOnExit,
+            Map<ResourceId, String> intraClusterTargets
+    ) {
         MethodVisitor mv = cw.visitMethod(access, methodName, methodDesc, null, null);
         mv.visitCode();
 
@@ -1338,7 +1367,7 @@ public final class McfBytecodeCompiler {
 
         MethodEmitCtx ctx = new MethodEmitCtx(mv, abi, lf, layout, pool, resolver, blockLabels, isMacro,
                 paramNamesConstId, returnIntIrLocal, materializeCtxOnExit, nonPropLoopByBlock, classState,
-                unboxedMacroArgs, needsLazyMacroArray, boxHelperDesc, writeBackLastResultOnExit);
+                unboxedMacroArgs, needsLazyMacroArray, boxHelperDesc, writeBackLastResultOnExit, intraClusterTargets);
 
         // Emit clean basic blocks with ZERO method-wide try/catch wrappers so HotSpot C2
         // register allocation (PhaseChaitin) never sees artificial whole-method exception edges;
@@ -1392,7 +1421,7 @@ public final class McfBytecodeCompiler {
                 emitShadowSpillBarrier(ctx, insts, win, lastEmittedLine);
                 emittedAny = true;
                 LoweredInst.IntrinsicInst bi = (LoweredInst.IntrinsicInst) insts.get(win.barrierIdx());
-                if (mayTriggerOpaqueReturn(bi.desc()) && !bi.explicitReturnCheck()) {
+                if (mayTriggerOpaqueReturn(bi) && !bi.explicitReturnCheck()) {
                     pendingOpaqueReturn = true;
                 }
                 i = win.endExclusive() - 1;
@@ -1412,7 +1441,7 @@ public final class McfBytecodeCompiler {
             emittedAny = true;
 
             if (inst instanceof LoweredInst.IntrinsicInst ii
-                    && mayTriggerOpaqueReturn(ii.desc())
+                    && mayTriggerOpaqueReturn(ii)
                     && !ii.explicitReturnCheck()) {
                 pendingOpaqueReturn = true;
             }
@@ -1423,6 +1452,21 @@ public final class McfBytecodeCompiler {
             emittedAny = true;
         }
         return emittedAny;
+    }
+
+    static boolean mayTriggerOpaqueReturn(LoweredInst.IntrinsicInst ii) {
+        return ii != null && mayTriggerOpaqueReturn(ii.desc(), ii.args());
+    }
+
+    static boolean mayTriggerOpaqueReturn(OpDesc desc, List<Expr> args) {
+        if (desc == OpRegistry.OPAQUE_ACTION || desc == OpRegistry.MACRO_TEMPLATE_LINE) {
+            return true;
+        }
+        if (desc == OpRegistry.VANILLA_ACTION_CMD || desc == OpRegistry.TEMPLATE_ACTION_CMD) {
+            EffectSummary eff = desc.computeEffect(args, null);
+            return eff.opaqueWorldBarrier() || eff.mayReturn();
+        }
+        return false;
     }
 
     static boolean mayTriggerOpaqueReturn(OpDesc desc) {
@@ -2705,11 +2749,17 @@ public final class McfBytecodeCompiler {
             mv.visitFieldInsn(PUTFIELD, abi.execStateInternalName(), "returnRunTagCall", "Z");
         }
         if (target instanceof Callee.Direct d) {
-            MutableCallSite mcs = c.resolver.resolveDirectCallSite(d.target());
-            int csCid = c.pool.add(mcs);
-            int targetCid = c.pool.add(d);
-            emitDepthGuardedInvokeDynamic(c, targetCid, false, -1, -1,
-                    "call_" + sanitizeName(d.target().path()), abi.plainMethodDesc(), csCid);
+            String intraMethod = c.resolveIntraClusterMethod(d.target());
+            if (intraMethod != null) {
+                int targetCid = c.pool.add(d);
+                emitDepthGuardedIntraClusterCall(c, targetCid, intraMethod, abi.plainMethodDesc());
+            } else {
+                MutableCallSite mcs = c.resolver.resolveDirectCallSite(d.target());
+                int csCid = c.pool.add(mcs);
+                int targetCid = c.pool.add(d);
+                emitDepthGuardedInvokeDynamic(c, targetCid, false, -1, -1,
+                        "call_" + sanitizeName(d.target().path()), abi.plainMethodDesc(), csCid);
+            }
         } else if (target instanceof Callee.Tag t) {
             MutableCallSite mcs = c.resolver.resolveTagCallSite(t.tagId());
             int csCid = c.pool.add(mcs);
@@ -2815,6 +2865,36 @@ public final class McfBytecodeCompiler {
             mv.visitJumpInsn(IFLE, c.blockLabels[ci.bailoutBlockId()]);
             mv.visitLabel(keepGoing);
         }
+    }
+
+    private void emitDepthGuardedIntraClusterCall(
+            MethodEmitCtx c, int targetCid, String intraMethodName, String plainDesc
+    ) {
+        MethodVisitor mv = c.mv;
+        String st = abi.execStateInternalName();
+        c.classState.needsCallFallback = true;
+
+        Label fallbackLbl = new Label();
+        Label afterCallLbl = new Label();
+
+        pushMethodParams(mv, false);
+
+        mv.visitVarInsn(ALOAD, L_STATE);
+        mv.visitMethodInsn(INVOKEVIRTUAL, st, "enterCall", "()Z", false);
+        mv.visitJumpInsn(IFEQ, fallbackLbl);
+
+        mv.visitMethodInsn(INVOKESTATIC, c.classState.className, intraMethodName, plainDesc, false);
+
+        mv.visitVarInsn(ALOAD, L_STATE);
+        mv.visitMethodInsn(INVOKEVIRTUAL, st, "exitCall", "()V", false);
+        mv.visitJumpInsn(GOTO, afterCallLbl);
+
+        mv.visitLabel(fallbackLbl);
+        mv.visitInsn(ACONST_NULL);
+        ExprBytecodeEmitter.emitConst(c, targetCid, "Ljava/lang/Object;");
+        mv.visitMethodInsn(INVOKESTATIC, c.classState.className, "call$fb", callFallbackHelperDesc(), false);
+
+        mv.visitLabel(afterCallLbl);
     }
 
     private void emitDepthGuardedInvokeDynamic(
@@ -3102,7 +3182,7 @@ public final class McfBytecodeCompiler {
 
     // ---- Non-Propagating Loop Metadata Discovery (for Opaque/Macro Early-Return Trapping) ----
 
-    static Set<Integer> collectNonPropLoopIds(Region root) {
+    public static Set<Integer> collectNonPropLoopIds(Region root) {
         Set<Integer> ids = new HashSet<>();
         int[] seq = new int[]{0};
         collectNonPropLoopIdsRec(root, seq, ids);
@@ -3451,7 +3531,7 @@ public final class McfBytecodeCompiler {
                 + "$" + CLASS_SEQ.getAndIncrement();
     }
 
-    private static String sanitizeName(String s) {
+    static String sanitizeName(String s) {
         StringBuilder sb = new StringBuilder(s.length());
         for (int i = 0; i < s.length(); i++) {
             char ch = s.charAt(i);
@@ -3479,6 +3559,7 @@ public final class McfBytecodeCompiler {
         final String boxHelperDesc;
         final boolean writeBackLastResultOnExit;
         final boolean hasDeferredPromotedReset;
+        final Map<ResourceId, String> intraClusterTargets;
 
         MethodEmitCtx(MethodVisitor mv, RuntimeAbiSpec abi, LoweredFunction lf, LocalLayout layout,
                       ConstPool.Builder pool, CallSiteResolver resolver, Label[] blockLabels,
@@ -3486,7 +3567,17 @@ public final class McfBytecodeCompiler {
                       boolean materializeCtxOnExit, Map<Integer, int[]> nonPropLoopByBlock,
                       ClassEmitState classState) {
             this(mv, abi, lf, layout, pool, resolver, blockLabels, isMacro, paramNamesConstId,
-                    returnIntIrLocal, materializeCtxOnExit, nonPropLoopByBlock, classState, null, false, null, false);
+                    returnIntIrLocal, materializeCtxOnExit, nonPropLoopByBlock, classState, null, false, null, false, null);
+        }
+
+        MethodEmitCtx(MethodVisitor mv, RuntimeAbiSpec abi, LoweredFunction lf, LocalLayout layout,
+                      ConstPool.Builder pool, CallSiteResolver resolver, Label[] blockLabels,
+                      boolean isMacro, int paramNamesConstId, int returnIntIrLocal,
+                      boolean materializeCtxOnExit, Map<Integer, int[]> nonPropLoopByBlock,
+                      ClassEmitState classState, Map<ResourceId, String> intraClusterTargets) {
+            this(mv, abi, lf, layout, pool, resolver, blockLabels, isMacro, paramNamesConstId,
+                    returnIntIrLocal, materializeCtxOnExit, nonPropLoopByBlock, classState, null, false, null, false,
+                    intraClusterTargets);
         }
 
         MethodEmitCtx(MethodVisitor mv, RuntimeAbiSpec abi, LoweredFunction lf, LocalLayout layout,
@@ -3495,6 +3586,18 @@ public final class McfBytecodeCompiler {
                       boolean materializeCtxOnExit, Map<Integer, int[]> nonPropLoopByBlock,
                       ClassEmitState classState, EmitTargetContext.LocalSlot[] unboxedMacroArgs,
                       boolean needsLazyMacroArray, String boxHelperDesc, boolean writeBackLastResultOnExit) {
+            this(mv, abi, lf, layout, pool, resolver, blockLabels, isMacro, paramNamesConstId,
+                    returnIntIrLocal, materializeCtxOnExit, nonPropLoopByBlock, classState, unboxedMacroArgs,
+                    needsLazyMacroArray, boxHelperDesc, writeBackLastResultOnExit, null);
+        }
+
+        MethodEmitCtx(MethodVisitor mv, RuntimeAbiSpec abi, LoweredFunction lf, LocalLayout layout,
+                      ConstPool.Builder pool, CallSiteResolver resolver, Label[] blockLabels,
+                      boolean isMacro, int paramNamesConstId, int returnIntIrLocal,
+                      boolean materializeCtxOnExit, Map<Integer, int[]> nonPropLoopByBlock,
+                      ClassEmitState classState, EmitTargetContext.LocalSlot[] unboxedMacroArgs,
+                      boolean needsLazyMacroArray, String boxHelperDesc, boolean writeBackLastResultOnExit,
+                      Map<ResourceId, String> intraClusterTargets) {
             this.mv = mv; this.abi = abi; this.lf = lf; this.layout = layout;
             this.pool = pool; this.resolver = resolver; this.blockLabels = blockLabels;
             this.isMacro = isMacro; this.paramNamesConstId = paramNamesConstId;
@@ -3507,6 +3610,11 @@ public final class McfBytecodeCompiler {
             this.boxHelperDesc = boxHelperDesc;
             this.writeBackLastResultOnExit = writeBackLastResultOnExit;
             this.hasDeferredPromotedReset = hasDeferredPromotedReset(lf);
+            this.intraClusterTargets = intraClusterTargets;
+        }
+
+        String resolveIntraClusterMethod(ResourceId target) {
+            return intraClusterTargets != null ? intraClusterTargets.get(target) : null;
         }
 
         @Override public MethodVisitor mv() { return mv; }

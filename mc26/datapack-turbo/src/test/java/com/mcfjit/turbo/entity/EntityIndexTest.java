@@ -645,6 +645,131 @@ class EntityIndexTest {
         }
     }
 
+    @SuppressWarnings("unused")
+    private static final class MixinDollarCollisionFixture {
+        public String getRealTeam() { return "real"; }
+        public String mcfjit$getCachedTeam() { return "cached"; }
+    }
+
+    @Test
+    void testResolveUniqueZeroArgMethodIgnoresMixinDollarMethods() {
+        var resolved = ServerLevelEntityIndex.resolveUniqueZeroArgMethod(MixinDollarCollisionFixture.class, String.class);
+        assertNotNull(resolved, "Mixin $-named zero-arg method MUST NOT break unique method resolution");
+        assertEquals("getRealTeam", resolved);
+    }
+
+    @Test
+    void testObservingTagSet512BitInlineAndOverflowParity() throws Exception {
+        ServerLevelEntityIndex idx = new ServerLevelEntityIndex();
+        EntityType<?> markerType = /*? if >=26.3 {*/ EntityTypes.MARKER /*?} else {*/ /*EntityType.MARKER*/ /*?}*/;
+
+        Entity eInline = stubEntity(markerType);
+        ObservingTagSet obsInline = new ObservingTagSet(eInline, Set.of());
+        ENTITY_TAGS_FIELD.set(eInline, obsInline);
+        idx.onEntityAdded(eInline);
+        for (int i = 0; i < 256; i++) {
+            assertTrue(eInline.entityTags().add("t_" + i));
+        }
+        assertTrue(obsInline.isFastBitsetReady(idx));
+        assertFalse(obsInline.hasExtraTagBitsAllocated(),
+                "Tags 0..255 MUST fit strictly in 4 inline longs with zero extraTagBits allocation");
+
+        int id0 = idx.getTagId("t_0");
+        int id70 = idx.getTagId("t_70");
+        int id140 = idx.getTagId("t_140");
+        int id250 = idx.getTagId("t_250");
+        assertTrue(obsInline.matchesTagMasks(
+                1L << id0, 1L << (id70 - 64), 1L << (id140 - 128), 1L << (id250 - 192),
+                0L, 0L, 0L, 0L));
+        assertFalse(obsInline.matchesExcludedTagMasks(0L, 0L, 0L, 1L << (id250 - 192)));
+
+        assertTrue(eInline.entityTags().remove("t_250"));
+        assertFalse(obsInline.hasTagBit(id250));
+        assertTrue(obsInline.matchesExcludedTagMasks(0L, 0L, 0L, 1L << (id250 - 192)));
+
+        Entity eHigh = stubEntity(markerType);
+        ObservingTagSet obsHigh = new ObservingTagSet(eHigh, Set.of());
+        ENTITY_TAGS_FIELD.set(eHigh, obsHigh);
+        idx.onEntityAdded(eHigh);
+        for (int i = 256; i < 600; i++) {
+            assertTrue(eHigh.entityTags().add("t_" + i));
+        }
+        assertTrue(obsHigh.isFastBitsetReady(idx), "600 distinct tags MUST remain fast-bitset-ready");
+        assertTrue(obsHigh.hasExtraTagBitsAllocated());
+        assertFalse(obsInline.hasExtraTagBitsAllocated());
+
+        int id300 = idx.getTagId("t_300");
+        int id511 = idx.getTagId("t_511");
+        int id599 = idx.getTagId("t_599");
+        assertTrue(obsHigh.hasTagBit(id300));
+        assertTrue(obsHigh.hasTagBit(id511));
+        assertTrue(obsHigh.hasTagBit(id599));
+        assertFalse(obsInline.hasTagBit(id599));
+
+        assertTrue(eHigh.entityTags().remove("t_511"));
+        assertFalse(obsHigh.hasTagBit(id511));
+
+        obsHigh.beginBulkLoad();
+        try {
+            obsHigh.clear();
+            obsHigh.add("t_0");
+            obsHigh.add("t_599");
+        } finally {
+            obsHigh.endBulkLoad();
+        }
+        assertTrue(obsHigh.isFastBitsetReady(idx));
+        assertTrue(obsHigh.hasTagBit(id0));
+        assertTrue(obsHigh.hasTagBit(id599));
+        assertFalse(obsHigh.hasTagBit(id300));
+
+        eHigh.entityTags().clear();
+        idx.onEntityRemoved(eHigh);
+        assertFalse(obsHigh.isFastBitsetReady(idx));
+    }
+
+    @Test
+    void testTagBucketArrayAndPrimitiveTrackingOrderSort() throws Exception {
+        ServerLevelEntityIndex idx = new ServerLevelEntityIndex();
+        EntityType<?> markerType = /*? if >=26.3 {*/ EntityTypes.MARKER /*?} else {*/ /*EntityType.MARKER*/ /*?}*/;
+        List<Entity> all = new ArrayList<>();
+        for (int i = 0; i < 45; i++) {
+            Entity e = stubEntity(markerType);
+            ObservingTagSet obs = new ObservingTagSet(e, Set.of());
+            ENTITY_TAGS_FIELD.set(e, obs);
+            idx.onEntityAdded(e);
+            all.add(e);
+        }
+        for (int i = 44; i >= 0; i--) {
+            all.get(i).entityTags().add("big_tag");
+            if (i < 8) {
+                all.get(i).entityTags().add("small_tag");
+            }
+        }
+
+        assertEquals(45, idx.typeBucketSize(markerType));
+        assertEquals(45, idx.tagBucketSize("big_tag"));
+        assertEquals(8, idx.tagBucketSize("small_tag"));
+
+        Entity[] unorderedBig = idx.tagBucketArray("big_tag", false);
+        assertNotNull(unorderedBig);
+        assertSame(all.get(44), unorderedBig[0]);
+
+        Entity[] orderedSmall = idx.tagBucketArray("small_tag", true);
+        assertNotNull(orderedSmall);
+        assertEquals(all.subList(0, 8), List.of(orderedSmall));
+
+        Entity[] orderedBig = idx.tagBucketArray("big_tag", true);
+        assertNotNull(orderedBig);
+        assertEquals(all, List.of(orderedBig));
+
+        idx.onEntityRemoved(all.get(10));
+        Entity[] orderedAfterRemove = idx.tagBucketArray("big_tag", true);
+        assertNotNull(orderedAfterRemove);
+        assertEquals(44, orderedAfterRemove.length);
+        assertSame(all.get(9), orderedAfterRemove[9]);
+        assertSame(all.get(11), orderedAfterRemove[10]);
+    }
+
     private static final class StubIndexedLevel extends ServerLevel implements IndexedServerLevel {
         ServerLevelEntityIndex entityIndex;
 

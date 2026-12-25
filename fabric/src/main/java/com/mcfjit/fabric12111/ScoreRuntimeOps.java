@@ -101,7 +101,10 @@ public final class ScoreRuntimeOps {
         }
     }
 
-    /** Links {@link NamedScoreRef} and {@link ShadowSpillMeta} ConstPool entries into direct-linked slot handles. */
+    /**
+     * Links {@link NamedScoreRef}, {@link ShadowSpillMeta}, and static non-selector {@link ScoreSlot}
+     * / {@link Expr.Load} ({@link StateLoc.Score}) ConstPool entries into direct-linked slot handles.
+     */
     public static Object linkConstPoolEntry(Object entry) {
         if (entry instanceof NamedScoreRef ref) {
             return new LinkedNamedScoreSlot(ref.holder(), ref.objective());
@@ -115,6 +118,18 @@ public final class ScoreRuntimeOps {
             }
             copy.linkedFlushSlots = linked;
             return copy;
+        }
+        if (entry instanceof ScoreSlot slot
+                && slot.objectiveParamName() == null
+                && !(slot.holder() instanceof com.mcfjit.ir.model.ScoreHolder.Selected)) {
+            return new SelectorRuntimeOps.LinkedScoreSlot(slot, null);
+        }
+        if (entry instanceof Expr.Load ld
+                && ld.loc() instanceof StateLoc.Score sr
+                && sr.slot().objectiveParamName() == null
+                && !(sr.slot().holder() instanceof com.mcfjit.ir.model.ScoreHolder.Selected)) {
+            return new SelectorRuntimeOps.LinkedScoreLoadExpr(
+                    ld, new SelectorRuntimeOps.LinkedScoreSlot(sr.slot(), null));
         }
         return entry;
     }
@@ -1632,6 +1647,277 @@ public final class ScoreRuntimeOps {
         }
         return NbtRuntimeOps.toInt(NbtRuntimeOps.evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
     }
+    private static final Object SINGLE_HOLDER_EMPTY = new Object();
+
+    private static boolean ensureLinkedObjectiveCached(
+            ServerScoreboard sb,
+            CachedServerScoreboard csb,
+            ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache,
+            SelectorRuntimeOps.LinkedScoreSlot linked,
+            long objGen,
+            String objName
+    ) {
+        if (linked.cachedObjGen == objGen && linked.cachedBoard == sb) {
+            return !linked.cachedAbsent;
+        }
+        cache.ensureValid(sb, objGen);
+        int objIdx = resolveObjectiveSlot(sb, csb, cache, objName);
+        linked.cachedObjGen = -1L;
+        linked.cachedBoard = sb;
+        if (objIdx < 0) {
+            linked.cachedObj = null;
+            linked.cachedTracked = false;
+            linked.cachedReadOnly = false;
+            linked.cachedAbsent = true;
+            linked.cachedObjGen = objGen;
+            return false;
+        }
+        linked.cachedObj = cache.objectiveCacheAt(objIdx);
+        linked.cachedTracked = cache.isObjectiveTrackedAt(objIdx);
+        linked.cachedReadOnly = cache.isObjectiveReadOnlyAt(objIdx);
+        linked.cachedAbsent = false;
+        linked.cachedObjGen = objGen;
+        return true;
+    }
+
+    /**
+     * Resolves a {@link com.mcfjit.ir.model.ScoreHolder} without allocating a {@link List} whenever
+     * it is guaranteed to yield at most 1 holder ({@code @s}, non-wildcard fake player, or
+     * {@code limit=1} / {@code SELF} selector). Returns:
+     * <ul>
+     *   <li>a {@link ScoreHolder} when single-target and present,</li>
+     *   <li>{@link #SINGLE_HOLDER_EMPTY} when single-target and absent, or</li>
+     *   <li>{@code null} when multi-target resolution is required.</li>
+     * </ul>
+     */
+    @Nullable
+    private static Object tryResolveGuaranteedSingleHolder(
+            com.mcfjit.ir.model.ScoreHolder holder,
+            @Nullable SelectorRuntimeOps.CompiledSelector compiledSel,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z
+    ) {
+        if (compiledSel != null) {
+            if (compiledSel.effectiveLimit == 1 || compiledSel.plan.base() == SelectorPlan.SelectorBase.SELF) {
+                Entity e = SelectorRuntimeOps.selectSingleEntityCompiled(level, exec, x, y, z, compiledSel);
+                return e != null ? e : SINGLE_HOLDER_EMPTY;
+            }
+            return null;
+        }
+        if (holder instanceof com.mcfjit.ir.model.ScoreHolder.SelfEntity) {
+            return exec != null ? exec : SINGLE_HOLDER_EMPTY;
+        }
+        if (holder instanceof com.mcfjit.ir.model.ScoreHolder.Named n) {
+            if ("*".equals(n.name())) return null;
+            return ServerRuntimeCaches.forLevel(level).holderForName(n.name());
+        }
+        if (holder instanceof com.mcfjit.ir.model.ScoreHolder.Selected sel
+                && (sel.selector().isSingleEntity() || sel.selector().base() == SelectorPlan.SelectorBase.SELF)) {
+            Entity e = SelectorRuntimeOps.selectSingleEntity(level, exec, x, y, z, sel.selector());
+            return e != null ? e : SINGLE_HOLDER_EMPTY;
+        }
+        return null;
+    }
+
+    private static Score resolveExistingScoreDrainedFast(
+            ServerScoreboard sb,
+            CachedServerScoreboard csb,
+            ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache,
+            ScoreHolder holder,
+            String objName,
+            Objective obj,
+            boolean objTracked,
+            boolean objReadOnly
+    ) {
+        if (holder instanceof Entity ent) {
+            TrackablePlayerScores ps = resolveEntityPlayerScoresDrained(sb, csb, ent);
+            return ps == null ? null : ps.mcfjit$getScores().get(obj);
+        }
+        String holderName = holder.getScoreboardName();
+        long absentEpoch = holderName.length() != 36 ? csb.mcfjit$getNonUuidScoreInsertEpoch() : 0L;
+        int idx = absentEpoch != 0L
+                ? cache.findSlotWithAbsent(holderName, objName, absentEpoch)
+                : cache.findSlot(holderName, objName);
+        if (idx == ScoreSlotTable.SLOT_ABSENT) {
+            return null;
+        }
+        if (idx >= 0) {
+            Score s = cache.scoreAt(idx);
+            if (s instanceof TrackableScore ts && ts.mcfjit$isRemoved()) {
+                cache.invalidateSlotAt(idx);
+            } else {
+                return s;
+            }
+        }
+        TrackablePlayerScores ps = csb.mcfjit$lookupPlayerScores(holderName);
+        if (ps == null) {
+            if (absentEpoch != 0L) {
+                cache.putAbsent(holderName, objName, absentEpoch);
+            }
+            return null;
+        }
+        Score s = ps.mcfjit$getScores().get(obj);
+        if (s != null) {
+            cache.put(holderName, objName, holder, obj, s, objTracked, objReadOnly);
+        } else if (absentEpoch != 0L) {
+            cache.putAbsent(holderName, objName, absentEpoch);
+        }
+        return s;
+    }
+
+    private static void executeSingleScorePairOp(
+            JitExecState state,
+            ServerScoreboard sb,
+            @Nullable CachedServerScoreboard csb,
+            @Nullable ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache,
+            ScoreHolder dstH,
+            String dstObjName,
+            Objective obj,
+            boolean objTracked,
+            ScoreHolder srcH,
+            String rhsObjName,
+            Objective rhsObj,
+            boolean rhsTracked,
+            boolean rhsReadOnly,
+            ScoreArithKind kind
+    ) {
+        // Ultra-fast @s OP @s entity path: ONE TrackablePlayerScores lookup for BOTH objectives!
+        if (csb != null && dstH == srcH && dstH instanceof Entity ent) {
+            TrackablePlayerScores ps = resolveEntityPlayerScoresDrained(sb, csb, ent);
+            if (ps != null) {
+                var scoresMap = ps.mcfjit$getScores();
+                Score dstScore = scoresMap.get(obj);
+                Score srcScore = (obj == rhsObj) ? dstScore : scoresMap.get(rhsObj);
+                if (dstScore != null && srcScore != null) {
+                    int av = dstScore.value();
+                    int bv = srcScore.value();
+                    final int nextVal;
+                    switch (kind) {
+                        case ASSIGN -> nextVal = bv;
+                        case ADD -> nextVal = av + bv;
+                        case SUB -> nextVal = av - bv;
+                        case MUL -> nextVal = av * bv;
+                        case DIV -> {
+                            if (bv == 0) {
+                                state.lastSuccess = false;
+                                state.lastResult = 0;
+                                return;
+                            }
+                            nextVal = Mth.floorDiv(av, bv);
+                        }
+                        case MOD -> {
+                            if (bv == 0) {
+                                state.lastSuccess = false;
+                                state.lastResult = 0;
+                                return;
+                            }
+                            nextVal = Mth.positiveModulo(av, bv);
+                        }
+                        case MIN -> nextVal = Math.min(av, bv);
+                        case MAX -> nextVal = Math.max(av, bv);
+                        case SWAP -> {
+                            writeExistingScoreDirect(csb, ent, obj, objTracked, dstScore, bv);
+                            writeExistingScoreDirect(csb, ent, rhsObj, rhsTracked, srcScore, av);
+                            state.lastSuccess = true;
+                            state.lastResult = dstScore.value();
+                            return;
+                        }
+                        default -> {
+                            state.lastSuccess = true;
+                            state.lastResult = av;
+                            return;
+                        }
+                    }
+                    writeExistingScoreDirect(csb, ent, obj, objTracked, dstScore, nextVal);
+                    state.lastSuccess = true;
+                    state.lastResult = nextVal;
+                    return;
+                }
+            }
+        }
+
+        Score dstScore = csb != null
+                ? resolveExistingScoreDrainedFast(sb, csb, cache, dstH, dstObjName, obj, objTracked, false)
+                : null;
+        ScoreAccess dstAcc = (dstScore == null) ? sb.getOrCreatePlayerScore(dstH, obj) : null;
+        if (dstAcc != null && csb != null) {
+            if (dstH instanceof Entity ent) {
+                getOrCreateEntityPlayerScores(sb, csb, ent);
+            } else {
+                TrackablePlayerScores createdPs = csb.mcfjit$lookupPlayerScores(dstH.getScoreboardName());
+                Score created = createdPs != null ? createdPs.mcfjit$getScores().get(obj) : null;
+                if (created != null) {
+                    cache.put(dstH.getScoreboardName(), dstObjName, dstH, obj, created, objTracked, false);
+                }
+            }
+        }
+        Score srcScore = null;
+        if (csb != null) {
+            srcScore = (dstH == srcH && obj == rhsObj && dstScore != null)
+                    ? dstScore
+                    : resolveExistingScoreDrainedFast(sb, csb, cache, srcH, rhsObjName, rhsObj, rhsTracked, rhsReadOnly);
+        }
+        ScoreAccess srcAcc = (srcScore == null) ? sb.getOrCreatePlayerScore(srcH, rhsObj) : null;
+        if (srcAcc != null && csb != null && srcH instanceof Entity ent) {
+            getOrCreateEntityPlayerScores(sb, csb, ent);
+        }
+        int av = dstScore != null ? dstScore.value() : dstAcc.get();
+        int bv = srcScore != null ? srcScore.value() : srcAcc.get();
+        final int nextVal;
+        switch (kind) {
+            case ASSIGN -> nextVal = bv;
+            case ADD -> nextVal = av + bv;
+            case SUB -> nextVal = av - bv;
+            case MUL -> nextVal = av * bv;
+            case DIV -> {
+                if (bv == 0) {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
+                }
+                nextVal = Mth.floorDiv(av, bv);
+            }
+            case MOD -> {
+                if (bv == 0) {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
+                }
+                nextVal = Mth.positiveModulo(av, bv);
+            }
+            case MIN -> nextVal = Math.min(av, bv);
+            case MAX -> nextVal = Math.max(av, bv);
+            case SWAP -> {
+                if (dstScore != null) {
+                    writeExistingScoreDirect(csb, dstH, obj, objTracked, dstScore, bv);
+                } else {
+                    dstAcc.set(bv);
+                }
+                if (srcScore != null) {
+                    writeExistingScoreDirect(csb, srcH, rhsObj, rhsTracked, srcScore, av);
+                } else {
+                    srcAcc.set(av);
+                }
+                state.lastSuccess = true;
+                state.lastResult = dstScore != null ? dstScore.value() : dstAcc.get();
+                return;
+            }
+            default -> {
+                state.lastSuccess = true;
+                state.lastResult = av;
+                return;
+            }
+        }
+        if (dstScore != null) {
+            writeExistingScoreDirect(csb, dstH, obj, objTracked, dstScore, nextVal);
+        } else {
+            dstAcc.set(nextVal);
+        }
+        state.lastSuccess = true;
+        state.lastResult = nextVal;
+    }
+
     @SuppressWarnings("unchecked")
     public static void scoreOpComplex(
             JitExecState state,
@@ -1646,24 +1932,30 @@ public final class ScoreRuntimeOps {
     ) {
         if (level != null) drainIfActive(level.getScoreboard());
         final ScoreSlot dst;
+        final SelectorRuntimeOps.LinkedScoreSlot linkedDstSlot;
         final SelectorRuntimeOps.CompiledSelector dstCompiledSel;
         if (dstSlotObj instanceof SelectorRuntimeOps.LinkedScoreSlot linkedDst) {
+            linkedDstSlot = linkedDst;
             dst = linkedDst.raw();
             dstCompiledSel = linkedDst.compiled();
         } else {
+            linkedDstSlot = null;
             dst = (ScoreSlot) dstSlotObj;
             dstCompiledSel = null;
         }
         ScoreArithKind kind = SCORE_ARITH_VALUES[opOrdinal];
         final Expr rhs;
         final ScoreSlot rhsScoreSlot;
+        final SelectorRuntimeOps.LinkedScoreSlot linkedRhsSlot;
         final SelectorRuntimeOps.CompiledSelector rhsCompiledSel;
         if (rhsExprObj instanceof SelectorRuntimeOps.LinkedScoreLoadExpr linkedRhs) {
             rhs = linkedRhs.raw();
-            rhsScoreSlot = linkedRhs.slot().raw();
-            rhsCompiledSel = linkedRhs.slot().compiled();
+            linkedRhsSlot = linkedRhs.slot();
+            rhsScoreSlot = linkedRhsSlot.raw();
+            rhsCompiledSel = linkedRhsSlot.compiled();
         } else {
             rhs = (Expr) rhsExprObj;
+            linkedRhsSlot = null;
             rhsScoreSlot = (rhs instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sr) ? sr.slot() : null;
             rhsCompiledSel = null;
         }
@@ -1678,20 +1970,33 @@ public final class ScoreRuntimeOps {
         CachedServerScoreboard csb = (sb instanceof CachedServerScoreboard c) ? c : null;
         ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache =
                 csb != null ? ServerRuntimeCaches.forLevel(level).scoreCache() : null;
+        final long objGen = csb != null ? csb.mcfjit$getObjectiveGeneration() : 0L;
         final Objective obj;
         final boolean objTracked;
         final boolean objReadOnly;
         if (csb != null) {
-            cache.ensureValid(sb, csb.mcfjit$getObjectiveGeneration());
-            int objIdx = resolveObjectiveSlot(sb, csb, cache, dstObjName);
-            if (objIdx < 0) {
-                state.lastSuccess = false;
-                state.lastResult = 0;
-                return;
+            if (linkedDstSlot != null && dst.objectiveParamName() == null) {
+                if (!ensureLinkedObjectiveCached(sb, csb, cache, linkedDstSlot, objGen, dstObjName)) {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
+                }
+                obj = linkedDstSlot.cachedObj;
+                objTracked = linkedDstSlot.cachedTracked;
+                objReadOnly = linkedDstSlot.cachedReadOnly;
+                cache.ensureValid(sb, objGen);
+            } else {
+                cache.ensureValid(sb, objGen);
+                int objIdx = resolveObjectiveSlot(sb, csb, cache, dstObjName);
+                if (objIdx < 0) {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
+                }
+                obj = cache.objectiveCacheAt(objIdx);
+                objTracked = cache.isObjectiveTrackedAt(objIdx);
+                objReadOnly = cache.isObjectiveReadOnlyAt(objIdx);
             }
-            obj = cache.objectiveCacheAt(objIdx);
-            objTracked = cache.isObjectiveTrackedAt(objIdx);
-            objReadOnly = cache.isObjectiveReadOnlyAt(objIdx);
         } else {
             obj = sb.getObjective(dstObjName);
             if (obj == null) {
@@ -1702,17 +2007,30 @@ public final class ScoreRuntimeOps {
             objTracked = false;
             objReadOnly = obj.getCriteria().isReadOnly();
         }
-        List<ScoreHolder> dstHolders;
-        if (dstCompiledSel != null) {
-            List<Entity> ents = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, x, y, z, dstCompiledSel, true);
-            dstHolders = ents.isEmpty() ? List.of() : (List<ScoreHolder>) (List<?>) ents;
-        } else {
-            dstHolders = resolveScoreHolders(dst.holder(), level, exec, x, y, z, macroArgs, paramNames);
-        }
-        if (dstHolders.isEmpty()) {
+
+        Object singleDstObj = tryResolveGuaranteedSingleHolder(dst.holder(), dstCompiledSel, level, exec, x, y, z);
+        if (singleDstObj == SINGLE_HOLDER_EMPTY) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return;
+        }
+        ScoreHolder singleDst = singleDstObj instanceof ScoreHolder sh ? sh : null;
+        List<ScoreHolder> dstHolders = null;
+        if (singleDst == null) {
+            if (dstCompiledSel != null) {
+                List<Entity> ents = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, x, y, z, dstCompiledSel, true);
+                dstHolders = ents.isEmpty() ? List.of() : (List<ScoreHolder>) (List<?>) ents;
+            } else {
+                dstHolders = resolveScoreHolders(dst.holder(), level, exec, x, y, z, macroArgs, paramNames);
+            }
+            if (dstHolders.isEmpty()) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            if (dstHolders.size() == 1) {
+                singleDst = dstHolders.get(0);
+            }
         }
 
         // Exact Vanilla ScoreboardCommand.performOperation nested (dst x src) loop whenever RHS is a Score!
@@ -1734,16 +2052,31 @@ public final class ScoreRuntimeOps {
             final Objective rhsObj;
             final boolean rhsTracked;
             final boolean rhsReadOnly;
-            if (csb != null) {
-                int rhsObjIdx = resolveObjectiveSlot(sb, csb, cache, rhsObjName);
-                if (rhsObjIdx < 0) {
-                    state.lastSuccess = false;
-                    state.lastResult = 0;
-                    return;
+            if (dstObjName.equals(rhsObjName)) {
+                rhsObj = obj;
+                rhsTracked = objTracked;
+                rhsReadOnly = objReadOnly;
+            } else if (csb != null) {
+                if (linkedRhsSlot != null && rhsScoreSlot.objectiveParamName() == null) {
+                    if (!ensureLinkedObjectiveCached(sb, csb, cache, linkedRhsSlot, objGen, rhsObjName)) {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return;
+                    }
+                    rhsObj = linkedRhsSlot.cachedObj;
+                    rhsTracked = linkedRhsSlot.cachedTracked;
+                    rhsReadOnly = linkedRhsSlot.cachedReadOnly;
+                } else {
+                    int rhsObjIdx = resolveObjectiveSlot(sb, csb, cache, rhsObjName);
+                    if (rhsObjIdx < 0) {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return;
+                    }
+                    rhsObj = cache.objectiveCacheAt(rhsObjIdx);
+                    rhsTracked = cache.isObjectiveTrackedAt(rhsObjIdx);
+                    rhsReadOnly = cache.isObjectiveReadOnlyAt(rhsObjIdx);
                 }
-                rhsObj = cache.objectiveCacheAt(rhsObjIdx);
-                rhsTracked = cache.isObjectiveTrackedAt(rhsObjIdx);
-                rhsReadOnly = cache.isObjectiveReadOnlyAt(rhsObjIdx);
             } else {
                 rhsObj = sb.getObjective(rhsObjName);
                 if (rhsObj == null) {
@@ -1759,29 +2092,55 @@ public final class ScoreRuntimeOps {
                 state.lastResult = 0;
                 return;
             }
-            List<ScoreHolder> srcHolders;
-            if (rhsCompiledSel != null) {
-                List<Entity> ents = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, x, y, z, rhsCompiledSel, true);
-                srcHolders = ents.isEmpty() ? List.of() : (List<ScoreHolder>) (List<?>) ents;
-            } else {
-                srcHolders = resolveScoreHolders(rhsScoreSlot.holder(), level, exec, x, y, z, macroArgs, paramNames);
-            }
-            if (srcHolders.isEmpty()) {
+            Object singleSrcObj = tryResolveGuaranteedSingleHolder(
+                    rhsScoreSlot.holder(), rhsCompiledSel, level, exec, x, y, z);
+            if (singleSrcObj == SINGLE_HOLDER_EMPTY) {
                 state.lastSuccess = false;
                 state.lastResult = 0;
                 return;
             }
+            ScoreHolder singleSrc = singleSrcObj instanceof ScoreHolder sh ? sh : null;
+            List<ScoreHolder> srcHolders = null;
+            if (singleSrc == null) {
+                if (rhsCompiledSel != null) {
+                    List<Entity> ents = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, x, y, z, rhsCompiledSel, true);
+                    srcHolders = ents.isEmpty() ? List.of() : (List<ScoreHolder>) (List<?>) ents;
+                } else {
+                    srcHolders = resolveScoreHolders(rhsScoreSlot.holder(), level, exec, x, y, z, macroArgs, paramNames);
+                }
+                if (srcHolders.isEmpty()) {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
+                }
+                if (srcHolders.size() == 1) {
+                    singleSrc = srcHolders.get(0);
+                }
+            }
+
+            // Zero-allocation single-to-single fast path (@s OP @s, @s OP <named>, <single> OP <single>)
+            if (singleDst != null && singleSrc != null) {
+                executeSingleScorePairOp(
+                        state, sb, csb, cache,
+                        singleDst, dstObjName, obj, objTracked,
+                        singleSrc, rhsObjName, rhsObj, rhsTracked, rhsReadOnly,
+                        kind);
+                return;
+            }
+
+            if (dstHolders == null) dstHolders = List.of(singleDst);
+            if (srcHolders == null) srcHolders = List.of(singleSrc);
 
             // Hoist single-source Score handle outside the dst loop when it already exists!
             Score singleSrcScore = (csb != null && srcHolders.size() == 1)
-                    ? resolveExistingScoreFast(sb, csb, cache, srcHolders.get(0),
+                    ? resolveExistingScoreDrainedFast(sb, csb, cache, srcHolders.get(0),
                             rhsObjName, rhsObj, rhsTracked, rhsReadOnly)
                     : null;
             int total = 0;
             for (int i = 0; i < dstHolders.size(); i++) {
                 ScoreHolder dstH = dstHolders.get(i);
                 Score dstScore = csb != null
-                        ? resolveExistingScoreFast(sb, csb, cache, dstH, dstObjName, obj, objTracked, false)
+                        ? resolveExistingScoreDrainedFast(sb, csb, cache, dstH, dstObjName, obj, objTracked, false)
                         : null;
                 ScoreAccess dstAcc = (dstScore == null) ? sb.getOrCreatePlayerScore(dstH, obj) : null;
                 if (dstAcc != null && csb != null && dstH instanceof Entity ent) {
@@ -1793,7 +2152,7 @@ public final class ScoreRuntimeOps {
                     if (csb != null) {
                         srcScore = (singleSrcScore != null)
                                 ? singleSrcScore
-                                : resolveExistingScoreFast(sb, csb, cache, srcH,
+                                : resolveExistingScoreDrainedFast(sb, csb, cache, srcH,
                                         rhsObjName, rhsObj, rhsTracked, rhsReadOnly);
                     }
                     ScoreAccess srcAcc = (srcScore == null) ? sb.getOrCreatePlayerScore(srcH, rhsObj) : null;
@@ -1874,6 +2233,93 @@ public final class ScoreRuntimeOps {
             return;
         }
 
+        // Zero-allocation single-holder fast path for non-score RHS (e.g. @s[scores=...] remove/add/set/get/reset)
+        if (singleDst != null) {
+            boolean ok = false;
+            int res = 0;
+            switch (kind) {
+                case GET -> {
+                    if (csb != null) {
+                        Score s = resolveExistingScoreDrainedFast(sb, csb, cache, singleDst, dstObjName, obj, objTracked, objReadOnly);
+                        if (s != null) { ok = true; res = s.value(); }
+                    } else {
+                        ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(singleDst, obj);
+                        if (info != null) { ok = true; res = info.value(); }
+                    }
+                }
+                case ENABLE -> {
+                    if (obj.getCriteria() == ObjectiveCriteria.TRIGGER) {
+                        ScoreAccess acc = sb.getOrCreatePlayerScore(singleDst, obj);
+                        if (acc.locked()) { acc.unlock(); ok = true; res = 1; }
+                    }
+                }
+                case RESET -> {
+                    sb.resetSinglePlayerScore(singleDst, obj);
+                    ok = true;
+                    res = 1;
+                }
+                case SET, ASSIGN -> {
+                    int v = hoistedRhs ? hoistedRhsVal : evalRhsInt(rhs, level, exec, x, y, z, macroArgs, paramNames);
+                    if (csb != null) {
+                        if (singleDst instanceof Entity ent) {
+                            setEntityScoreDirect(sb, csb, ent, obj, objTracked, v);
+                        } else {
+                            Score s = resolveExistingScoreDrainedFast(sb, csb, cache, singleDst, dstObjName, obj, objTracked, false);
+                            if (s != null) {
+                                writeExistingScoreDirect(csb, singleDst, obj, objTracked, s, v);
+                            } else {
+                                sb.getOrCreatePlayerScore(singleDst, obj).set(v);
+                                TrackablePlayerScores createdPs = csb.mcfjit$lookupPlayerScores(singleDst.getScoreboardName());
+                                Score created = createdPs != null ? createdPs.mcfjit$getScores().get(obj) : null;
+                                if (created != null) {
+                                    cache.put(singleDst.getScoreboardName(), dstObjName, singleDst, obj, created, objTracked, false);
+                                }
+                            }
+                        }
+                    } else {
+                        sb.getOrCreatePlayerScore(singleDst, obj).set(v);
+                    }
+                    ok = true;
+                    res = v;
+                }
+                case ADD, SUB, MUL, DIV, MOD, MIN, MAX -> {
+                    int r = hoistedRhs ? hoistedRhsVal : evalRhsInt(rhs, level, exec, x, y, z, macroArgs, paramNames);
+                    if (!((kind == ScoreArithKind.DIV || kind == ScoreArithKind.MOD) && r == 0)) {
+                        Score existing = csb != null
+                                ? resolveExistingScoreDrainedFast(sb, csb, cache, singleDst, dstObjName, obj, objTracked, false)
+                                : null;
+                        if (existing != null) {
+                            int v = applyScoreBinaryOp(kind, existing.value(), r);
+                            writeExistingScoreDirect(csb, singleDst, obj, objTracked, existing, v);
+                            ok = true;
+                            res = v;
+                        } else {
+                            ScoreAccess acc = sb.getOrCreatePlayerScore(singleDst, obj);
+                            int v = applyScoreBinaryOp(kind, acc.get(), r);
+                            acc.set(v);
+                            if (csb != null) {
+                                if (singleDst instanceof Entity ent) {
+                                    getOrCreateEntityPlayerScores(sb, csb, ent);
+                                } else {
+                                    TrackablePlayerScores createdPs = csb.mcfjit$lookupPlayerScores(singleDst.getScoreboardName());
+                                    Score created = createdPs != null ? createdPs.mcfjit$getScores().get(obj) : null;
+                                    if (created != null) {
+                                        cache.put(singleDst.getScoreboardName(), dstObjName, singleDst, obj, created, objTracked, false);
+                                    }
+                                }
+                            }
+                            ok = true;
+                            res = v;
+                        }
+                    }
+                }
+                case SWAP -> {}
+            }
+            state.lastSuccess = ok;
+            state.lastResult = ok ? res : 0;
+            return;
+        }
+
         boolean anySuccess = false;
         int total = 0;
         for (int i = 0; i < dstHolders.size(); i++) {
@@ -1881,7 +2327,7 @@ public final class ScoreRuntimeOps {
             switch (kind) {
                 case GET -> {
                     if (csb != null) {
-                        Score s = resolveExistingScoreFast(sb, csb, cache, h, dstObjName, obj, objTracked, objReadOnly);
+                        Score s = resolveExistingScoreDrainedFast(sb, csb, cache, h, dstObjName, obj, objTracked, objReadOnly);
                         if (s != null) { anySuccess = true; total = s.value(); }
                     } else {
                         ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(h, obj);
@@ -1905,7 +2351,7 @@ public final class ScoreRuntimeOps {
                         if (h instanceof Entity ent) {
                             setEntityScoreDirect(sb, csb, ent, obj, objTracked, v);
                         } else {
-                            Score s = resolveExistingScoreFast(sb, csb, cache, h, dstObjName, obj, objTracked, false);
+                            Score s = resolveExistingScoreDrainedFast(sb, csb, cache, h, dstObjName, obj, objTracked, false);
                             if (s != null) {
                                 writeExistingScoreDirect(csb, h, obj, objTracked, s, v);
                             } else {
@@ -1929,7 +2375,7 @@ public final class ScoreRuntimeOps {
                         break;
                     }
                     Score existing = csb != null
-                            ? resolveExistingScoreFast(sb, csb, cache, h, dstObjName, obj, objTracked, false)
+                            ? resolveExistingScoreDrainedFast(sb, csb, cache, h, dstObjName, obj, objTracked, false)
                             : null;
                     if (existing != null) {
                         int cur = existing.value();

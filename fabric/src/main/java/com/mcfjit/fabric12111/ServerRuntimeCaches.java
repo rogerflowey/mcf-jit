@@ -138,8 +138,12 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<String, NbtPathArgument.NbtPath> nbtPaths = new BoundedReadCache<>(4096);
     final BoundedReadCache<String, CompiledPath> compiledPaths = new BoundedReadCache<>(4096);
     final CompactBoundedCache<String, NbtPathArgument.NbtPath> dynamicNbtPaths = new CompactBoundedCache<>(512);
+    final BoundedIdentityCache<NbtPathArgument.NbtPath, Optional<CompiledPath>> mcPathToCompiled = new BoundedIdentityCache<>(1024);
     final BoundedIdentityCache<Object, net.minecraft.nbt.CompoundTag> compiledPathFilters = new BoundedIdentityCache<>(2048);
     final BoundedReadCache<NbtValue, Tag> literalNbtTags = new BoundedReadCache<>(2048);
+    //? if >=1.20.5 {
+    final CompactBoundedCache<String, NbtRuntimeOps.ResolvedComponentKey> dataComponentKeys = new CompactBoundedCache<>(256);
+    //? }
 
     // Command Dispatch & Macro caches
     final CompactBoundedCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> opaqueCommands = new CompactBoundedCache<>(1024);
@@ -376,6 +380,7 @@ final class ServerRuntimeCaches {
         nbtPaths.clear();
         compiledPaths.clear();
         dynamicNbtPaths.clear();
+        mcPathToCompiled.clear();
         compiledPathFilters.clear();
         itemSpecs.clear();
         itemPredicates.clear();
@@ -418,6 +423,9 @@ final class ServerRuntimeCaches {
         transformationsByIdentity.clear();
         transformations.clear();
         literalNbtTags.clear();
+        //? if >=1.20.5 {
+        dataComponentKeys.clear();
+        //? }
     }
 
     static void clearHeadlessCaches() {

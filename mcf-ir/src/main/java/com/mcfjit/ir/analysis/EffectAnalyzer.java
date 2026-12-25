@@ -94,10 +94,15 @@ public final class EffectAnalyzer {
             if (op instanceof IrOp.Intrinsic intr) {
                 OpDesc d = intr.desc();
                 if (d == OpRegistry.OPAQUE_ACTION
-                        || d == OpRegistry.MACRO_TEMPLATE_LINE
-                        || d == OpRegistry.VANILLA_ACTION_CMD
-                        || d == OpRegistry.TEMPLATE_ACTION_CMD
-                        || d.computeEffect(intr.args(), pack).mayReturn()) {
+                        || d == OpRegistry.MACRO_TEMPLATE_LINE) {
+                    return true;
+                }
+                EffectSummary eff = d.computeEffect(intr.args(), pack);
+                if (eff.mayReturn()) {
+                    return true;
+                }
+                if ((d == OpRegistry.VANILLA_ACTION_CMD || d == OpRegistry.TEMPLATE_ACTION_CMD)
+                        && eff.opaqueWorldBarrier()) {
                     return true;
                 }
             }
