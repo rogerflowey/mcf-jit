@@ -3,9 +3,7 @@ package com.mcfjit.turbo.advancement;
 import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.TurboStats;
 import com.mcfjit.turbo.common.DenseIdList;
-import com.mcfjit.turbo.common.HolderSetBucket;
 import com.mcfjit.turbo.common.SharedCriterionRegistry;
-import com.mcfjit.turbo.common.SharedHolderSetIndex;
 import com.mcfjit.turbo.common.TurboStatsCollector;
 import com.mcfjit.turbo.mixin.AccessorPlayerAdvancements;
 import net.minecraft.advancements.AdvancementHolder;
@@ -16,7 +14,6 @@ import net.minecraft.advancements.criterion.EntityPredicate;
 import net.minecraft.advancements.criterion.PlayerTrigger;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
-import net.minecraft.core.HolderSet;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.PlayerAdvancements;
@@ -143,11 +140,7 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
                 && bucket.activePlayerPredCount == 0
                 && shared.ungrouped.size > 0
                 && shared.ungrouped.byDimension.isEmpty()
-                //? if >=1.20.5 {
                 && shared.ungrouped.wildcardDimension.byBiome.isEmpty()
-                //? } else {
-                //&& shared.ungrouped.wildcardDimension.byBiomeKey.isEmpty()
-                //? }
                 && shared.ungrouped.wildcardDimension.structureListeners.isEmpty()) {
             DenseIdList list = shared.ungrouped.wildcardDimension.otherListeners;
             int[] ids = list.rawArray();
@@ -264,7 +257,6 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
             BlockPos pos,
             TriggerEvalCache cache
     ) {
-        //? if >=1.20.5 {
         if (dimBucket.byBiome.hasPending()) {
             shared.tryResolvePending(dimBucket);
         }
@@ -272,11 +264,9 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
         if (checkBiomeHints && dimBucket.byBiome.hasIndexedKeys()) {
             if (cache.isLoaded(level, pos)) {
                 Holder<Biome> currentBiome = cache.getBiome(level, pos);
-                if (currentBiome.isBound()) {
-                    DenseIdList biomeMatches = dimBucket.byBiome.rawBucket(currentBiome.value());
-                    if (biomeMatches != null && !biomeMatches.isEmpty()) {
-                        evalIdList(shared, biomeMatches, active, player, cache);
-                    }
+                DenseIdList biomeMatches = dimBucket.byBiome.lookupBucket(currentBiome);
+                if (biomeMatches != null && !biomeMatches.isEmpty()) {
+                    evalIdList(shared, biomeMatches, active, player, cache);
                 }
             }
         }
@@ -284,20 +274,6 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
         if (dimBucket.byBiome.hasPending()) {
             evalIdList(shared, dimBucket.byBiome.rawPending(), active, player, cache);
         }
-        //? } else {
-        //if (checkBiomeHints && !dimBucket.byBiomeKey.isEmpty()) {
-        //    if (cache.isLoaded(level, pos)) {
-        //        Holder<Biome> currentBiome = cache.getBiome(level, pos);
-        //        Optional<ResourceKey<Biome>> biomeKeyOpt = currentBiome.unwrapKey();
-        //        if (biomeKeyOpt.isPresent()) {
-        //            DenseIdList biomeMatches = dimBucket.byBiomeKey.get(biomeKeyOpt.get());
-        //            if (biomeMatches != null && !biomeMatches.isEmpty()) {
-        //                evalIdList(shared, biomeMatches, active, player, cache);
-        //            }
-        //        }
-        //    }
-        //}
-        //? }
 
         if (!dimBucket.structureListeners.isEmpty() && hasAnyActive(dimBucket.structureListeners, active)) {
             if (cache.isLoaded(level, pos) && cache.hasAnyStructureReference(level, pos)) {
@@ -403,11 +379,7 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
             this.profile = profile;
             this.hasPlayerPredicate = listener.trigger().player().isPresent();
             this.hasFastReject = profile.fastReject() != null;
-            //? if >=1.20.5 {
-            this.hasBiomeConstraint = profile.requiredBiomes() != null;
-            //? } else {
-            //this.hasBiomeConstraint = profile.requiredBiome() != null;
-            //? }
+            this.hasBiomeConstraint = profile.requiredBiomeConstraint() != null;
         }
     }
 
@@ -458,7 +430,6 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
         }
 
         synchronized void tryResolvePending(SharedDimBucket db) {
-            //? if >=1.20.5 {
             if (!db.byBiome.hasPending()) return;
             db.byBiome.tryResolvePending(id -> {
                 StaticCriterion sc = registry.metadata(id);
@@ -466,7 +437,6 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
                     db.fallbackPendingToOther(sc);
                 }
             });
-            //? }
         }
 
         @Nullable
@@ -607,11 +577,7 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
     }
 
     private static final class SharedDimBucket {
-        //? if >=1.20.5 {
-        final SharedHolderSetIndex<Biome> byBiome = SharedHolderSetIndex.identityKeyed();
-        //? } else {
-        //final Map<ResourceKey<Biome>, DenseIdList> byBiomeKey = new ConcurrentHashMap<>();
-        //? }
+        final TurboPredicateCompat.BiomeIndex byBiome = new TurboPredicateCompat.BiomeIndex();
         final DenseIdList structureListeners = new DenseIdList();
         final DenseIdList otherListeners = new DenseIdList();
         volatile int size;
@@ -619,23 +585,11 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
 
         void add(StaticCriterion sc) {
             size++;
-            //? if >=1.20.5 {
-            HolderSet<Biome> biomes = sc.profile.requiredBiomes();
-            if (biomes != null) {
-                var res = byBiome.add(sc.id, holderSetValues(biomes));
-                if (res != HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
-                    sc.placement = PLACE_BIOME;
-                    return;
-                }
+            Object biomeConstraint = sc.profile.requiredBiomeConstraint();
+            if (biomeConstraint != null && byBiome.add(sc.id, biomeConstraint)) {
+                sc.placement = PLACE_BIOME;
+                return;
             }
-            //? } else {
-            //ResourceKey<Biome> biome = sc.profile.requiredBiome();
-            //if (biome != null) {
-            //    byBiomeKey.computeIfAbsent(biome, k -> new DenseIdList()).addUnchecked(sc.id);
-            //    sc.placement = PLACE_BIOME;
-            //    return;
-            //}
-            //? }
             if (sc.profile.requiresStructure()) {
                 sc.placement = PLACE_STRUCTURE;
                 structureListeners.addUnchecked(sc.id);
@@ -659,20 +613,7 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
         void remove(StaticCriterion sc) {
             size--;
             if (sc.placement == PLACE_BIOME) {
-                //? if >=1.20.5 {
-                byBiome.remove(sc.id);
-                //? } else {
-                //ResourceKey<Biome> biome = sc.profile.requiredBiome();
-                //if (biome != null) {
-                //    DenseIdList list = byBiomeKey.get(biome);
-                //    if (list != null) {
-                //        list.remove(sc.id);
-                //        if (list.isEmpty()) {
-                //            byBiomeKey.remove(biome);
-                //        }
-                //    }
-                //}
-                //? }
+                byBiome.remove(sc.id, sc.profile.requiredBiomeConstraint());
             } else if (sc.placement == PLACE_STRUCTURE) {
                 structureListeners.remove(sc.id);
             } else if (sc.placement == PLACE_OTHER) {
@@ -685,11 +626,7 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
         }
 
         void clear() {
-            //? if >=1.20.5 {
             byBiome.clear();
-            //? } else {
-            //byBiomeKey.clear();
-            //? }
             structureListeners.clear();
             otherListeners.clear();
             size = 0;
@@ -889,13 +826,9 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
                 if (sc.profile.requiredDimension() != null) {
                     c++;
                 } else if (sc.placement == PLACE_BIOME) {
-                    //? if >=1.20.5 {
                     if (sc.dimBucket != null && !sc.dimBucket.byBiome.isPending(id)) {
                         c++;
                     }
-                    //? } else {
-                    //c++;
-                    //? }
                 } else if (sc.placement == PLACE_STRUCTURE) {
                     c++;
                 } else if (sc.placement == PLACE_OTHER && sc.hasFastReject) {
@@ -922,7 +855,6 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
 
         @Override
         public int pendingTagCount() {
-            //? if >=1.20.5 {
             int c = 0;
             for (int id = activeCriteria.nextSetBit(0); id >= 0; id = activeCriteria.nextSetBit(id + 1)) {
                 StaticCriterion sc = shared.meta(id);
@@ -931,9 +863,6 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
                 }
             }
             return c;
-            //? } else {
-            //return 0;
-            //? }
         }
 
         @Override

@@ -105,6 +105,8 @@ class ItemStackCacheAndBlockEntityDirectTest {
         LEVEL.stubRegistries = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
         setField(LEVEL, Level.class, "random", net.minecraft.util.RandomSource.create(42L));
         TurboConfig.setAllEnabled(true);
+        EntityNbtFilterBridge.registerTestTrustedVanillaClass(SpyChestBlockEntity.class);
+        EntityNbtFilterBridge.registerTestTrustedVanillaClass(SpyShulkerBoxBlockEntity.class);
     }
 
     @SuppressWarnings("unchecked")
@@ -253,13 +255,21 @@ class ItemStackCacheAndBlockEntityDirectTest {
     }
 
     @Test
-    void intrinsicCacheInvalidatesOnCountComponentVersionAndClearCaches() {
-        // Test EncodedItemStackCache + VersionedComponentMap contract directly in non-Mixin JUnit env
+    void intrinsicCacheInvalidatesOnCountComponentVersionAndClearCachesWithZeroRegistryPinning() {
+        // 1. Structural proof: MixinItemStack holds ZERO strong RegistryOps / HolderLookup.Provider / Object references!
+        for (Field f : MixinItemStack.class.getDeclaredFields()) {
+            Class<?> ft = f.getType();
+            assertNotEquals(Object.class, ft, "MixinItemStack must not pin Object/RegistryOps: " + f.getName());
+            assertFalse(RegistryOps.class.isAssignableFrom(ft), "MixinItemStack must not pin RegistryOps");
+            assertFalse(HolderLookup.Provider.class.isAssignableFrom(ft), "MixinItemStack must not pin HolderLookup.Provider");
+        }
+
+        // 2. Test EncodedItemStackCache + VersionedComponentMap contract directly in non-Mixin JUnit env
         final int[] compVersion = {1};
         final CompoundTag[] cachedTag = {null};
         final int[] cachedCount = {Integer.MIN_VALUE};
         final int[] cachedCompVer = {Integer.MIN_VALUE};
-        final Object[] cachedOps = {null};
+        final int[] cachedEpoch = {0};
 
         VersionedComponentMap vcm = new VersionedComponentMap() {
             @Override
@@ -285,8 +295,9 @@ class ItemStackCacheAndBlockEntityDirectTest {
             }
 
             @Override
-            public CompoundTag dpturbo$getCachedEncodedTag(int currentCount, int compVer, Object ops) {
-                if (cachedTag[0] != null && cachedOps[0] == ops
+            public CompoundTag dpturbo$getCachedEncodedTag(int currentCount, int compVer, int regEpoch) {
+                if (cachedTag[0] != null && regEpoch != 0
+                        && cachedEpoch[0] == regEpoch
                         && cachedCount[0] == currentCount
                         && cachedCompVer[0] == compVer) {
                     return cachedTag[0];
@@ -295,41 +306,101 @@ class ItemStackCacheAndBlockEntityDirectTest {
             }
 
             @Override
-            public void dpturbo$setCachedEncodedTag(CompoundTag tag, int currentCount, int compVer, Object ops) {
-                cachedOps[0] = ops;
+            public void dpturbo$setCachedEncodedTag(CompoundTag tag, int currentCount, int compVer, int regEpoch) {
+                cachedEpoch[0] = regEpoch;
                 cachedCount[0] = currentCount;
                 cachedCompVer[0] = compVer;
                 cachedTag[0] = tag;
             }
+
+            @Override
+            public void dpturbo$invalidateEncodedTag() {
+                cachedTag[0] = null;
+                cachedEpoch[0] = 0;
+            }
         };
 
         HolderLookup.Provider reg = LEVEL.registryAccess();
-        Object ops1 = EntityNbtFilterBridge.getOrCreateRegistryOps(reg);
+        int epoch1 = EntityNbtFilterBridge.getOrCreateRegistryOpsEpoch(reg);
+        assertNotEquals(0, epoch1);
         CompoundTag encoded1 = new CompoundTag();
         encoded1.putString("id", "minecraft:diamond");
         encoded1.putInt("count", 4);
 
-        assertNull(cache.dpturbo$getCachedEncodedTag(4, cache.dpturbo$getComponentVersion(), ops1));
-        cache.dpturbo$setCachedEncodedTag(encoded1, 4, cache.dpturbo$getComponentVersion(), ops1);
-        assertSame(encoded1, cache.dpturbo$getCachedEncodedTag(4, cache.dpturbo$getComponentVersion(), ops1));
+        assertNull(cache.dpturbo$getCachedEncodedTag(4, cache.dpturbo$getComponentVersion(), epoch1));
+        cache.dpturbo$setCachedEncodedTag(encoded1, 4, cache.dpturbo$getComponentVersion(), epoch1);
+        assertSame(encoded1, cache.dpturbo$getCachedEncodedTag(4, cache.dpturbo$getComponentVersion(), epoch1));
 
         // Count change invalidates
-        assertNull(cache.dpturbo$getCachedEncodedTag(5, cache.dpturbo$getComponentVersion(), ops1));
-        assertSame(encoded1, cache.dpturbo$getCachedEncodedTag(4, cache.dpturbo$getComponentVersion(), ops1));
+        assertNull(cache.dpturbo$getCachedEncodedTag(5, cache.dpturbo$getComponentVersion(), epoch1));
+        assertSame(encoded1, cache.dpturbo$getCachedEncodedTag(4, cache.dpturbo$getComponentVersion(), epoch1));
 
         // Component mutation version bump invalidates
         vcm.dpturbo$bumpVersion();
-        assertNull(cache.dpturbo$getCachedEncodedTag(4, cache.dpturbo$getComponentVersion(), ops1));
+        assertNull(cache.dpturbo$getCachedEncodedTag(4, cache.dpturbo$getComponentVersion(), epoch1));
 
-        // Store fresh tag at new version, then verify clearCaches() creates new ops identity -> miss
+        // Store fresh tag at new version, then verify /reload (clearCaches()) bumps epoch -> O(1) miss!
         CompoundTag encoded2 = encoded1.copy();
-        cache.dpturbo$setCachedEncodedTag(encoded2, 4, cache.dpturbo$getComponentVersion(), ops1);
-        assertSame(encoded2, cache.dpturbo$getCachedEncodedTag(4, cache.dpturbo$getComponentVersion(), ops1));
+        cache.dpturbo$setCachedEncodedTag(encoded2, 4, cache.dpturbo$getComponentVersion(), epoch1);
+        assertSame(encoded2, cache.dpturbo$getCachedEncodedTag(4, cache.dpturbo$getComponentVersion(), epoch1));
 
         EntityNbtFilterBridge.clearCaches();
-        Object ops2 = EntityNbtFilterBridge.getOrCreateRegistryOps(reg);
-        assertNotSame(ops1, ops2);
-        assertNull(cache.dpturbo$getCachedEncodedTag(4, cache.dpturbo$getComponentVersion(), ops2));
+        int epoch2 = EntityNbtFilterBridge.getOrCreateRegistryOpsEpoch(reg);
+        assertNotEquals(epoch1, epoch2, "/reload clearCaches() must advance monotonic regEpoch");
+        assertNull(cache.dpturbo$getCachedEncodedTag(4, cache.dpturbo$getComponentVersion(), epoch2));
+
+        // Distinct RegistryAccess instances get distinct epochs
+        RegistryAccess otherReg = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+        int otherEpoch = EntityNbtFilterBridge.getOrCreateRegistryOpsEpoch(otherReg);
+        assertNotEquals(epoch2, otherEpoch);
+
+        // Explicit invalidation clears cached tag & epoch immediately
+        cache.dpturbo$setCachedEncodedTag(encoded2, 4, cache.dpturbo$getComponentVersion(), epoch2);
+        assertSame(encoded2, cache.dpturbo$getCachedEncodedTag(4, cache.dpturbo$getComponentVersion(), epoch2));
+        cache.dpturbo$invalidateEncodedTag();
+        assertNull(cache.dpturbo$getCachedEncodedTag(4, cache.dpturbo$getComponentVersion(), epoch2));
+    }
+
+    @Test
+    void moddedComponentsSkipCachingAndCustomDataMutationNeverReturnsStaleNbt() {
+        HolderLookup.Provider reg = LEVEL.registryAccess();
+
+        // 1. Plain & vanilla-component stacks are cacheable
+        ItemStack vanillaStack = new ItemStack(Items.DIAMOND_SWORD, 1);
+        assertTrue(EntityNbtFilterBridge.hasOnlyVanillaPatchComponents(vanillaStack));
+        CompoundTag cd = new CompoundTag();
+        cd.putInt("power", 10);
+        vanillaStack.set(DataComponents.CUSTOM_DATA, CustomData.of(cd));
+        vanillaStack.set(DataComponents.DAMAGE, 7);
+        assertTrue(EntityNbtFilterBridge.hasOnlyVanillaPatchComponents(vanillaStack),
+                "Vanilla custom_data + damage components must stay cacheable");
+
+        // CustomData mutation via set() + invalidateItemStackCache() produces updated NBT immediately
+        CompoundTag firstEnc = EntityNbtFilterBridge.encodeItemStackCached(vanillaStack, reg);
+        assertNotNull(firstEnc);
+        CompoundTag cd2 = new CompoundTag();
+        cd2.putInt("power", 99);
+        vanillaStack.set(DataComponents.CUSTOM_DATA, CustomData.of(cd2));
+        EntityNbtFilterBridge.invalidateItemStackCache(vanillaStack);
+        CompoundTag secondEnc = EntityNbtFilterBridge.encodeItemStackCached(vanillaStack, reg);
+        assertNotNull(secondEnc);
+        assertNotEquals(firstEnc, secondEnc, "CustomData mutation must never return stale cached NBT");
+        RegistryOps<Tag> vanillaOps = reg.createSerializationContext(NbtOps.INSTANCE);
+        assertEquals(ItemStack.CODEC.encodeStart(vanillaOps, vanillaStack).getOrThrow(), secondEnc);
+
+        // 2. Non-vanilla (modded / unregistered) DataComponentType fails closed -> skips caching!
+        net.minecraft.core.component.DataComponentType<String> moddedType =
+                net.minecraft.core.component.DataComponentType.<String>builder()
+                        .persistent(com.mojang.serialization.Codec.STRING)
+                        .build();
+        ItemStack moddedStack = new ItemStack(Items.IRON_SWORD, 1);
+        moddedStack.set(moddedType, "mutable_mod_state");
+        assertFalse(EntityNbtFilterBridge.hasOnlyVanillaPatchComponents(moddedStack),
+                "Stack with non-minecraft DataComponentType must fail closed (never cache)");
+
+        // Removing the modded component restores cacheability
+        moddedStack.remove(moddedType);
+        assertTrue(EntityNbtFilterBridge.hasOnlyVanillaPatchComponents(moddedStack));
     }
     //? }
 
@@ -603,5 +674,50 @@ class ItemStackCacheAndBlockEntityDirectTest {
         assertEquals(vanillaLoot.contains("Items"), directLootItems.contains("Items"));
         assertFalse(directLootItems.contains("Items"));
         assertEquals(0, lootChest.saveAdditionalCalls.get());
+    }
+
+    private static final class ModdedIronChestBlockEntity extends ChestBlockEntity {
+        final AtomicInteger saveAdditionalCalls = new AtomicInteger();
+
+        ModdedIronChestBlockEntity(BlockPos pos, BlockState state) {
+            super(pos, state);
+            setLevel(LEVEL);
+        }
+
+        //? if >=1.21.6 {
+        @Override
+        protected void saveAdditional(ValueOutput out) {
+            saveAdditionalCalls.incrementAndGet();
+            super.saveAdditional(out);
+            out.putString("CustomName", "IronChestOverride");
+        }
+        //? } else if >=1.20.5 {
+        //@Override
+        //protected void saveAdditional(CompoundTag tag, HolderLookup.Provider registries) {
+        //    saveAdditionalCalls.incrementAndGet();
+        //    super.saveAdditional(tag, registries);
+        //    tag.putString("CustomName", "IronChestOverride");
+        //}
+        //? } else {
+        //@Override
+        //protected void saveAdditional(CompoundTag tag) {
+        //    saveAdditionalCalls.incrementAndGet();
+        //    super.saveAdditional(tag);
+        //    tag.putString("CustomName", "IronChestOverride");
+        //}
+        //? }
+    }
+
+    @Test
+    void moddedBlockEntitySubclassFailsClosedToVanillaSaveAdditional() {
+        HolderLookup.Provider reg = LEVEL.registryAccess();
+        ModdedIronChestBlockEntity moddedChest = new ModdedIronChestBlockEntity(
+                new BlockPos(9, 64, 9), Blocks.CHEST.defaultBlockState());
+        moddedChest.saveAdditionalCalls.set(0);
+
+        CompoundTag res = EntityNbtFilterBridge.saveBlockEntityFilteredSingle(moddedChest, reg, "CustomName");
+        assertTrue(moddedChest.saveAdditionalCalls.get() > 0,
+                "Modded ChestBlockEntity subclass MUST fail closed to Vanilla saveAdditional");
+        assertTrue(res.contains("CustomName"), "Modded CustomName from saveAdditional must be preserved");
     }
 }

@@ -412,4 +412,105 @@ class FusedMacroSingleClassCompilerTest {
         assertFalse(invoker.tryExecute(null, null, new Object[]{null, 10}, null, st, world, null, 0, 0, 0, 0, 0, 0));
         assertEquals(49, world.getScore("#c39", "pts"), "Deopt must not mutate scores");
     }
+
+    private static FusedMacroPrologueSpec makeOversizedPhase1Spec(int nopCount) {
+        return new FusedMacroPrologueSpec() {
+            @Override public String interfaceInternalName() { return INVOKER_INTERNAL; }
+            @Override public String entryMethodName() { return "tryExecute"; }
+            @Override public String entryMethodDesc() { return INVOKER_DESC; }
+            @Override public ClassLoader frameClassLoader() { return TestFusedInvoker.class.getClassLoader(); }
+            @Override public int holeCount() { return 1; }
+            @Override public ValueType holeStorageType(int holeIndex) { return ValueType.INT; }
+            @Override public int execStateLocal() { return 5; }
+            @Override public int levelLocal() { return 6; }
+            @Override public int executorLocal() { return 7; }
+            @Override public int xLocal() { return 8; }
+            @Override public int yLocal() { return 10; }
+            @Override public int zLocal() { return 12; }
+            @Override public int yawLocal() { return 14; }
+            @Override public int pitchLocal() { return 15; }
+            @Override public int flagsLocal() { return 16; }
+            @Override public int firstFreeLocal() { return 17; }
+
+            @Override
+            public void emitFieldsAndCtor(ClassWriter cw, String genClass) {
+                MethodVisitor mv = cw.visitMethod(ACC_PUBLIC, "<init>", "()V", null, null);
+                mv.visitCode();
+                mv.visitVarInsn(ALOAD, 0);
+                mv.visitMethodInsn(INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+                mv.visitInsn(RETURN);
+                mv.visitMaxs(0, 0);
+                mv.visitEnd();
+            }
+
+            @Override
+            public boolean emitPhase1Body(
+                    MethodVisitor mv, String className, ConstEmitter consts,
+                    ValueType[] holeTypes, int[] holeLocals, int boxedArrayLocal,
+                    int firstScratchLocal, Label deoptLabel
+            ) {
+                for (int i = 0; i < nopCount; i++) {
+                    mv.visitInsn(NOP);
+                }
+                if (boxedArrayLocal >= 0) {
+                    mv.visitInsn(ICONST_1);
+                    mv.visitTypeInsn(ANEWARRAY, "java/lang/Object");
+                    mv.visitInsn(DUP);
+                    mv.visitInsn(ICONST_0);
+                    mv.visitInsn(ICONST_1);
+                    mv.visitMethodInsn(INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false);
+                    mv.visitInsn(AASTORE);
+                    mv.visitVarInsn(ASTORE, boxedArrayLocal);
+                } else {
+                    mv.visitInsn(ICONST_1);
+                    mv.visitVarInsn(ISTORE, holeLocals[0]);
+                }
+                return false;
+            }
+        };
+    }
+
+    @Test
+    void oversizedPhase1PrologueDeclinesCleanlyBelowC2HugeMethodLimit() {
+        ResourceId fnId = new ResourceId("test", "fused_phase1_oversized");
+        ScoreSlot acc = new ScoreSlot(new ScoreHolder.Named("#acc"), "pts", false);
+        IrOp addScore = new IrOp.WriteState(
+                new StateLoc.Score(acc),
+                Expr.add(new Expr.Load(new StateLoc.Score(acc), ValueType.INT),
+                        new Expr.MacroArg("__hole_0", ValueType.INT), ValueType.INT),
+                false, 1
+        );
+        IrFunction fn = new IrFunction(
+                fnId, FunctionKind.STRUCTURED_MACRO,
+                List.of(new MacroParamSchema("__hole_0", MacroParamSchema.MacroParamType.INT)),
+                new Region(List.of(addScore)),
+                ConstPool.EMPTY, "test/fused_phase1_oversized", List.of()
+        );
+        IrPack pack = IrPassPipeline.structuralOnly().run(
+                IrPack.builder().objectiveKind("pts", ObjectiveKind.DUMMY).addFunction(fn).build());
+        IrFunction optFn = pack.function(fnId);
+        EffectAnalyzer effects = new EffectAnalyzer(pack);
+        ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(pack, effects);
+        SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true);
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(MockRuntimeOps.abiSpec());
+
+        // 1. Just past MAX_FUSED_PHASE1_ENTRY_BYTES (7,800 B < C2 HugeMethodLimit 8,000 B) -> graceful null!
+        McfBytecodeCompiler.CompiledFusedArtifact overC2 = compiler.compileFusedMacro(
+                optFn, pack, lowerer, effects, liveness, NOOP_RESOLVER,
+                makeOversizedPhase1Spec(McfBytecodeCompiler.MAX_FUSED_PHASE1_ENTRY_BYTES + 200));
+        assertNull(overC2, "Phase-1 entry > MAX_FUSED_PHASE1_ENTRY_BYTES must decline cleanly (return null)");
+
+        // 2. Past 64 KB JVM MethodTooLargeException limit -> graceful null instead of crashing!
+        McfBytecodeCompiler.CompiledFusedArtifact over64k = compiler.compileFusedMacro(
+                optFn, pack, lowerer, effects, liveness, NOOP_RESOLVER,
+                makeOversizedPhase1Spec(66_000));
+        assertNull(over64k, "Phase-1 entry > 64 KB must catch MethodTooLargeException and return null");
+
+        // 3. Well within MAX_FUSED_PHASE1_ENTRY_BYTES -> still compiles cleanly!
+        McfBytecodeCompiler.CompiledFusedArtifact normal = compiler.compileFusedMacro(
+                optFn, pack, lowerer, effects, liveness, NOOP_RESOLVER,
+                makeOversizedPhase1Spec(200));
+        assertNotNull(normal);
+        assertTrue(normal.methodBytecodeSizes().get("tryExecute") <= McfBytecodeCompiler.MAX_FUSED_PHASE1_ENTRY_BYTES);
+    }
 }

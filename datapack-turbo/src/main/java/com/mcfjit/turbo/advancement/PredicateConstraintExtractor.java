@@ -6,12 +6,6 @@ import net.minecraft.advancements.criterion.EntityFlagsPredicate;
 import net.minecraft.advancements.criterion.EntityPredicate;
 import net.minecraft.advancements.criterion.EntitySubPredicate;
 import net.minecraft.advancements.criterion.EntityTypePredicate;
-//? if >=1.20.5 {
-import net.minecraft.advancements.criterion.GameTypePredicate;
-//? } else {
-//import net.minecraft.core.registries.BuiltInRegistries;
-//import net.minecraft.world.level.GameType;
-//? }
 import net.minecraft.advancements.criterion.ItemPredicate;
 import net.minecraft.advancements.criterion.LocationPredicate;
 import net.minecraft.advancements.criterion.MinMaxBounds;
@@ -24,7 +18,6 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.storage.loot.LootContext;
 import net.minecraft.world.level.storage.loot.predicates.ConditionReference;
@@ -116,20 +109,11 @@ public final class PredicateConstraintExtractor {
 
     /**
      * Extracts the required {@link Item} {@link HolderSet} from an {@link ItemPredicate}, handling
-     * MC 1.20.4's separate {@code items} and {@code tag} fields uniformly.
+     * MC 1.20.4's separate {@code items} and {@code tag} fields uniformly via {@link TurboPredicateCompat}.
      */
     @Nullable
     public static HolderSet<Item> extractItemHolderSet(@Nullable ItemPredicate pred) {
-        if (pred == null) return null;
-        if (pred.items().isPresent()) {
-            return pred.items().get();
-        }
-        //? if <1.20.5 {
-        //if (pred.tag().isPresent()) {
-        //    return BuiltInRegistries.ITEM.getOrCreateTag(pred.tag().get());
-        //}
-        //? }
-        return null;
+        return TurboPredicateCompat.extractItemHolderSet(pred);
     }
 
     /**
@@ -148,14 +132,10 @@ public final class PredicateConstraintExtractor {
                     && lc.predicate().isPresent()) {
                 Optional<BlockPredicate> bp = lc.predicate().get().block();
                 if (bp.isPresent()) {
-                    if (bp.get().blocks().isPresent()) {
-                        return bp.get().blocks().get();
+                    HolderSet<Block> blocks = TurboPredicateCompat.extractBlockHolderSet(bp.get());
+                    if (blocks != null) {
+                        return blocks;
                     }
-                    //? if <1.20.5 {
-                    //if (bp.get().tag().isPresent()) {
-                    //    return BuiltInRegistries.BLOCK.getOrCreateTag(bp.get().tag().get());
-                    //}
-                    //? }
                 }
             }
         }
@@ -187,11 +167,7 @@ public final class PredicateConstraintExtractor {
             List<net.minecraft.resources.Identifier> requiredDoneAdvancements,
             @Nullable GateSpec gateSpec,
             @Nullable ResourceKey<Level> requiredDimension,
-            //? if >=1.20.5 {
-            @Nullable HolderSet<Biome> requiredBiomes,
-            //? } else {
-            //@Nullable ResourceKey<Biome> requiredBiome,
-            //? }
+            @Nullable Object requiredBiomeConstraint,
             boolean requiresStructure,
             @Nullable FastRejectEnvelope fastReject
     ) {
@@ -214,11 +190,7 @@ public final class PredicateConstraintExtractor {
             @Nullable MinMaxBounds.Doubles xBounds,
             @Nullable MinMaxBounds.Doubles yBounds,
             @Nullable MinMaxBounds.Doubles zBounds,
-            //? if >=1.20.5 {
-            @Nullable GameTypePredicate gameType,
-            //? } else {
-            //@Nullable GameType gameType,
-            //? }
+            @Nullable Object gameTypeConstraint,
             boolean requiresVehicle,
             boolean requiresPassenger,
             @Nullable EntityFlagsPredicate flags
@@ -227,13 +199,10 @@ public final class PredicateConstraintExtractor {
             if (yBounds != null && !yBounds.matches(player.getY())) return false;
             if (xBounds != null && !xBounds.matches(player.getX())) return false;
             if (zBounds != null && !zBounds.matches(player.getZ())) return false;
-            //? if >=1.21.5 {
-            if (gameType != null && !gameType.matches(player.gameMode())) return false;
-            //? } else if >=1.20.5 {
-            //if (gameType != null && !gameType.matches(player.gameMode.getGameModeForPlayer())) return false;
-            //? } else {
-            //if (gameType != null && player.gameMode.getGameModeForPlayer() != gameType) return false;
-            //? }
+            if (gameTypeConstraint != null
+                    && !TurboPredicateCompat.matchesGameTypeConstraint(gameTypeConstraint, player)) {
+                return false;
+            }
             if (requiresVehicle && player.getVehicle() == null) return false;
             if (requiresPassenger && player.getPassengers().isEmpty()) return false;
             if (flags != null && !flags.matches(player)) return false;
@@ -252,30 +221,18 @@ public final class PredicateConstraintExtractor {
 
         List<net.minecraft.resources.Identifier> requiredAdvs = null;
         List<ConditionReference> refGates = null;
-        //? if >=1.20.5 {
-        List<ResourceKey<LootItemCondition>> refKeys = null;
-        //? } else {
-        //List<net.minecraft.resources.Identifier> refKeys = null;
-        //? }
+        List<Object> refKeys = null;
         ValueCheckCondition firstDetValueCheck = null;
         PredicateDeterminism.CanonicalValueCheckKey firstDetValueCheckKey = null;
 
         ResourceKey<Level> dimension = null;
-        //? if >=1.20.5 {
-        HolderSet<Biome> biomes = null;
-        //? } else {
-        //ResourceKey<Biome> biome = null;
-        //? }
+        Object biomeConstraint = null;
         boolean requiresStructure = false;
 
         MinMaxBounds.Doubles xBounds = null;
         MinMaxBounds.Doubles yBounds = null;
         MinMaxBounds.Doubles zBounds = null;
-        //? if >=1.20.5 {
-        GameTypePredicate gameType = null;
-        //? } else {
-        //GameType gameType = null;
-        //? }
+        Object gameTypeConstraint = null;
         boolean requiresVehicle = false;
         boolean requiresPassenger = false;
         EntityFlagsPredicate flags = null;
@@ -287,7 +244,7 @@ public final class PredicateConstraintExtractor {
                     refKeys = new ArrayList<>(4);
                 }
                 refGates.add(ref);
-                refKeys.add(ref.name());
+                refKeys.add(TurboPredicateCompat.conditionRefKey(ref));
             } else if (cond instanceof ValueCheckCondition vc && firstDetValueCheck == null) {
                 PredicateDeterminism.CanonicalValueCheckKey key = PredicateDeterminism.canonicalValueCheckKey(vc);
                 if (key != null) {
@@ -300,52 +257,30 @@ public final class PredicateConstraintExtractor {
                     dimension = lp.dimension().get();
                 }
                 if (BlockPos.ZERO.equals(lc.offset())) {
-                    //? if >=1.20.5 {
-                    if (biomes == null && lp.biomes().isPresent()) {
-                        biomes = lp.biomes().get();
+                    if (biomeConstraint == null) {
+                        biomeConstraint = TurboPredicateCompat.extractLocationBiomeConstraint(lp);
                     }
-                    if (lp.structures().isPresent()) {
+                    if (TurboPredicateCompat.hasLocationStructureConstraint(lp)) {
                         requiresStructure = true;
                     }
-                    //? } else {
-                    //if (biome == null && lp.biome().isPresent()) {
-                    //    biome = lp.biome().get();
-                    //}
-                    //if (lp.structure().isPresent()) {
-                    //    requiresStructure = true;
-                    //}
-                    //? }
                 }
             } else if (cond instanceof LootItemEntityPropertyCondition epc
                     && epc.entityTarget() == LootContext.EntityTarget.THIS
                     && epc.predicate().isPresent()) {
                 EntityPredicate ep = epc.predicate().get();
 
-                //? if >=1.20.5 {
-                Optional<LocationPredicate> locatedOpt = ep.location().located();
-                //? } else {
-                //Optional<LocationPredicate> locatedOpt = ep.location();
-                //? }
+                Optional<LocationPredicate> locatedOpt = TurboPredicateCompat.entityLocated(ep);
                 if (locatedOpt.isPresent()) {
                     LocationPredicate lp = locatedOpt.get();
                     if (dimension == null && lp.dimension().isPresent()) {
                         dimension = lp.dimension().get();
                     }
-                    //? if >=1.20.5 {
-                    if (biomes == null && lp.biomes().isPresent()) {
-                        biomes = lp.biomes().get();
+                    if (biomeConstraint == null) {
+                        biomeConstraint = TurboPredicateCompat.extractLocationBiomeConstraint(lp);
                     }
-                    if (lp.structures().isPresent()) {
+                    if (TurboPredicateCompat.hasLocationStructureConstraint(lp)) {
                         requiresStructure = true;
                     }
-                    //? } else {
-                    //if (biome == null && lp.biome().isPresent()) {
-                    //    biome = lp.biome().get();
-                    //}
-                    //if (lp.structure().isPresent()) {
-                    //    requiresStructure = true;
-                    //}
-                    //? }
                     if (lp.position().isPresent()) {
                         Object posPred = lp.position().get();
                         MinMaxBounds.Doubles px;
@@ -366,11 +301,7 @@ public final class PredicateConstraintExtractor {
                     }
                 }
 
-                //? if >=1.20.5 {
-                Optional<LocationPredicate> stepOpt = ep.location().steppingOn();
-                //? } else {
-                //Optional<LocationPredicate> stepOpt = ep.steppingOnLocation();
-                //? }
+                Optional<LocationPredicate> stepOpt = TurboPredicateCompat.entitySteppingOn(ep);
                 if (dimension == null && stepOpt.isPresent() && stepOpt.get().dimension().isPresent()) {
                     dimension = stepOpt.get().dimension().get();
                 }
@@ -387,15 +318,9 @@ public final class PredicateConstraintExtractor {
 
                 Optional<EntitySubPredicate> subOpt = ep.subPredicate();
                 if (subOpt.isPresent() && subOpt.get() instanceof PlayerPredicate pp) {
-                    //? if >=1.20.5 {
-                    if (gameType == null && !pp.gameType().equals(GameTypePredicate.ANY)) {
-                        gameType = pp.gameType();
+                    if (gameTypeConstraint == null) {
+                        gameTypeConstraint = TurboPredicateCompat.extractPlayerGameTypeConstraint(pp);
                     }
-                    //? } else {
-                    //if (gameType == null && pp.gameType().isPresent()) {
-                    //    gameType = pp.gameType().get();
-                    //}
-                    //? }
                     Map<net.minecraft.resources.Identifier, ?> advs = pp.advancements();
                     if (!advs.isEmpty()) {
                         for (Map.Entry<net.minecraft.resources.Identifier, ?> entry : advs.entrySet()) {
@@ -420,19 +345,15 @@ public final class PredicateConstraintExtractor {
 
         FastRejectEnvelope envelope = null;
         if (xBounds != null || yBounds != null || zBounds != null
-                || gameType != null || requiresVehicle || requiresPassenger || flags != null) {
-            envelope = new FastRejectEnvelope(xBounds, yBounds, zBounds, gameType, requiresVehicle, requiresPassenger, flags);
+                || gameTypeConstraint != null || requiresVehicle || requiresPassenger || flags != null) {
+            envelope = new FastRejectEnvelope(xBounds, yBounds, zBounds, gameTypeConstraint, requiresVehicle, requiresPassenger, flags);
         }
 
         return new PlayerPredicateProfile(
                 requiredAdvs == null ? List.of() : List.copyOf(requiredAdvs),
                 gateSpec,
                 dimension,
-                //? if >=1.20.5 {
-                biomes,
-                //? } else {
-                //biome,
-                //? }
+                biomeConstraint,
                 requiresStructure,
                 envelope
         );

@@ -13,9 +13,10 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
 /**
- * Intrinsic per-{@link ItemStack} transient NBT encoding cache (MC &gt;=1.20.5, zero global map).
- * Validated by exact {@code (count, componentVersion, registryOpsIdentity)} triple and reclaimed
- * automatically when the {@link ItemStack} is garbage-collected.
+ * Intrinsic per-{@link ItemStack} transient NBT encoding cache (MC &gt;=1.20.5, zero global map,
+ * zero strong {@code RegistryOps}/{@code HolderLookup.Provider} pinning). Validated by exact
+ * {@code (count, componentVersion, regEpoch)} triple and reclaimed automatically when the
+ * {@link ItemStack} is garbage-collected.
  */
 @Mixin(ItemStack.class)
 public abstract class MixinItemStack implements EncodedItemStackCache {
@@ -35,8 +36,7 @@ public abstract class MixinItemStack implements EncodedItemStackCache {
     private transient int dpturbo$cachedCompVer;
 
     @Unique
-    @Nullable
-    private transient Object dpturbo$cachedRegAccess;
+    private transient int dpturbo$cachedRegEpoch;
 
     @Override
     public boolean dpturbo$isComponentVersioned() {
@@ -53,23 +53,30 @@ public abstract class MixinItemStack implements EncodedItemStackCache {
 
     @Override
     @Nullable
-    public CompoundTag dpturbo$getCachedEncodedTag(int count, int compVer, Object opsKey) {
+    public CompoundTag dpturbo$getCachedEncodedTag(int count, int compVer, int regEpoch) {
         CompoundTag tag = this.dpturbo$cachedTag;
         if (tag != null
+                && regEpoch != 0
                 && this.dpturbo$cachedCount == count
                 && this.dpturbo$cachedCompVer == compVer
-                && this.dpturbo$cachedRegAccess == opsKey) {
+                && this.dpturbo$cachedRegEpoch == regEpoch) {
             return tag;
         }
         return null;
     }
 
     @Override
-    public void dpturbo$setCachedEncodedTag(CompoundTag tag, int count, int compVer, Object opsKey) {
+    public void dpturbo$setCachedEncodedTag(CompoundTag tag, int count, int compVer, int regEpoch) {
         this.dpturbo$cachedCount = count;
         this.dpturbo$cachedCompVer = compVer;
-        this.dpturbo$cachedRegAccess = opsKey;
+        this.dpturbo$cachedRegEpoch = regEpoch;
         this.dpturbo$cachedTag = tag;
+    }
+
+    @Override
+    public void dpturbo$invalidateEncodedTag() {
+        this.dpturbo$cachedTag = null;
+        this.dpturbo$cachedRegEpoch = 0;
     }
 }
 //? } else {

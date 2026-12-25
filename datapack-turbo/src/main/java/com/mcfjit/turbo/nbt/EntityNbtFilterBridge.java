@@ -9,23 +9,15 @@ import net.minecraft.advancements.criterion.NbtPredicate;
 import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.UUIDUtil;
-import net.minecraft.core.registries.BuiltInRegistries;
-//? if >=1.20.5 {
-import com.mcfjit.turbo.mixin.AccessorCustomDataTag;
+//? if >=1.21.6 {
+import com.mcfjit.turbo.mixin.AccessorEntityCustomData;
 import com.mcfjit.turbo.mixin.InvokerBaseContainerBlockEntity;
 import com.mojang.serialization.DataResult;
 import net.minecraft.core.NonNullList;
-import net.minecraft.core.component.DataComponents;
-import net.minecraft.core.registries.Registries;
-import net.minecraft.resources.ResourceKey;
-import net.minecraft.world.item.component.CustomData;
-import net.minecraft.world.level.storage.loot.LootTable;
-//? }
-//? if >=1.21.6 {
-import com.mcfjit.turbo.mixin.AccessorEntityCustomData;
 import net.minecraft.world.ItemStackWithSlot;
 import net.minecraft.world.entity.EntityEquipment;
 import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.level.storage.TagValueInput;
 import net.minecraft.world.level.storage.ValueInput;
 import net.minecraft.world.level.storage.ValueInputContextHelper;
@@ -99,12 +91,14 @@ import java.lang.ref.SoftReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 
 /**
@@ -136,19 +130,45 @@ public final class EntityNbtFilterBridge {
 
     private static final Object EMPTY_PREDICATE_KEYS = new Object();
 
+    private static final AtomicInteger REGISTRY_OPS_EPOCH = new AtomicInteger(1);
+
+    private static int nextRegEpoch() {
+        int e = REGISTRY_OPS_EPOCH.incrementAndGet();
+        return e == 0 ? REGISTRY_OPS_EPOCH.incrementAndGet() : e;
+    }
+
     //? if >=1.21.6 {
-    private record CachedRegistryOps(
+    record CachedRegistryOps(
             HolderLookup.Provider provider,
             RegistryOps<Tag> ops,
+            int epoch,
             ValueInputContextHelper inputContext
     ) {}
     //? } else {
-    //private record CachedRegistryOps(HolderLookup.Provider provider, RegistryOps<Tag> ops) {}
+    //record CachedRegistryOps(HolderLookup.Provider provider, RegistryOps<Tag> ops, int epoch) {}
     //? }
 
     private static volatile @Nullable CachedRegistryOps lastRegistryOps;
     private static final Map<HolderLookup.Provider, SoftReference<CachedRegistryOps>> REGISTRY_OPS_CACHE =
             new WeakHashMap<>();
+
+    private static final Set<Class<?>> TEST_TRUSTED_VANILLA_CLASSES =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
+
+    static boolean isVanillaMinecraftClass(Class<?> type) {
+        return type.getName().startsWith("net.minecraft.")
+                || (!TEST_TRUSTED_VANILLA_CLASSES.isEmpty() && TEST_TRUSTED_VANILLA_CLASSES.contains(type));
+    }
+
+    /**
+     * Package-private test-only opt-in allowing explicit JUnit spy subclasses (which extend vanilla
+     * entities/BlockEntities from {@code com.mcfjit.turbo.nbt.*}) to exercise direct fast paths
+     * while production strictly rejects all non-{@code net.minecraft.*} subclasses.
+     */
+    static void registerTestTrustedVanillaClass(Class<?> type) {
+        TEST_TRUSTED_VANILLA_CLASSES.add(type);
+        USES_VANILLA_LOAD.remove(type);
+    }
 
     //? if >=1.21.6 {
     private static final @Nullable MethodHandle TAG_VALUE_OUTPUT_CTOR = resolveTagValueOutputCtor();
@@ -179,7 +199,7 @@ public final class EntityNbtFilterBridge {
     private static final ClassValue<Boolean> USES_VANILLA_LOAD = new ClassValue<>() {
         @Override
         protected Boolean computeValue(Class<?> type) {
-            if (LOAD_METHOD_NAME == null) {
+            if (!isVanillaMinecraftClass(type) || LOAD_METHOD_NAME == null) {
                 return Boolean.FALSE;
             }
             try {
@@ -216,12 +236,13 @@ public final class EntityNbtFilterBridge {
         TurboStats.resetNbt();
     }
 
-    /** Clears cached {@link RegistryOps} strong/weak references on reload or server stop. */
+    /** Clears cached {@link RegistryOps} strong/weak references and bumps the monotonic epoch on reload or server stop. */
     public static void clearCaches() {
         lastRegistryOps = null;
         synchronized (REGISTRY_OPS_CACHE) {
             REGISTRY_OPS_CACHE.clear();
         }
+        nextRegEpoch();
     }
 
     // =========================================================================
@@ -229,14 +250,14 @@ public final class EntityNbtFilterBridge {
     // =========================================================================
 
     /**
-     * Returns a cached {@link RegistryOps}{@code <Tag>} for {@code registries}, eliminating
-     * per-call {@code HolderLookupAdapter} and {@code ConcurrentHashMap} allocations.
+     * Returns a cached {@link RegistryOps}{@code <Tag>} + monotonic epoch for {@code registries},
+     * eliminating per-call {@code HolderLookupAdapter} and {@code ConcurrentHashMap} allocations.
      * <p>
      * Uses a lock-free volatile last-entry identity check on the common single-server hot path
      * and falls back to a {@link SoftReference}-valued {@link WeakHashMap} (identity-verified)
      * so coexisting servers share zero contention while stopped servers are cleanly reclaimed by GC.
      */
-    private static CachedRegistryOps getOrCreateCachedOps(HolderLookup.Provider registries) {
+    static CachedRegistryOps getOrCreateCachedOps(HolderLookup.Provider registries) {
         CachedRegistryOps cached = lastRegistryOps;
         if (cached != null && cached.provider == registries) {
             return cached;
@@ -248,16 +269,13 @@ public final class EntityNbtFilterBridge {
                 lastRegistryOps = entry;
                 return entry;
             }
+            RegistryOps<Tag> created = TurboItemNbtCompat.createRegistryOps(registries);
+            int epoch = nextRegEpoch();
             //? if >=1.21.6 {
-            RegistryOps<Tag> created = registries.createSerializationContext(NbtOps.INSTANCE);
             ValueInputContextHelper inputCtx = new ValueInputContextHelper(registries, NbtOps.INSTANCE);
-            CachedRegistryOps newEntry = new CachedRegistryOps(registries, created, inputCtx);
-            //? } else if >=1.20.5 {
-            //RegistryOps<Tag> created = registries.createSerializationContext(NbtOps.INSTANCE);
-            //CachedRegistryOps newEntry = new CachedRegistryOps(registries, created);
+            CachedRegistryOps newEntry = new CachedRegistryOps(registries, created, epoch, inputCtx);
             //? } else {
-            //RegistryOps<Tag> created = RegistryOps.create(NbtOps.INSTANCE, registries);
-            //CachedRegistryOps newEntry = new CachedRegistryOps(registries, created);
+            //CachedRegistryOps newEntry = new CachedRegistryOps(registries, created, epoch);
             //? }
             REGISTRY_OPS_CACHE.put(registries, new SoftReference<>(newEntry));
             lastRegistryOps = newEntry;
@@ -267,6 +285,14 @@ public final class EntityNbtFilterBridge {
 
     public static RegistryOps<Tag> getOrCreateRegistryOps(HolderLookup.Provider registries) {
         return getOrCreateCachedOps(registries).ops;
+    }
+
+    /**
+     * Returns the monotonic cache epoch associated with {@code registries} (bumped on every
+     * {@link #clearCaches()} / {@code /reload} and distinct per {@link HolderLookup.Provider}).
+     */
+    public static int getOrCreateRegistryOpsEpoch(HolderLookup.Provider registries) {
+        return getOrCreateCachedOps(registries).epoch;
     }
 
     //? if >=1.21.6 {
@@ -726,48 +752,33 @@ public final class EntityNbtFilterBridge {
         }
     }
 
-    //? if >=1.20.5 {
     /**
-     * Encodes a non-empty {@link ItemStack} using its intrinsic per-stack transient cache
-     * ({@link EncodedItemStackCache} + {@link VersionedComponentMap}, zero external map).
-     * <p>
-     * Cache validation checks {@code (count, componentVersion, registryOpsIdentity)}; returns
-     * a fresh {@link CompoundTag#copy()} on every hit so callers can safely mutate or add
-     * {@code "Slot"} tags without corrupting the cached entry. Never caches on
-     * {@link ItemStack#EMPTY}.
+     * Encodes a non-empty {@link ItemStack} via {@link TurboItemNbtCompat#encodeItemStackCached}
+     * (intrinsic per-stack epoch-validated cache on MC &gt;=1.20.5; {@code ItemStack.save} on 1.20.4).
      */
     @Nullable
     public static CompoundTag encodeItemStackCached(
             @Nullable ItemStack stack,
             @Nullable HolderLookup.Provider registries
     ) {
-        if (stack == null || stack.isEmpty() || stack == ItemStack.EMPTY || registries == null) {
-            return null;
-        }
-        RegistryOps<Tag> ops = getOrCreateRegistryOps(registries);
-        int count = stack.getCount();
-        EncodedItemStackCache cache = (((Object) stack) instanceof EncodedItemStackCache c
-                && c.dpturbo$isComponentVersioned()) ? c : null;
-        int compVer = 0;
-        if (cache != null) {
-            compVer = cache.dpturbo$getComponentVersion();
-            CompoundTag cached = cache.dpturbo$getCachedEncodedTag(count, compVer, ops);
-            if (cached != null) {
-                return cached.copy();
-            }
-        }
-        DataResult<Tag> encoded = ItemStack.CODEC.encodeStart(ops, stack);
-        Tag raw = encoded.result().orElse(null);
-        if (!(raw instanceof CompoundTag encodedCmp)) {
-            return null;
-        }
-        if (cache != null) {
-            cache.dpturbo$setCachedEncodedTag(encodedCmp, count, compVer, ops);
-            return encodedCmp.copy();
-        }
-        return encodedCmp;
+        return TurboItemNbtCompat.encodeItemStackCached(stack, registries);
     }
-    //? }
+
+    /**
+     * Explicitly invalidates any cached NBT encoding on {@code stack} and bumps its component map
+     * version counter (guarding any direct {@code CustomData} or component mutations).
+     */
+    public static void invalidateItemStackCache(@Nullable ItemStack stack) {
+        TurboItemNbtCompat.invalidateItemStackCache(stack);
+    }
+
+    /**
+     * Returns {@code true} iff {@code stack}'s serialized {@code DataComponentPatch} contains
+     * strictly Vanilla {@code minecraft:*} component types (always {@code false} on MC 1.20.4).
+     */
+    public static boolean hasOnlyVanillaPatchComponents(@Nullable ItemStack stack) {
+        return TurboItemNbtCompat.hasOnlyVanillaPatchComponents(stack);
+    }
 
     //? if >=1.21.6 {
     @Nullable
@@ -839,30 +850,7 @@ public final class EntityNbtFilterBridge {
         if (entity instanceof Player player) {
             Inventory inv = player.getInventory();
             if (inv != null) {
-                //? if >=1.21.6 {
-                ItemStack selected = inv.getSelectedItem();
-                if (!selected.isEmpty()) {
-                    CompoundTag encoded = encodeItemStackCached(selected, entity.registryAccess());
-                    if (encoded != null) {
-                        out.put(SELECTED_ITEM_KEY, encoded);
-                    }
-                }
-                //? } else if >=1.20.5 {
-                //ItemStack selected = inv.getSelected();
-                //if (!selected.isEmpty()) {
-                //    CompoundTag encoded = encodeItemStackCached(selected, entity.registryAccess());
-                //    if (encoded != null) {
-                //        out.put(SELECTED_ITEM_KEY, encoded);
-                //    } else {
-                //        out.put(SELECTED_ITEM_KEY, selected.save(entity.registryAccess()));
-                //    }
-                //}
-                //? } else {
-                //ItemStack selected = inv.getSelected();
-                //if (!selected.isEmpty()) {
-                //    out.put(SELECTED_ITEM_KEY, selected.save(new CompoundTag()));
-                //}
-                //? }
+                TurboItemNbtCompat.writeSelectedItem(inv, entity, out, SELECTED_ITEM_KEY);
             }
         }
     }
@@ -993,30 +981,6 @@ public final class EntityNbtFilterBridge {
     }
 
     /**
-     * Zero-allocation direct key match with 100% parity to {@link NbtUtils#compareNbt(Tag, Tag, boolean)}.
-     *
-     * @return {@code 1} if matched, {@code 0} if definitively not matched, or {@code -1} if this key
-     *         cannot be handled by the direct fast path and must fall back to filtered serialization.
-     */
-    //? if >=1.20.5 {
-    /**
-     * Strictly read-only access to {@link CustomData}'s backing {@link CompoundTag} without
-     * paying a deep-copy. Callers MUST NEVER mutate the returned tag or leak mutable children
-     * without calling {@code .copy()}.
-     */
-    @Nullable
-    public static CompoundTag readCustomDataReadOnly(@Nullable CustomData customData) {
-        if (customData == null || customData.isEmpty()) {
-            return null;
-        }
-        if (((Object) customData) instanceof AccessorCustomDataTag acc) {
-            return acc.dpturbo$getTag();
-        }
-        return customData.copyTag();
-    }
-    //? }
-
-    /**
      * Strictly read-only access to an entity's {@code data} compound ({@link Entity#customData} on
      * MC &gt;=1.21.6, {@link Marker#data} on MC &lt;1.21.6) without running {@code saveWithoutId} or
      * deep-copying {@link CompoundTag}. Returns {@code null} if the entity has no {@code data} tag
@@ -1026,7 +990,7 @@ public final class EntityNbtFilterBridge {
     public static CompoundTag readEntityCustomDataReadOnly(Entity entity) {
         //? if >=1.21.6 {
         if (((Object) entity) instanceof AccessorEntityCustomData acc) {
-            return readCustomDataReadOnly(acc.dpturbo$getCustomData());
+            return TurboItemNbtCompat.readCustomDataReadOnly(acc.dpturbo$getCustomData());
         }
         return null;
         //? } else {
@@ -1052,9 +1016,12 @@ public final class EntityNbtFilterBridge {
     /**
      * Direct in-place write to an entity's {@code data} compound ({@link Entity#customData} on
      * MC &gt;=1.21.6, {@link Marker#data} on MC &lt;1.21.6), bypassing {@code saveWithoutId} and
-     * {@code Entity.load} completely.
+     * {@code Entity.load} completely for verified Vanilla entity classes.
      */
     public static boolean writeEntityCustomDataDirect(Entity entity, @Nullable CompoundTag newTag) {
+        if (!usesVanillaLoad(entity)) {
+            return false;
+        }
         //? if >=1.21.6 {
         if (((Object) entity) instanceof AccessorEntityCustomData acc) {
             acc.dpturbo$setCustomData((newTag == null || newTag.isEmpty()) ? CustomData.EMPTY : CustomData.of(newTag));
@@ -1087,16 +1054,7 @@ public final class EntityNbtFilterBridge {
      * Vanilla's {@link LockCode#addToTag} omission rule for the active MC version.
      */
     public static boolean isLockAbsent(@Nullable LockCode lock) {
-        if (lock == null) {
-            return false;
-        }
-        //? if >=1.21.2 {
-        return lock == LockCode.NO_LOCK;
-        //? } else if >=1.20.5 {
-        //return lock == LockCode.NO_LOCK || lock.key().isEmpty();
-        //? } else {
-        //return lock == LockCode.NO_LOCK;
-        //? }
+        return lock != null && TurboItemNbtCompat.isLockAbsent(lock);
     }
 
     /**
@@ -1169,10 +1127,8 @@ public final class EntityNbtFilterBridge {
             be.saveWithFullMetadata(delegate);
         }
         return delegate.buildResult();
-        //? } else if >=1.20.5 {
-        //return be.saveWithFullMetadata(registries);
         //? } else {
-        //return be.saveWithFullMetadata();
+        //return TurboItemNbtCompat.saveBlockEntityFullMetadataFallback(be, registries);
         //? }
     }
 
@@ -1201,10 +1157,8 @@ public final class EntityNbtFilterBridge {
         FilteringValueOutput filtered = FilteringValueOutput.forKeys(delegate, wantedKeys);
         be.saveWithFullMetadata(filtered);
         return delegate.buildResult();
-        //? } else if >=1.20.5 {
-        //return be.saveWithFullMetadata(registries);
         //? } else {
-        //return be.saveWithFullMetadata();
+        //return TurboItemNbtCompat.saveBlockEntityFullMetadataFallback(be, registries);
         //? }
     }
 
@@ -1214,27 +1168,16 @@ public final class EntityNbtFilterBridge {
             @Nullable HolderLookup.Provider registries,
             String singleKey
     ) {
+        if (!isVanillaMinecraftClass(be.getClass())) {
+            return null;
+        }
         if (LockCode.TAG_LOCK.equals(singleKey) && be instanceof BaseContainerBlockEntity bcb) {
             LockCode lock = getContainerLockKey(bcb);
             if (lock != null) {
                 if (isLockAbsent(lock)) {
                     return new CompoundTag();
                 }
-                //? if >=1.21.2 {
-                if (registries != null) {
-                    DataResult<Tag> encoded = LockCode.CODEC.encodeStart(getOrCreateRegistryOps(registries), lock);
-                    Tag raw = encoded.result().orElse(null);
-                    if (raw != null) {
-                        CompoundTag out = new CompoundTag();
-                        out.put(LockCode.TAG_LOCK, raw);
-                        return out;
-                    }
-                }
-                //? } else {
-                //CompoundTag out = new CompoundTag();
-                //lock.addToTag(out);
-                //return out;
-                //? }
+                return TurboItemNbtCompat.encodeBlockEntityLock(lock, registries);
             }
             return null;
         }
@@ -1245,16 +1188,10 @@ public final class EntityNbtFilterBridge {
             return null;
         }
         if ("LootTable".equals(singleKey) && be instanceof RandomizableContainer rc) {
-            var loot = rc.getLootTable();
+            String lootId = TurboItemNbtCompat.getContainerLootTableId(rc);
             CompoundTag out = new CompoundTag();
-            if (loot != null) {
-                //? if >=1.21.11 {
-                out.putString("LootTable", loot.identifier().toString());
-                //? } else if >=1.20.5 {
-                //out.putString("LootTable", loot.location().toString());
-                //? } else {
-                //out.putString("LootTable", loot.toString());
-                //? }
+            if (lootId != null) {
+                out.putString("LootTable", lootId);
             }
             return out;
         }
@@ -1370,17 +1307,18 @@ public final class EntityNbtFilterBridge {
      * 100% of unknown/modded entity fields.
      */
     public static CompoundTag saveEntityExcluding(Entity entity, int excludedMask) {
+        int effectiveMask = (excludedMask != 0 && usesVanillaLoad(entity)) ? excludedMask : 0;
         //? if >=1.21.6 {
         TagValueOutput delegate = createTagValueOutput(entity.registryAccess());
-        if (excludedMask != 0) {
-            entity.saveWithoutId(ExcludingValueOutput.of(delegate, excludedMask));
+        if (effectiveMask != 0) {
+            entity.saveWithoutId(ExcludingValueOutput.of(delegate, effectiveMask));
         } else {
             entity.saveWithoutId(delegate);
         }
         return delegate.buildResult();
         //? } else {
-        //if (excludedMask != 0) {
-        //    ExcludingCompoundTag ex = ExcludingCompoundTag.of(excludedMask);
+        //if (effectiveMask != 0) {
+        //    ExcludingCompoundTag ex = ExcludingCompoundTag.of(effectiveMask);
         //    entity.saveWithoutId(ex);
         //    return ex.toPlainCompoundTag();
         //}
@@ -1394,15 +1332,16 @@ public final class EntityNbtFilterBridge {
      * load-side Mixin guards) and preserving {@code entity}'s UUID identically to Vanilla.
      */
     public static void loadEntityExcluding(Entity entity, CompoundTag tag, int excludedMask) {
+        int effectiveMask = (excludedMask != 0 && usesVanillaLoad(entity)) ? excludedMask : 0;
         UUID savedUuid = entity.getUUID();
         //? if >=1.21.6 {
         ValueInput base = createTagValueInput(entity.registryAccess(), tag);
-        ValueInput input = excludedMask != 0
-                ? PatchingValueInput.of(base, getOrCreateValueInputContext(entity.registryAccess()), excludedMask)
+        ValueInput input = effectiveMask != 0
+                ? PatchingValueInput.of(base, getOrCreateValueInputContext(entity.registryAccess()), effectiveMask)
                 : base;
         entity.load(input);
         //? } else {
-        //CompoundTag input = excludedMask != 0 ? PatchingCompoundTag.of(tag, excludedMask) : tag;
+        //CompoundTag input = effectiveMask != 0 ? PatchingCompoundTag.of(tag, effectiveMask) : tag;
         //entity.load(input);
         //? }
         entity.setUUID(savedUuid);
@@ -1464,88 +1403,17 @@ public final class EntityNbtFilterBridge {
     }
 
     /**
-     * Direct {@code Mob.DeathLootTable} write/remove without {@code saveWithoutId} or {@code Entity.load}.
+     * Direct {@code Mob.DeathLootTable} write/remove without {@code saveWithoutId} or {@code Entity.load}
+     * for verified Vanilla {@link Mob} classes.
      *
      * @param newId {@code null} to remove {@code DeathLootTable}, or a loot table identifier string to set
      * @return {@code 1} if changed, {@code 0} if already equal / already absent, or {@code -1} to fall back
      */
     public static int writeEntityDeathLootTable(Entity entity, @Nullable String newId) {
-        if (!(entity instanceof Mob) || !(((Object) entity) instanceof AccessorMob acc)) {
+        if (!(entity instanceof Mob) || !usesVanillaLoad(entity) || !(((Object) entity) instanceof AccessorMob acc)) {
             return -1;
         }
-        //? if >=1.21.2 {
-        Optional<ResourceKey<LootTable>> cur = acc.dpturbo$getLootTable();
-        if (cur == null) {
-            cur = Optional.empty();
-        }
-        if (newId == null) {
-            if (cur.isEmpty()) {
-                return 0;
-            }
-            acc.dpturbo$setLootTable(Optional.empty());
-            return 1;
-        }
-        if (newId.isEmpty()) {
-            return -1;
-        }
-        net.minecraft.resources.Identifier id = net.minecraft.resources.Identifier.tryParse(newId);
-        if (id == null) {
-            return -1;
-        }
-        ResourceKey<LootTable> target = ResourceKey.create(Registries.LOOT_TABLE, id);
-        //? if >=1.21.11 {
-        if (cur.isPresent() && cur.get().equals(target) && cur.get().identifier().toString().equals(newId)) {
-        //? } else {
-        //if (cur.isPresent() && cur.get().equals(target) && cur.get().location().toString().equals(newId)) {
-        //? }
-            return 0;
-        }
-        acc.dpturbo$setLootTable(Optional.of(target));
-        return 1;
-        //? } else if >=1.20.5 {
-        //ResourceKey<LootTable> cur = acc.dpturbo$getLootTable();
-        //if (newId == null) {
-        //    if (cur == null) {
-        //        return 0;
-        //    }
-        //    acc.dpturbo$setLootTable(null);
-        //    return 1;
-        //}
-        //if (newId.isEmpty()) {
-        //    return -1;
-        //}
-        //net.minecraft.resources.Identifier id = net.minecraft.resources.Identifier.tryParse(newId);
-        //if (id == null) {
-        //    return -1;
-        //}
-        //ResourceKey<LootTable> target = ResourceKey.create(Registries.LOOT_TABLE, id);
-        //if (target.equals(cur) && cur.location().toString().equals(newId)) {
-        //    return 0;
-        //}
-        //acc.dpturbo$setLootTable(target);
-        //return 1;
-        //? } else {
-        //net.minecraft.resources.Identifier cur = acc.dpturbo$getLootTable();
-        //if (newId == null) {
-        //    if (cur == null) {
-        //        return 0;
-        //    }
-        //    acc.dpturbo$setLootTable(null);
-        //    return 1;
-        //}
-        //if (newId.isEmpty()) {
-        //    return -1;
-        //}
-        //net.minecraft.resources.Identifier target = net.minecraft.resources.Identifier.tryParse(newId);
-        //if (target == null) {
-        //    return -1;
-        //}
-        //if (target.equals(cur) && cur.toString().equals(newId)) {
-        //    return 0;
-        //}
-        //acc.dpturbo$setLootTable(target);
-        //return 1;
-        //? }
+        return TurboItemNbtCompat.writeMobDeathLootTable(acc, newId);
     }
 
     /**
@@ -1612,7 +1480,7 @@ public final class EntityNbtFilterBridge {
                 && !"LootTableSeed".equals(modifiedTopKey)
                 && !"components".equals(modifiedTopKey)
                 && ((Object) be) instanceof InvokerBaseContainerBlockEntity
-                && be.getClass().getName().startsWith("net.minecraft.")
+                && isVanillaMinecraftClass(be.getClass())
                 && (!(be instanceof RandomizableContainer rc) || rc.getLootTable() == null)
                 && filterEnabled;
         if (precheckNoOp && modifiedTopKey != null && filterEnabled) {
@@ -1679,22 +1547,12 @@ public final class EntityNbtFilterBridge {
         BlockState bs = level.getBlockState(pos);
         level.sendBlockUpdated(be.getBlockPos(), bs, bs, 3);
         return true;
-        //? } else if >=1.20.5 {
-        //CompoundTag full = be.saveWithFullMetadata(level.registryAccess());
-        //if (!mutator.test(full)) {
-        //    return false;
-        //}
-        //be.loadWithComponents(full, level.registryAccess());
-        //be.setChanged();
-        //BlockState bs = level.getBlockState(pos);
-        //level.sendBlockUpdated(be.getBlockPos(), bs, bs, 3);
-        //return true;
         //? } else {
-        //CompoundTag full = be.saveWithFullMetadata();
+        //CompoundTag full = TurboItemNbtCompat.saveBlockEntityFullMetadataFallback(be, level.registryAccess());
         //if (!mutator.test(full)) {
         //    return false;
         //}
-        //be.load(full);
+        //TurboItemNbtCompat.loadBlockEntityFullMetadataFallback(be, full, level.registryAccess());
         //be.setChanged();
         //BlockState bs = level.getBlockState(pos);
         //level.sendBlockUpdated(be.getBlockPos(), bs, bs, 3);
@@ -1702,74 +1560,12 @@ public final class EntityNbtFilterBridge {
         //? }
     }
 
-    //? if >=1.20.5 {
-    private static int matchItemStackDirect(ItemStack stack, @Nullable Tag expectedTag) {
-        if (expectedTag == null) {
-            return -1;
-        }
-        if (stack == null || stack.isEmpty()) {
-            return 0;
-        }
-        if (expectedTag.getClass() != CompoundTag.class) {
-            return 0;
-        }
-        CompoundTag expected = (CompoundTag) expectedTag;
-        if (expected.isEmpty()) {
-            return 1;
-        }
-        //? if >=1.21.5 {
-        Set<String> keys = expected.keySet();
-        //? } else {
-        //Set<String> keys = expected.getAllKeys();
-        //? }
-        for (String k : keys) {
-            Tag expVal = expected.get(k);
-            if ("id".equals(k)) {
-                if (!(expVal instanceof StringTag st)) {
-                    return 0;
-                }
-                //? if >=1.21.5 {
-                String expId = st.value();
-                //? } else {
-                //String expId = st.getAsString();
-                //? }
-                String actualId = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
-                if (!actualId.equals(expId)) {
-                    return 0;
-                }
-            } else if ("count".equals(k)) {
-                if (!matchIntTag(expVal, stack.getCount())) {
-                    return 0;
-                }
-            } else if ("components".equals(k)) {
-                if (!(expVal instanceof CompoundTag expComps) || expComps.isEmpty()) {
-                    return -1;
-                }
-                //? if >=1.21.5 {
-                Set<String> compKeys = expComps.keySet();
-                //? } else {
-                //Set<String> compKeys = expComps.getAllKeys();
-                //? }
-                if (compKeys.size() != 1 || !compKeys.contains("minecraft:custom_data")) {
-                    return -1;
-                }
-                Tag expCd = expComps.get("minecraft:custom_data");
-                Optional<? extends CustomData> patchOpt = stack.getComponentsPatch().get(DataComponents.CUSTOM_DATA);
-                if (patchOpt == null || patchOpt.isEmpty()) {
-                    return 0;
-                }
-                CompoundTag actualCd = readCustomDataReadOnly(patchOpt.get());
-                if (actualCd == null || !NbtUtils.compareNbt(expCd, actualCd, true)) {
-                    return 0;
-                }
-            } else {
-                return -1;
-            }
-        }
-        return 1;
-    }
-    //? }
-
+    /**
+     * Zero-allocation direct key match with 100% parity to {@link NbtUtils#compareNbt(Tag, Tag, boolean)}.
+     *
+     * @return {@code 1} if matched, {@code 0} if definitively not matched, or {@code -1} if this key
+     *         cannot be handled by the direct fast path and must fall back to filtered serialization.
+     */
     private static int tryMatchDirectKey(Entity entity, String key, @Nullable Tag expectedTag) {
         if (expectedTag == null) {
             return -1;
@@ -1799,12 +1595,11 @@ public final class EntityNbtFilterBridge {
                 }
                 yield matchIntTag(expectedTag, gt.getId()) ? 1 : 0;
             }
-            //? if >=1.20.5 {
             case "Item" -> {
                 if (!(entity instanceof ItemEntity ie)) {
                     yield -1;
                 }
-                yield matchItemStackDirect(ie.getItem(), expectedTag);
+                yield TurboItemNbtCompat.matchItemStackDirect(ie.getItem(), expectedTag);
             }
             case "SelectedItem" -> {
                 if (!(entity instanceof Player player)) {
@@ -1814,14 +1609,8 @@ public final class EntityNbtFilterBridge {
                 if (inv == null) {
                     yield -1;
                 }
-                //? if >=1.21.6 {
-                ItemStack sel = inv.getSelectedItem();
-                //? } else {
-                //ItemStack sel = inv.getSelected();
-                //? }
-                yield matchItemStackDirect(sel, expectedTag);
+                yield TurboItemNbtCompat.matchItemStackDirect(TurboItemNbtCompat.getSelectedItem(inv), expectedTag);
             }
-            //? }
             //? if >=1.21.6 {
             case "equipment" -> {
                 if (!(entity instanceof LivingEntity living)) {
@@ -1842,7 +1631,7 @@ public final class EntityNbtFilterBridge {
                         yield 0;
                     }
                     ItemStack stack = living.getItemBySlot(slot);
-                    int m = matchItemStackDirect(stack, expEquip.get(slotName));
+                    int m = TurboItemNbtCompat.matchItemStackDirect(stack, expEquip.get(slotName));
                     if (m == 0) {
                         yield 0;
                     }

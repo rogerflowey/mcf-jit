@@ -89,44 +89,7 @@ final class ServerRuntimeCaches {
     final CompactBoundedCache<NbtValue, Optional<Transformation>> transformations = new CompactBoundedCache<>(512);
     final CompactBoundedCache<String, Optional<ItemInput>> itemSpecs = new CompactBoundedCache<>(512);
     final CompactBoundedCache<String, Predicate<ItemStack>> itemPredicates = new CompactBoundedCache<>(512);
-    //? if >=1.20.5 {
-    private record FastSlotRangeEntry(String key, @Nullable net.minecraft.world.inventory.SlotRange val) {}
-    private record FastItemPredEntry(String key, Predicate<ItemStack> val) {}
-    private static final int FAST_ITEM_MASK = 63;
-    private final FastSlotRangeEntry[] fastSlotRanges = new FastSlotRangeEntry[FAST_ITEM_MASK + 1];
-    private final FastItemPredEntry[] fastItemPreds = new FastItemPredEntry[FAST_ITEM_MASK + 1];
-
-    @Nullable
-    net.minecraft.world.inventory.SlotRange slotRangeCached(String spec) {
-        int slot = spec.hashCode() & FAST_ITEM_MASK;
-        FastSlotRangeEntry fast = fastSlotRanges[slot];
-        if (fast != null && (fast.key == spec || fast.key.equals(spec))) {
-            return fast.val;
-        }
-        net.minecraft.world.inventory.SlotRange sr = net.minecraft.world.inventory.SlotRanges.nameToIds(spec);
-        fastSlotRanges[slot] = new FastSlotRangeEntry(spec, sr);
-        return sr;
-    }
-
-    @Nullable
-    Predicate<ItemStack> fastItemPredicateGet(String raw) {
-        int slot = raw.hashCode() & FAST_ITEM_MASK;
-        FastItemPredEntry fast = fastItemPreds[slot];
-        if (fast != null && (fast.key == raw || fast.key.equals(raw))) {
-            return fast.val;
-        }
-        Predicate<ItemStack> p = itemPredicates.get(raw);
-        if (p != null) {
-            fastItemPreds[slot] = new FastItemPredEntry(raw, p);
-        }
-        return p;
-    }
-
-    void fastItemPredicatePut(String raw, Predicate<ItemStack> pred) {
-        int slot = raw.hashCode() & FAST_ITEM_MASK;
-        fastItemPreds[slot] = new FastItemPredEntry(raw, pred);
-    }
-    //? }
+    final FabricItemNbtCompat.ItemNbtCaches itemNbtCaches = new FabricItemNbtCompat.ItemNbtCaches();
 
     // Block & Biome caches
     final CompactBoundedCache<String, BlockRuntimeOps.ResolvedBlockMatcher> dynamicBlockMatchers = new CompactBoundedCache<>(512);
@@ -139,9 +102,6 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<String, CompiledPath> compiledPaths = new BoundedReadCache<>(4096);
     final BoundedIdentityCache<Object, net.minecraft.nbt.CompoundTag> compiledPathFilters = new BoundedIdentityCache<>(2048);
     final BoundedReadCache<NbtValue, Tag> literalNbtTags = new BoundedReadCache<>(2048);
-    //? if >=1.20.5 {
-    final CompactBoundedCache<String, NbtRuntimeOps.ResolvedComponentKey> dataComponentKeys = new CompactBoundedCache<>(256);
-    //? }
 
     // Command Dispatch & Macro caches
     final CompactBoundedCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> opaqueCommands = new CompactBoundedCache<>(1024);
@@ -205,11 +165,7 @@ final class ServerRuntimeCaches {
 
     // Predicate caches (static BlockSet/FluidSet/EntityType/BiomeSet/EffectList/EntityNbt specs link directly into classData;
     // namedPredicates and predInlineConds remain strictly as unlinked/test fallbacks while compiled sites use inline slots).
-    //? if >=1.20.5 {
-    final BoundedReadCache<ResourceId, Optional<Holder.Reference<LootItemCondition>>> namedPredicates = new BoundedReadCache<>(2048);
-    //? } else {
-    //final BoundedReadCache<ResourceId, Optional<LootItemCondition>> namedPredicates = new BoundedReadCache<>(2048);
-    //? }
+    final BoundedReadCache<ResourceId, Optional<LootItemCondition>> namedPredicates = new BoundedReadCache<>(2048);
     final BoundedReadCache<String, Optional<LootItemCondition>> predInlineConds = new BoundedReadCache<>(2048);
     final BoundedReadCache<ResourceId, PredicateRuntimeBridge.CompiledNamedPredicate> selectorPredicates = new BoundedReadCache<>(2048);
     //? if >=1.21.5 {
@@ -380,10 +336,7 @@ final class ServerRuntimeCaches {
         compiledPathFilters.clear();
         itemSpecs.clear();
         itemPredicates.clear();
-        //? if >=1.20.5 {
-        java.util.Arrays.fill(fastSlotRanges, null);
-        java.util.Arrays.fill(fastItemPreds, null);
-        //? }
+        itemNbtCaches.clearOnReload();
         opaqueCommands.clear();
         clearTier4Caches();
         cachedFnComp = null;
@@ -418,9 +371,7 @@ final class ServerRuntimeCaches {
         transformationsByIdentity.clear();
         transformations.clear();
         literalNbtTags.clear();
-        //? if >=1.20.5 {
-        dataComponentKeys.clear();
-        //? }
+        itemNbtCaches.clearAll();
     }
 
     static void clearHeadlessCaches() {

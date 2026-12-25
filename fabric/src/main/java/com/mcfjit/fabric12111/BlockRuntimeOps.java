@@ -27,10 +27,6 @@ import net.minecraft.world.Stopwatch;
 import net.minecraft.world.Stopwatches;
 //? }
 import net.minecraft.world.entity.Entity;
-//? if >=1.20.5 {
-import net.minecraft.world.inventory.SlotRange;
-import net.minecraft.world.inventory.SlotRanges;
-//? }
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
@@ -334,54 +330,20 @@ public final class BlockRuntimeOps {
         return matchesResolvedBlock(bs, resolveDynamicBlockMatcher(caches, rawMatcher));
     }
 
+    static Container getContainerAt(ServerLevel level, double bx, double by, double bz) {
+        BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
+        pos.set(Mth.floor(bx), Mth.floor(by), Mth.floor(bz));
+        if (!isPosLoaded(level, pos)) return null;
+        BlockEntity be = level.getBlockEntity(pos);
+        return (be instanceof Container c) ? c : null;
+    }
+
     public static int checkBlockItemsSlot(
             ServerLevel level,
             double bx, double by, double bz,
             Object slotObj
     ) {
-        //? if >=1.20.5 {
-        if (slotObj instanceof EntityRuntimeOps.LinkedItemCheckSlot slot) {
-            int[] slotIds = slot.slotIds;
-            if (slotIds == null) return -1;
-            Predicate<ItemStack> pred = slot.resolvePredicate(level);
-            if (pred == null) return -1;
-
-            BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
-            pos.set(Mth.floor(bx), Mth.floor(by), Mth.floor(bz));
-            if (!isPosLoaded(level, pos)) return -1;
-            BlockEntity be = level.getBlockEntity(pos);
-            if (!(be instanceof Container container)) return -1;
-
-            int containerSize = container.getContainerSize();
-            int single = slot.singleSlotId;
-            if (single >= 0) {
-                if (single < containerSize) {
-                    ItemStack stack = container.getItem(single);
-                    if (!stack.isEmpty() && pred.test(stack)) {
-                        return stack.getCount();
-                    }
-                }
-                return 0;
-            }
-            int total = 0;
-            for (int i = 0; i < slotIds.length; i++) {
-                int idx = slotIds[i];
-                if (idx >= 0 && idx < containerSize) {
-                    ItemStack stack = container.getItem(idx);
-                    if (!stack.isEmpty() && pred.test(stack)) {
-                        total += stack.getCount();
-                    }
-                }
-            }
-            return total;
-        }
-        if (slotObj instanceof com.mcfjit.ir.model.ItemCheckSpec spec) {
-            return checkBlockItems(level, bx, by, bz, spec.slotSpec(), spec.itemPred());
-        }
-        return -1;
-        //? } else {
-        //return -1;
-        //? }
+        return FabricItemNbtCompat.checkBlockItemsSlot(level, bx, by, bz, slotObj);
     }
 
     public static int checkBlockItems(
@@ -390,33 +352,7 @@ public final class BlockRuntimeOps {
             String slotSpec,
             String itemPredRaw
     ) {
-        //? if >=1.20.5 {
-        SlotRange slotRange = SlotRanges.nameToIds(slotSpec);
-        if (slotRange == null) return -1;
-        Predicate<ItemStack> pred = EntityRuntimeOps.resolveItemPredicate(level, itemPredRaw);
-        if (pred == null) return -1;
-
-        BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
-        pos.set(Mth.floor(bx), Mth.floor(by), Mth.floor(bz));
-        if (!isPosLoaded(level, pos)) return -1;
-        BlockEntity be = level.getBlockEntity(pos);
-        if (!(be instanceof Container container)) return -1;
-
-        int total = 0;
-        var slotIds = slotRange.slots();
-        for (int i = 0; i < slotIds.size(); i++) {
-            int idx = slotIds.getInt(i);
-            if (idx >= 0 && idx < container.getContainerSize()) {
-                ItemStack stack = container.getItem(idx);
-                if (!stack.isEmpty() && pred.test(stack)) {
-                    total += stack.getCount();
-                }
-            }
-        }
-        return total;
-        //? } else {
-        //return -1;
-        //? }
+        return FabricItemNbtCompat.checkBlockItems(level, bx, by, bz, slotSpec, itemPredRaw);
     }
 
     public static boolean isChunkLoaded(ServerLevel level, double x, double y, double z) {
@@ -624,17 +560,7 @@ public final class BlockRuntimeOps {
                                 BlockEntity dBe = level.getBlockEntity(dPos);
                                 if (sBe != null || dBe != null) {
                                     if (sBe == null || dBe == null) return -1;
-                                    //? if >=1.20.5 {
-                                    if (!Objects.equals(sBe.components(), dBe.components())) return -1;
-                                    CompoundTag sTag = sBe.saveCustomOnly(level.registryAccess());
-                                    CompoundTag dTag = dBe.saveCustomOnly(level.registryAccess());
-                                    if (!Objects.equals(sTag, dTag)) return -1;
-                                    //? } else {
-                                    //if (sBe.getType() != dBe.getType()) return -1;
-                                    //CompoundTag sTag = sBe.saveWithoutMetadata();
-                                    //CompoundTag dTag = dBe.saveWithoutMetadata();
-                                    //if (!Objects.equals(sTag, dTag)) return -1;
-                                    //? }
+                                    if (!FabricItemNbtCompat.blockEntitiesMatch(level, sBe, dBe)) return -1;
                                 }
                             }
                             matched++;

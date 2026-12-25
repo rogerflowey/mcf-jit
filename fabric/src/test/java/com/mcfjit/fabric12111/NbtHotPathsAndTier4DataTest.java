@@ -491,31 +491,37 @@ class NbtHotPathsAndTier4DataTest {
         assertTrue(shulker.isEmpty());
 
         // Direct entity REMOVE on NoGravity, Silent, Glowing, NoAI, CustomName, CustomNameVisible
-        TestMob zombie = new TestMob(level);
-        zombie.setNoGravity(true);
-        zombie.setSilent(true);
-        zombie.setGlowingTag(true);
-        zombie.setNoAi(true);
-        zombie.setCustomName(Component.literal("Boss"));
-        zombie.setCustomNameVisible(true);
+        // Use a genuine vanilla Mob (net.minecraft.*) so the direct fast path executes in production mode,
+        // and verify that non-vanilla Mob subclasses (TestMob) fail closed cleanly!
+        assertFalse(com.mcfjit.turbo.nbt.EntityNbtFilterBridge.usesVanillaLoad(new TestMob(level)),
+                "Modded Mob subclass outside net.minecraft.* must fail closed");
+        net.minecraft.world.entity.ambient.Bat mob = new net.minecraft.world.entity.ambient.Bat(EntityType.BAT, level);
+        assertTrue(com.mcfjit.turbo.nbt.EntityNbtFilterBridge.usesVanillaLoad(mob),
+                "Genuine vanilla Bat (net.minecraft.*) must use direct entity write fast path");
+        mob.setNoGravity(true);
+        mob.setSilent(true);
+        mob.setGlowingTag(true);
+        mob.setNoAi(true);
+        mob.setCustomName(Component.literal("Boss"));
+        mob.setCustomNameVisible(true);
 
         for (String key : List.of("NoGravity", "Silent", "Glowing", "NoAI", "CustomName", "CustomNameVisible")) {
-            NbtRuntimeOps.entityDataRemovePath(st, level, zombie, 0, 0, 0, EntityRef.SELF,
+            NbtRuntimeOps.entityDataRemovePath(st, level, mob, 0, 0, 0, EntityRef.SELF,
                     CompiledPath.parse(key), null, List.of());
             assertTrue(st.lastSuccess, "First direct REMOVE of " + key + " must succeed");
             assertEquals(1, st.lastResult);
 
-            NbtRuntimeOps.entityDataRemovePath(st, level, zombie, 0, 0, 0, EntityRef.SELF,
+            NbtRuntimeOps.entityDataRemovePath(st, level, mob, 0, 0, 0, EntityRef.SELF,
                     CompiledPath.parse(key), null, List.of());
             assertFalse(st.lastSuccess, "Second direct REMOVE of " + key + " (already absent) must fail");
             assertEquals(0, st.lastResult);
         }
-        assertFalse(zombie.isNoGravity());
-        assertFalse(zombie.isSilent());
-        assertFalse(zombie.hasGlowingTag());
-        assertFalse(zombie.isNoAi());
-        assertNull(zombie.getCustomName());
-        assertFalse(zombie.isCustomNameVisible());
+        assertFalse(mob.isNoGravity());
+        assertFalse(mob.isSilent());
+        assertFalse(mob.hasGlowingTag());
+        assertFalse(mob.isNoAi());
+        assertNull(mob.getCustomName());
+        assertFalse(mob.isCustomNameVisible());
     }
 
     // -------------------------------------------------------------------------

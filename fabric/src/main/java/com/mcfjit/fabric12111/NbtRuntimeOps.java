@@ -1,8 +1,5 @@
 package com.mcfjit.fabric12111;
 
-//? if >=1.20.5 {
-import com.mcfjit.fabric12111.mixin.AccessorCustomData;
-//? }
 import com.mcfjit.fabric12111.mixin.InvokerDisplay;
 import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
@@ -13,15 +10,8 @@ import com.mcfjit.runtime.MacroFormatUtil;
 import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
+import com.mcfjit.turbo.nbt.TurboItemNbtCompat;
 import com.mojang.brigadier.StringReader;
-//? if >=1.20.5 {
-import com.mojang.serialization.Codec;
-import com.mojang.serialization.DataResult;
-import net.minecraft.core.HolderLookup;
-import net.minecraft.core.component.DataComponentPatch;
-import net.minecraft.core.component.DataComponentType;
-import net.minecraft.core.component.DataComponents;
-//? }
 import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.UUIDUtil;
@@ -31,18 +21,11 @@ import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.bossevents.CustomBossEvent;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Mth;
-//? if >=1.21.6 {
-import net.minecraft.util.ProblemReporter;
-//? }
 import net.minecraft.world.entity.AgeableMob;
 import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.Entity;
-//? if >=1.21.6 {
-import net.minecraft.world.entity.EquipmentSlot;
-//? }
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
-import net.minecraft.world.entity.SlotAccess;
 import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.item.ItemEntity;
 //? if >=1.21.11 {
@@ -59,9 +42,6 @@ import net.minecraft.network.chat.ComponentSerialization;
 import net.minecraft.world.LockCode;
 import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.item.ItemStack;
-//? if >=1.20.5 {
-import net.minecraft.world.item.component.CustomData;
-//? }
 import net.minecraft.world.level.BaseCommandBlock;
 import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.BarrelBlockEntity;
@@ -77,17 +57,13 @@ import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.storage.CommandStorage;
-//? if >=1.21.6 {
-import net.minecraft.world.level.storage.TagValueInput;
-import net.minecraft.world.level.storage.TagValueOutput;
-import net.minecraft.world.level.storage.ValueInput;
-//? }
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.ReadOnlyScoreInfo;
 import net.minecraft.world.scores.ScoreHolder;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * {@link com.mcfjit.jit.abi.BridgeDomain#NBT} static runtime bridge (ADR-4 &amp; ADR-7):
@@ -98,20 +74,38 @@ public final class NbtRuntimeOps {
 
     private static final StorageOpKind[] STORAGE_OP_VALUES = StorageOpKind.values();
 
-    private static final CompoundTag EMPTY_COMPOUND = new CompoundTag();
-    private static final Tag AMBIGUOUS_MATCH = EndTag.INSTANCE;
+    static final CompoundTag EMPTY_COMPOUND = new CompoundTag();
+    static final Tag AMBIGUOUS_MATCH = EndTag.INSTANCE;
 
     private static final ThreadLocal<BlockPos.MutableBlockPos> TL_MUTABLE_POS =
             ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
 
+    private static final Set<Class<?>> TEST_TRUSTED_VANILLA_BLOCK_ENTITIES =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
+
+    /**
+     * Restricts direct {@link BlockEntity} NBT lenses to strict Vanilla {@code net.minecraft.*}
+     * classes so third-party modded subclasses (e.g. Iron Chests extending {@link ChestBlockEntity})
+     * always fail closed to standard Vanilla {@code saveAdditional}/{@code loadWithComponents}.
+     */
+    static boolean isVanillaBlockEntity(BlockEntity be) {
+        if (be == null) return false;
+        Class<?> cls = be.getClass();
+        return cls.getName().startsWith("net.minecraft.")
+                || (!TEST_TRUSTED_VANILLA_BLOCK_ENTITIES.isEmpty()
+                        && TEST_TRUSTED_VANILLA_BLOCK_ENTITIES.contains(cls));
+    }
+
+    /**
+     * Package-private test-only opt-in allowing explicit JUnit spy subclasses to exercise
+     * direct BlockEntity lenses while production strictly rejects all non-{@code net.minecraft.*} subclasses.
+     */
+    static void registerTestTrustedBlockEntityClass(Class<?> cls) {
+        TEST_TRUSTED_VANILLA_BLOCK_ENTITIES.add(cls);
+    }
+
     //? if >=1.21.5 {
     private static final TagParser<Tag> NBT_TAG_PARSER = TagParser.create(NbtOps.INSTANCE);
-    //? }
-
-    //? if >=1.20.5 {
-    record ResolvedComponentKey(DataComponentType<?> type, boolean removed, boolean valid) {
-        static final ResolvedComponentKey INVALID = new ResolvedComponentKey(null, false, false);
-    }
     //? }
 
     /** Link-time pre-converted {@link NbtValueExpr.Literal} stored directly in hidden-class {@code classData}. */
@@ -149,26 +143,8 @@ public final class NbtRuntimeOps {
     }
 
     static CompoundTag saveBlockEntityFullMetadata(ServerLevel level, BlockEntity be) {
-        //? if >=1.20.5 {
-        return be.saveWithFullMetadata(level.registryAccess());
-        //? } else {
-        //return be.saveWithFullMetadata();
-        //? }
+        return FabricItemNbtCompat.saveBlockEntityFullMetadata(level, be);
     }
-
-    //? if >=1.20.5 {
-    /**
-     * Strictly read-only view of {@link CustomData}'s backing {@link CompoundTag} without paying a full
-     * {@link CustomData#copyTag()} deep-copy. Callers MUST NEVER mutate the returned tag or expose any
-     * mutable child without calling {@link Tag#copy()}.
-     */
-    static CompoundTag readCustomDataUnsafe(CustomData cd) {
-        if (((Object) cd) instanceof AccessorCustomData acc) {
-            return acc.mcfjit$getTag();
-        }
-        return cd.copyTag();
-    }
-    //? }
 
     // =========================================================================
     // 1. BRIDGE METHODS (RuntimeBridgeContract & OpRegistry NBT Domain)
@@ -742,14 +718,7 @@ public final class NbtRuntimeOps {
     static void saveBlockEntityNbt(ServerLevel level, BlockPos pos, BlockEntity be, CompoundTag full) {
         if (!BlockRuntimeOps.isPosLoaded(level, pos)) return;
         BlockState bs = level.getBlockState(pos);
-        //? if >=1.21.6 {
-        ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, level.registryAccess(), full);
-        be.loadWithComponents(in);
-        //? } else if >=1.20.5 {
-        //be.loadWithComponents(full, level.registryAccess());
-        //? } else {
-        //be.load(full);
-        //? }
+        FabricItemNbtCompat.loadBlockEntity(level, be, full);
         be.setChanged();
         level.sendBlockUpdated(be.getBlockPos(), bs, bs, 3);
     }
@@ -837,7 +806,7 @@ public final class NbtRuntimeOps {
         return EntityNbtFilterBridge.saveUnfiltered(entity);
     }
 
-    private static void preserveEntityFastReadSideEffects(Entity e) {
+    static void preserveEntityFastReadSideEffects(Entity e) {
         if (e instanceof AbstractVillager v && v.level() != null && !v.level().isClientSide()) {
             v.getOffers();
         }
@@ -1014,48 +983,7 @@ public final class NbtRuntimeOps {
             }
             return res;
         }
-        //? if >=1.20.5 {
-        if (segs.size() >= 2 && segs.get(0) instanceof CompiledPath.PathSegment.FieldKey k0) {
-            String top = k0.key();
-            if ("item".equals(top) || "Item".equals(top) || "SelectedItem".equals(top)) {
-                ItemStack stack = resolveEntityItemStackFast(e, top);
-                if (stack != null) {
-                    if (stack.isEmpty()) return Boolean.FALSE;
-                    if (segs.size() == 2 && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey k1) {
-                        if ("id".equals(k1.key()) || "count".equals(k1.key())) {
-                            return Boolean.TRUE;
-                        }
-                    }
-                    if (segs.get(1) instanceof CompiledPath.PathSegment.FieldKey k1 && "components".equals(k1.key())) {
-                        int cnt = tryFastItemStackComponentCount(level, e, stack, segs, 1, null, List.of());
-                        if (cnt >= 0) return cnt > 0;
-                    }
-                }
-            }
-            //? if >=1.21.6 {
-            if ("equipment".equals(top) && e instanceof LivingEntity living
-                    && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey slotKey) {
-                EquipmentSlot slot = EquipmentSlot.CODEC.byName(slotKey.key());
-                if (slot == null || (e instanceof Player && slot == EquipmentSlot.MAINHAND)) {
-                    return Boolean.FALSE;
-                }
-                ItemStack stack = living.getItemBySlot(slot);
-                if (stack == null || stack.isEmpty()) return Boolean.FALSE;
-                if (segs.size() == 2) return Boolean.TRUE;
-                if (segs.size() == 3 && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2) {
-                    if ("id".equals(k2.key()) || "count".equals(k2.key())) {
-                        return Boolean.TRUE;
-                    }
-                }
-                if (segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2 && "components".equals(k2.key())) {
-                    int cnt = tryFastItemStackComponentCount(level, e, stack, segs, 2, null, List.of());
-                    if (cnt >= 0) return cnt > 0;
-                }
-            }
-            //? }
-        }
-        //? }
-        return null;
+        return FabricItemNbtCompat.tryFastEntityItemStackExists(level, e, segs);
     }
 
     /**
@@ -1113,34 +1041,10 @@ public final class NbtRuntimeOps {
         if (path.hasDynamicSegments()) {
             return -1;
         }
-        //? if >=1.20.5 {
-        if (segs.size() >= 2 && segs.get(0) instanceof CompiledPath.PathSegment.FieldKey k0) {
-            String top = k0.key();
-            if ("item".equals(top) || "Item".equals(top) || "SelectedItem".equals(top)) {
-                ItemStack stack = resolveEntityItemStackFast(e, top);
-                if (stack != null && !stack.isEmpty()
-                        && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey k1 && "components".equals(k1.key())) {
-                    int cnt = tryFastItemStackComponentCount(level, e, stack, segs, 1, null, List.of());
-                    if (cnt >= 0) return cnt;
-                }
-            }
-            //? if >=1.21.6 {
-            if ("equipment".equals(top) && e instanceof LivingEntity living
-                    && segs.size() >= 3
-                    && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey slotKey
-                    && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2 && "components".equals(k2.key())) {
-                EquipmentSlot slot = EquipmentSlot.CODEC.byName(slotKey.key());
-                if (slot == null || (e instanceof Player && slot == EquipmentSlot.MAINHAND)) {
-                    return 0;
-                }
-                ItemStack stack = living.getItemBySlot(slot);
-                if (stack == null || stack.isEmpty()) return 0;
-                int cnt = tryFastItemStackComponentCount(level, e, stack, segs, 2, null, List.of());
-                if (cnt >= 0) return cnt;
-            }
-            //? }
+        int itemCnt = FabricItemNbtCompat.tryFastEntityItemStackCount(level, e, segs);
+        if (itemCnt >= 0) {
+            return itemCnt;
         }
-        //? }
         if (!hasMultiMatchSegment(segs)) {
             Boolean exists = tryFastEntityDataExists(level, e, path, macroArgs, paramNames);
             if (exists != null) return exists ? 1 : 0;
@@ -1148,189 +1052,8 @@ public final class NbtRuntimeOps {
         return -1;
     }
 
-    //? if >=1.20.5 {
-    private static ResolvedComponentKey resolveComponentKey(ServerLevel level, String compKey) {
-        if (compKey == null || compKey.isEmpty()) return ResolvedComponentKey.INVALID;
-        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
-        ResolvedComponentKey cached = caches.dataComponentKeys.get(compKey);
-        if (cached != null) return cached;
-        boolean removed = compKey.charAt(0) == '!';
-        String idStr = removed ? compKey.substring(1) : compKey;
-        ResolvedComponentKey resolved = ResolvedComponentKey.INVALID;
-        if (idStr.indexOf(':') >= 0) {
-            net.minecraft.resources.Identifier id = McIds.tryParse(idStr);
-            if (id != null && idStr.equals(id.toString())) {
-                DataComponentType<?> type = BuiltInRegistries.DATA_COMPONENT_TYPE.getOptional(id).orElse(null);
-                if (type != null && !type.isTransient()) {
-                    resolved = new ResolvedComponentKey(type, removed, true);
-                }
-            }
-        }
-        caches.dataComponentKeys.put(compKey, resolved);
-        return resolved;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static Tag encodeSingleDataComponent(
-            ServerLevel level, Entity owner, DataComponentType<?> type, Object value
-    ) {
-        Codec<Object> codec = (Codec<Object>) type.codec();
-        if (codec == null) return null;
-        HolderLookup.Provider registries = level != null ? level.registryAccess()
-                : (owner != null ? owner.registryAccess() : null);
-        if (registries == null) return null;
-        DataResult<Tag> res = codec.encodeStart(EntityNbtFilterBridge.getOrCreateRegistryOps(registries), value);
-        return res.result().orElse(null);
-    }
-
-    /**
-     * Evaluates {@code components.<compKey>[.<subpath>]} match count directly from {@code stack}'s
-     * {@link DataComponentPatch} without invoking {@code saveWithoutId} or encoding unrelated components.
-     * For presence checks ending right at {@code components.<compKey>}, performs ZERO codec encoding.
-     *
-     * @return exact match count ({@code >= 0}), or {@code -1} to fall back.
-     */
-    private static int tryFastItemStackComponentCount(
-            ServerLevel level, Entity owner, ItemStack stack,
-            List<CompiledPath.PathSegment> segs, int baseIdx,
-            Object[] macroArgs, List<String> paramNames
-    ) {
-        if (stack == null || stack.isEmpty()) return 0;
-        DataComponentPatch patch = stack.getComponentsPatch();
-        if (patch == null || patch.isEmpty()) return 0;
-        if (segs.size() < baseIdx + 2) return -1;
-        if (!(segs.get(baseIdx + 1) instanceof CompiledPath.PathSegment.FieldKey compField)) return -1;
-        String compKey = compField.key();
-        if ("minecraft:custom_data".equals(compKey)) {
-            Optional<? extends CustomData> patchOpt = patch.get(DataComponents.CUSTOM_DATA);
-            CustomData cd = (patchOpt != null && patchOpt.isPresent()) ? patchOpt.get() : null;
-            if (cd == null) return 0;
-            if (segs.size() == baseIdx + 2) return 1;
-            return countComplexMatches(level, readCustomDataUnsafe(cd), segs, baseIdx + 2, macroArgs, paramNames);
-        }
-        if (compKey.indexOf(':') < 0) return -1;
-        ResolvedComponentKey rk = resolveComponentKey(level, compKey);
-        if (!rk.valid()) return 0;
-        Optional<?> opt = patch.get(rk.type());
-        if (opt == null) return 0;
-        if (rk.removed()) {
-            if (opt.isPresent()) return 0;
-            if (segs.size() == baseIdx + 2) return 1;
-            return countComplexMatches(level, EMPTY_COMPOUND, segs, baseIdx + 2, macroArgs, paramNames);
-        }
-        if (opt.isEmpty()) return 0;
-        if (segs.size() == baseIdx + 2) {
-            return 1;
-        }
-        Tag encoded = encodeSingleDataComponent(level, owner, rk.type(), opt.get());
-        if (encoded == null) return -1;
-        return countComplexMatches(level, encoded, segs, baseIdx + 2, macroArgs, paramNames);
-    }
-
-    /**
-     * Reads a single {@code components.<compKey>[.<subpath>]} value directly from {@code stack}
-     * without encoding sibling components. Returns {@link #AMBIGUOUS_MATCH} when the component/path
-     * is definitively absent, {@code null} to fall back, or the matched {@link Tag}.
-     */
-    private static Tag tryFastReadItemStackComponentTag(
-            ServerLevel level, Entity owner, ItemStack stack,
-            List<CompiledPath.PathSegment> segs, int baseIdx, boolean copyMutable, boolean uniqueOnly
-    ) {
-        if (stack == null || stack.isEmpty()) return AMBIGUOUS_MATCH;
-        DataComponentPatch patch = stack.getComponentsPatch();
-        if (patch == null || patch.isEmpty()) return AMBIGUOUS_MATCH;
-        if (segs.size() < baseIdx + 2) return null;
-        if (!(segs.get(baseIdx + 1) instanceof CompiledPath.PathSegment.FieldKey compField)) return null;
-        String compKey = compField.key();
-        Tag compTag;
-        boolean freshOwned;
-        if ("minecraft:custom_data".equals(compKey)) {
-            Optional<? extends CustomData> patchOpt = patch.get(DataComponents.CUSTOM_DATA);
-            CustomData cd = (patchOpt != null && patchOpt.isPresent()) ? patchOpt.get() : null;
-            if (cd == null) return AMBIGUOUS_MATCH;
-            compTag = readCustomDataUnsafe(cd);
-            freshOwned = false;
-        } else {
-            if (compKey.indexOf(':') < 0) return null;
-            ResolvedComponentKey rk = resolveComponentKey(level, compKey);
-            if (!rk.valid()) return AMBIGUOUS_MATCH;
-            Optional<?> opt = patch.get(rk.type());
-            if (opt == null) return AMBIGUOUS_MATCH;
-            if (rk.removed()) {
-                if (opt.isPresent()) return AMBIGUOUS_MATCH;
-                compTag = new CompoundTag();
-                freshOwned = true;
-            } else {
-                if (opt.isEmpty()) return AMBIGUOUS_MATCH;
-                compTag = encodeSingleDataComponent(level, owner, rk.type(), opt.get());
-                if (compTag == null) return null;
-                freshOwned = true;
-            }
-        }
-        if (segs.size() == baseIdx + 2) {
-            return (!freshOwned && copyMutable && !isImmutableTag(compTag)) ? compTag.copy() : compTag;
-        }
-        Tag found;
-        if (!hasMultiMatchSegmentFrom(segs, baseIdx + 2)) {
-            found = readDeterministicPathFrom(level, compTag, segs, baseIdx + 2, null, List.of());
-        } else if (uniqueOnly) {
-            Tag[] holder = new Tag[1];
-            collectUniqueComplexMatch(level, compTag, segs, baseIdx + 2, null, List.of(), holder);
-            found = holder[0] == AMBIGUOUS_MATCH ? null : holder[0];
-        } else {
-            return null;
-        }
-        if (found == null) return AMBIGUOUS_MATCH;
-        return (!freshOwned && copyMutable && !isImmutableTag(found)) ? found.copy() : found;
-    }
-
-    private static boolean isDefinitivelyAbsentEntityComponentPath(ServerLevel level, Entity e, CompiledPath path) {
-        if (path == null || path.isEmpty() || path.hasDynamicSegments()) return false;
-        List<CompiledPath.PathSegment> segs = path.segments();
-        if (!(segs.get(0) instanceof CompiledPath.PathSegment.FieldKey k0)) return false;
-        String top = k0.key();
-        if ("item".equals(top) || "Item".equals(top) || "SelectedItem".equals(top)) {
-            ItemStack stack = resolveEntityItemStackFast(e, top);
-            if (stack == null) return false;
-            if (stack.isEmpty()) return true;
-            if (segs.size() >= 3 && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey k1 && "components".equals(k1.key())) {
-                return tryFastItemStackComponentCount(level, e, stack, segs, 1, null, List.of()) == 0;
-            }
-            return false;
-        }
-        //? if >=1.21.6 {
-        if ("equipment".equals(top) && e instanceof LivingEntity living
-                && segs.size() >= 4 && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey slotKey
-                && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2 && "components".equals(k2.key())) {
-            EquipmentSlot slot = EquipmentSlot.CODEC.byName(slotKey.key());
-            if (slot == null || (e instanceof Player && slot == EquipmentSlot.MAINHAND)) return true;
-            ItemStack stack = living.getItemBySlot(slot);
-            if (stack == null || stack.isEmpty()) return true;
-            return tryFastItemStackComponentCount(level, e, stack, segs, 2, null, List.of()) == 0;
-        }
-        //? }
-        return false;
-    }
-    //? }
-
-    //? if >=1.20.5 {
-    private static ItemStack resolveEntityItemStackFast(Entity e, String topKey) {
-        if ("SelectedItem".equals(topKey) && e instanceof Player p) {
-            return p.getMainHandItem();
-        }
-        if ("Item".equals(topKey) && e instanceof ItemEntity ie) {
-            return ie.getItem();
-        }
-        if ("item".equals(topKey) && e instanceof Display.ItemDisplay id) {
-            SlotAccess sa = id.getSlot(0);
-            return sa != null ? sa.get() : ItemStack.EMPTY;
-        }
-        return null;
-    }
-    //? }
-
     static boolean isDefinitivelyAbsentBlockEntityPath(BlockEntity be, CompiledPath path) {
-        if (path == null || path.isEmpty() || path.hasDynamicSegments()) {
+        if (!isVanillaBlockEntity(be) || path == null || path.isEmpty() || path.hasDynamicSegments()) {
             return false;
         }
         List<CompiledPath.PathSegment> segs = path.segments();
@@ -1381,16 +1104,14 @@ public final class NbtRuntimeOps {
                     if (stack.isEmpty()) {
                         return true;
                     }
-                    //? if >=1.20.5 {
                     if (segs.size() >= 4
                             && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2 && "components".equals(k2.key())) {
                         ServerLevel sl = be.getLevel() instanceof ServerLevel l ? l : null;
-                        int cnt = tryFastItemStackComponentCount(sl, null, stack, segs, 2, null, List.of());
+                        int cnt = FabricItemNbtCompat.tryFastItemStackComponentCount(sl, null, stack, segs, 2, null, List.of());
                         if (cnt >= 0) {
                             return cnt == 0;
                         }
                     }
-                    //? }
                 }
             }
         }
@@ -1398,7 +1119,7 @@ public final class NbtRuntimeOps {
     }
 
     static Tag tryFastReadBlockEntityNbtPath(ServerLevel level, BlockEntity be, CompiledPath path, boolean copyMutable) {
-        if (path == null || path.isEmpty() || path.hasDynamicSegments()) {
+        if (!isVanillaBlockEntity(be) || path == null || path.isEmpty() || path.hasDynamicSegments()) {
             return null;
         }
         List<CompiledPath.PathSegment> segs = path.segments();
@@ -1408,49 +1129,18 @@ public final class NbtRuntimeOps {
         String top = fk.key();
         if (be instanceof RandomizableContainer rc) {
             if ("LootTable".equals(top) && segs.size() == 1) {
-                var loot = rc.getLootTable();
-                if (loot == null) return null;
-                //? if >=1.21.11 {
-                return StringTag.valueOf(loot.identifier().toString());
-                //? } else if >=1.20.5 {
-                //return StringTag.valueOf(loot.location().toString());
-                //? } else {
-                //return StringTag.valueOf(loot.toString());
-                //? }
+                String lootId = TurboItemNbtCompat.getContainerLootTableId(rc);
+                return lootId != null ? StringTag.valueOf(lootId) : null;
             }
             if ("LootTableSeed".equals(top) && segs.size() == 1) {
                 if (rc.getLootTable() == null) return null;
                 long seed = rc.getLootTableSeed();
                 return seed == 0L ? null : LongTag.valueOf(seed);
             }
-            //? if >=1.20.5 {
-            if ("Items".equals(top) && be instanceof RandomizableContainerBlockEntity && rc.getLootTable() == null
-                    && segs.size() >= 3
-                    && segs.get(1) instanceof CompiledPath.PathSegment.FilteredList fl
-                    && fl.filter().size() == 1 && fl.filter().get("Slot") instanceof NbtValue.NbtByte sb) {
-                int slot = sb.value() & 0xFF;
-                if (slot < 0 || slot >= rc.getContainerSize()) return null;
-                ItemStack stack = rc.getItem(slot);
-                if (stack.isEmpty()) return null;
-                if (segs.size() == 3 && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2) {
-                    if ("id".equals(k2.key())) {
-                        return StringTag.valueOf(net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
-                    }
-                    if ("count".equals(k2.key())) {
-                        return IntTag.valueOf(stack.getCount());
-                    }
-                    if ("Slot".equals(k2.key())) {
-                        return ByteTag.valueOf((byte) slot);
-                    }
-                }
-                if (segs.size() >= 4
-                        && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2 && "components".equals(k2.key())) {
-                    Tag res = tryFastReadItemStackComponentTag(level, null, stack, segs, 2, copyMutable, false);
-                    if (res != null && res != AMBIGUOUS_MATCH) return res;
-                    return null;
-                }
+            if ("Items".equals(top)) {
+                Tag slotTag = FabricItemNbtCompat.tryFastReadBlockEntityItemSlot(level, be, rc, segs, copyMutable);
+                if (slotTag != null) return slotTag;
             }
-            //? }
         }
         if (be instanceof CommandBlockEntity cbe && segs.size() == 1) {
             BaseCommandBlock cb = cbe.getCommandBlock();
@@ -1480,7 +1170,7 @@ public final class NbtRuntimeOps {
     }
 
     static Integer tryFastBlockDataExists(BlockEntity be, CompiledPath path) {
-        if (path == null || path.isEmpty() || path.hasDynamicSegments()) {
+        if (!isVanillaBlockEntity(be) || path == null || path.isEmpty() || path.hasDynamicSegments()) {
             return null;
         }
         List<CompiledPath.PathSegment> segs = path.segments();
@@ -1599,16 +1289,14 @@ public final class NbtRuntimeOps {
                     if (segs.size() == 2) {
                         return 1;
                     }
-                    //? if >=1.20.5 {
                     if (segs.size() >= 4
                             && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2 && "components".equals(k2.key())) {
                         ServerLevel sl = be.getLevel() instanceof ServerLevel l ? l : null;
-                        int cnt = tryFastItemStackComponentCount(sl, null, stack, segs, 2, null, List.of());
+                        int cnt = FabricItemNbtCompat.tryFastItemStackComponentCount(sl, null, stack, segs, 2, null, List.of());
                         if (cnt >= 0) {
                             return cnt;
                         }
                     }
-                    //? }
                 }
             }
         }
@@ -2033,34 +1721,13 @@ public final class NbtRuntimeOps {
             }
             return false;
         }
-        //? if >=1.20.5 {
-        if ("item".equals(k) || "Item".equals(k) || "SelectedItem".equals(k)) {
-            ItemStack stack = resolveEntityItemStackFast(e, k);
-            if (stack != null) {
-                return finishDataGetFromItemStackPath(state, level, e, stack, segs, 1, hasScale, scale);
-            }
-        }
-        //? if >=1.21.6 {
-        if ("equipment".equals(k) && e instanceof LivingEntity living
-                && segs.size() >= 3 && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey slotKey) {
-            EquipmentSlot slot = EquipmentSlot.CODEC.byName(slotKey.key());
-            if (slot == null || (e instanceof Player && slot == EquipmentSlot.MAINHAND)) {
-                preserveEntityFastReadSideEffects(e);
-                state.lastSuccess = false; state.lastResult = 0; return true;
-            }
-            ItemStack stack = living.getItemBySlot(slot);
-            preserveEntityFastReadSideEffects(e);
-            return finishDataGetFromItemStackPath(state, level, e, stack, segs, 2, hasScale, scale);
-        }
-        //? }
-        //? }
-        return false;
+        return FabricItemNbtCompat.tryFastReadEntityItemStackScalar(state, level, e, segs, hasScale, scale);
     }
 
     private static boolean tryFastReadBlockEntityScalarResult(
             JitExecState state, ServerLevel level, BlockEntity be, CompiledPath path, boolean hasScale, double scale
     ) {
-        if (path == null || path.isEmpty() || path.hasDynamicSegments()) {
+        if (!isVanillaBlockEntity(be) || path == null || path.isEmpty() || path.hasDynamicSegments()) {
             return false;
         }
         List<CompiledPath.PathSegment> segs = path.segments();
@@ -2088,15 +1755,9 @@ public final class NbtRuntimeOps {
         }
         if (be instanceof RandomizableContainer rc) {
             if ("LootTable".equals(top) && segs.size() == 1) {
-                var loot = rc.getLootTable();
-                if (loot == null || hasScale) { state.lastSuccess = false; state.lastResult = 0; return true; }
-                //? if >=1.21.11 {
-                state.lastResult = loot.identifier().toString().length();
-                //? } else if >=1.20.5 {
-                //state.lastResult = loot.location().toString().length();
-                //? } else {
-                //state.lastResult = loot.toString().length();
-                //? }
+                String lootId = TurboItemNbtCompat.getContainerLootTableId(rc);
+                if (lootId == null || hasScale) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                state.lastResult = lootId.length();
                 state.lastSuccess = true;
                 return true;
             }
@@ -2106,74 +1767,20 @@ public final class NbtRuntimeOps {
                 }
                 return finishDataGetNumeric(state, rc.getLootTableSeed(), hasScale, scale);
             }
-            //? if >=1.20.5 {
-            if ("Items".equals(top) && be instanceof RandomizableContainerBlockEntity && rc.getLootTable() == null
-                    && segs.size() >= 3
-                    && segs.get(1) instanceof CompiledPath.PathSegment.FilteredList fl
-                    && fl.filter().size() == 1 && fl.filter().get("Slot") instanceof NbtValue.NbtByte sb) {
-                int slot = sb.value() & 0xFF;
-                if (slot < 0 || slot >= rc.getContainerSize()) {
-                    state.lastSuccess = false; state.lastResult = 0; return true;
-                }
-                ItemStack stack = rc.getItem(slot);
-                if (stack.isEmpty()) {
-                    state.lastSuccess = false; state.lastResult = 0; return true;
-                }
-                if (segs.size() == 3 && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2 && "Slot".equals(k2.key())) {
-                    return finishDataGetNumeric(state, (byte) slot, hasScale, scale);
-                }
-                return finishDataGetFromItemStackPath(state, level, null, stack, segs, 2, hasScale, scale);
-            }
-            //? }
-        }
-        return false;
-    }
-
-    //? if >=1.20.5 {
-    private static boolean finishDataGetFromItemStackPath(
-            JitExecState state, ServerLevel level, Entity owner, ItemStack stack,
-            List<CompiledPath.PathSegment> segs, int baseIdx,
-            boolean hasScale, double scale
-    ) {
-        if (stack == null || stack.isEmpty()) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return true;
-        }
-        if (segs.size() == baseIdx + 1 && segs.get(baseIdx) instanceof CompiledPath.PathSegment.FieldKey k1) {
-            if ("count".equals(k1.key())) {
-                return finishDataGetNumeric(state, stack.getCount(), hasScale, scale);
-            }
-            if ("id".equals(k1.key())) {
-                if (hasScale) { state.lastSuccess = false; state.lastResult = 0; return true; }
-                state.lastSuccess = true;
-                state.lastResult = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().length();
-                return true;
-            }
-        }
-        if (segs.size() >= baseIdx + 2
-                && segs.get(baseIdx) instanceof CompiledPath.PathSegment.FieldKey k1 && "components".equals(k1.key())) {
-            Tag found = tryFastReadItemStackComponentTag(level, owner, stack, segs, baseIdx, false, true);
-            if (found == AMBIGUOUS_MATCH) {
-                state.lastSuccess = false;
-                state.lastResult = 0;
-                return true;
-            }
-            if (found != null) {
-                return finishDataGetFromTag(state, found, hasScale, scale);
+            if ("Items".equals(top)) {
+                return FabricItemNbtCompat.tryFastReadBlockEntityItemSlotScalar(state, level, be, rc, segs, hasScale, scale);
             }
         }
         return false;
     }
-    //? }
 
-    private static boolean finishDataGetNumeric(JitExecState state, double val, boolean hasScale, double scale) {
+    static boolean finishDataGetNumeric(JitExecState state, double val, boolean hasScale, double scale) {
         state.lastSuccess = true;
         state.lastResult = Mth.floor(hasScale ? (val * scale) : val);
         return true;
     }
 
-    private static boolean finishDataGetFromTag(JitExecState state, Tag found, boolean hasScale, double scale) {
+    static boolean finishDataGetFromTag(JitExecState state, Tag found, boolean hasScale, double scale) {
         if (found == null || found instanceof EndTag) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -2258,44 +1865,11 @@ public final class NbtRuntimeOps {
         }
 
         // Carrier 2: ItemStack count & components."minecraft:custom_data" on Item / item / equipment.<slot>
-        //? if >=1.20.5 {
-        if (("Item".equals(k) || "item".equals(k)) && segs.size() >= 2) {
-            ItemStack curStack = resolveEntityItemStackFast(e, k);
-            if (curStack != null && !curStack.isEmpty()) {
-                ItemStack updated = tryFastMutateItemStackPath(
-                        level, curStack, segs, 1, op, singleLiteral, vals, insertIdx, ownedValue, macroArgs, paramNames);
-                if (updated == ItemStack.EMPTY) return 0;
-                if (updated != null) {
-                    if ("Item".equals(k) && e instanceof ItemEntity ie) {
-                        ie.setItem(updated);
-                        return 1;
-                    }
-                    if ("item".equals(k) && e instanceof Display.ItemDisplay id) {
-                        SlotAccess sa = id.getSlot(0);
-                        if (sa != null && sa.set(updated)) return 1;
-                    }
-                }
-            }
+        int itemWrite = FabricItemNbtCompat.tryFastWriteEntityItemStackPath(
+                level, e, segs, op, singleLiteral, vals, insertIdx, ownedValue, macroArgs, paramNames);
+        if (itemWrite >= 0) {
+            return itemWrite;
         }
-        //? if >=1.21.6 {
-        if ("equipment".equals(k) && e instanceof LivingEntity living && segs.size() >= 3
-                && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey slotKey) {
-            EquipmentSlot slot = EquipmentSlot.CODEC.byName(slotKey.key());
-            if (slot != null) {
-                ItemStack curStack = living.getItemBySlot(slot);
-                if (curStack != null && !curStack.isEmpty()) {
-                    ItemStack updated = tryFastMutateItemStackPath(
-                            level, curStack, segs, 2, op, singleLiteral, vals, insertIdx, ownedValue, macroArgs, paramNames);
-                    if (updated == ItemStack.EMPTY) return 0;
-                    if (updated != null) {
-                        living.setItemSlot(slot, updated);
-                        return 1;
-                    }
-                }
-            }
-        }
-        //? }
-        //? }
 
         // Carrier 3: Direct hot REMOVE & string SET fields (no saveWithoutId / Entity.load!)
         if (op == StorageOpKind.REMOVE && segs.size() == 1) {
@@ -2602,7 +2176,7 @@ public final class NbtRuntimeOps {
             Tag singleLiteral, List<Tag> vals, int insertIdx, boolean ownedValue,
             Object[] macroArgs, List<String> paramNames
     ) {
-        if (path == null || path.isEmpty() || path.hasDynamicSegments()) {
+        if (!isVanillaBlockEntity(be) || path == null || path.isEmpty() || path.hasDynamicSegments()) {
             return -1;
         }
         List<CompiledPath.PathSegment> segs = path.segments();
@@ -2708,9 +2282,8 @@ public final class NbtRuntimeOps {
                     notifyBlockEntityChanged(level, pos, be);
                     return 1;
                 }
-                //? if >=1.20.5 {
                 if (segs.size() >= 3) {
-                    ItemStack updated = tryFastMutateItemStackPath(
+                    ItemStack updated = FabricItemNbtCompat.tryFastMutateItemStackPath(
                             level, curStack, segs, 2, op, singleLiteral, vals, insertIdx, ownedValue, macroArgs, paramNames);
                     if (updated == ItemStack.EMPTY) return 0;
                     if (updated != null) {
@@ -2719,7 +2292,6 @@ public final class NbtRuntimeOps {
                         return 1;
                     }
                 }
-                //? }
             }
         }
 
@@ -2788,92 +2360,6 @@ public final class NbtRuntimeOps {
             level.sendBlockUpdated(be.getBlockPos(), bs, bs, 3);
         }
     }
-
-    //? if >=1.20.5 {
-    /**
-     * Mutates a copy of {@code stack} for {@code .count} (1..99) or {@code .components."minecraft:custom_data"[.<subpath>]}.
-     * Returns the updated non-empty {@link ItemStack} copy, {@link ItemStack#EMPTY} if definitively unchanged,
-     * or {@code null} to fall back to general serialization.
-     */
-    private static ItemStack tryFastMutateItemStackPath(
-            ServerLevel level, ItemStack stack, List<CompiledPath.PathSegment> segs, int baseIdx,
-            StorageOpKind op, Tag singleLiteral, List<Tag> vals, int insertIdx, boolean ownedValue,
-            Object[] macroArgs, List<String> paramNames
-    ) {
-        if (segs.size() == baseIdx + 1 && op == StorageOpKind.SET
-                && segs.get(baseIdx) instanceof CompiledPath.PathSegment.FieldKey k1 && "count".equals(k1.key())) {
-            Tag val = singleLiteral != null ? singleLiteral : (vals != null && !vals.isEmpty() ? vals.get(vals.size() - 1) : null);
-            if (!(val instanceof NumericTag nt)) return null;
-            int nv = tagInt(nt);
-            if (nv < 1 || nv > 99) return null; // out of ItemStack.CODEC [1..99] range -> fallback
-            if (stack.getCount() == nv) return ItemStack.EMPTY;
-            ItemStack copy = stack.copy();
-            copy.setCount(nv);
-            return copy;
-        }
-        if (segs.size() >= baseIdx + 2
-                && segs.get(baseIdx) instanceof CompiledPath.PathSegment.FieldKey k1 && "components".equals(k1.key())
-                && segs.get(baseIdx + 1) instanceof CompiledPath.PathSegment.FieldKey k2
-                && "minecraft:custom_data".equals(k2.key())) {
-            int subStart = baseIdx + 2;
-            if (hasComplexSegmentsFrom(segs, subStart)) return null;
-            Optional<? extends CustomData> patchOpt = stack.getComponentsPatch().get(DataComponents.CUSTOM_DATA);
-            CustomData curCd = (patchOpt != null && patchOpt.isPresent()) ? patchOpt.get() : null;
-            CompoundTag curTag = curCd != null ? readCustomDataUnsafe(curCd) : null;
-
-            CompiledPath subPath = subStart >= segs.size()
-                    ? new CompiledPath(List.of(new CompiledPath.PathSegment.FieldKey("cd")), "cd")
-                    : buildSubCompiledPath("cd", segs, subStart);
-
-            if (op == StorageOpKind.REMOVE) {
-                if (curTag == null) return ItemStack.EMPTY;
-                if (subStart >= segs.size()) {
-                    ItemStack copy = stack.copy();
-                    copy.remove(DataComponents.CUSTOM_DATA);
-                    return copy;
-                }
-                CompoundTag wrap = new CompoundTag();
-                wrap.put("cd", curTag.copy());
-                if (!removeMcTagPath(level, wrap, subPath, macroArgs, paramNames)) {
-                    return ItemStack.EMPTY;
-                }
-                Tag updated = wrap.get("cd");
-                if (updated != null && !(updated instanceof CompoundTag)) return null;
-                ItemStack copy = stack.copy();
-                CompoundTag updatedCmp = (CompoundTag) updated;
-                if (updatedCmp == null) {
-                    copy.remove(DataComponents.CUSTOM_DATA);
-                } else {
-                    copy.set(DataComponents.CUSTOM_DATA, CustomData.of(updatedCmp));
-                }
-                return copy;
-            }
-            CompoundTag wrap = new CompoundTag();
-            if (curTag != null) wrap.put("cd", curTag.copy());
-            boolean changed = singleLiteral != null
-                    ? modifyMcTagPath(level, wrap, subPath, op, singleLiteral, insertIdx, ownedValue, macroArgs, paramNames)
-                    : modifyMcTagPathAll(level, wrap, subPath, op, vals, insertIdx, ownedValue, macroArgs, paramNames);
-            if (!changed) return ItemStack.EMPTY;
-            Tag updated = wrap.get("cd");
-            if (!(updated instanceof CompoundTag updatedCmp)) return null;
-            ItemStack copy = stack.copy();
-            copy.set(DataComponents.CUSTOM_DATA, CustomData.of(updatedCmp));
-            return copy;
-        }
-        return null;
-    }
-
-    private static CompiledPath buildSubCompiledPath(
-            String rootKey, List<CompiledPath.PathSegment> segs, int startIdx
-    ) {
-        List<CompiledPath.PathSegment> sub = new ArrayList<>(segs.size() - startIdx + 1);
-        sub.add(new CompiledPath.PathSegment.FieldKey(rootKey));
-        for (int i = startIdx, n = segs.size(); i < n; i++) {
-            sub.add(segs.get(i));
-        }
-        return new CompiledPath(sub, rootKey);
-    }
-    //? }
 
     static Tag tryFastReadEntityNbtPath(ServerLevel level, Entity e, CompiledPath path) {
         return tryFastReadEntityNbtPath(level, e, path, true);
@@ -3036,53 +2522,8 @@ public final class NbtRuntimeOps {
             }
             return direct;
         }
-        //? if >=1.20.5 {
-        if ("item".equals(k) || "Item".equals(k) || "SelectedItem".equals(k)) {
-            ItemStack stack = resolveEntityItemStackFast(e, k);
-            if (stack != null && !stack.isEmpty()) {
-                Tag res = readItemStackPathFast(level, e, stack, segs, 1, copyMutable);
-                if (res != null) return res;
-            }
-        }
-        //? if >=1.21.6 {
-        if ("equipment".equals(k) && e instanceof LivingEntity living
-                && segs.size() >= 3 && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey slotKey) {
-            EquipmentSlot slot = EquipmentSlot.CODEC.byName(slotKey.key());
-            if (slot == null || (e instanceof Player && slot == EquipmentSlot.MAINHAND)) return null;
-            ItemStack stack = living.getItemBySlot(slot);
-            if (stack == null || stack.isEmpty()) return null;
-            Tag res = readItemStackPathFast(level, e, stack, segs, 2, copyMutable);
-            if (res != null) {
-                preserveEntityFastReadSideEffects(e);
-                return res;
-            }
-        }
-        //? }
-        //? }
-        return null;
+        return FabricItemNbtCompat.tryFastReadEntityItemStackPath(level, e, segs, copyMutable);
     }
-
-    //? if >=1.20.5 {
-    private static Tag readItemStackPathFast(
-            ServerLevel level, Entity owner, ItemStack stack,
-            List<CompiledPath.PathSegment> segs, int baseIdx, boolean copyMutable
-    ) {
-        if (segs.size() == baseIdx + 1 && segs.get(baseIdx) instanceof CompiledPath.PathSegment.FieldKey k1) {
-            if ("id".equals(k1.key())) {
-                return StringTag.valueOf(BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
-            }
-            if ("count".equals(k1.key())) {
-                return IntTag.valueOf(stack.getCount());
-            }
-        }
-        if (segs.size() >= baseIdx + 2
-                && segs.get(baseIdx) instanceof CompiledPath.PathSegment.FieldKey k1 && "components".equals(k1.key())) {
-            Tag found = tryFastReadItemStackComponentTag(level, owner, stack, segs, baseIdx, copyMutable, false);
-            return (found != null && found != AMBIGUOUS_MATCH) ? found : null;
-        }
-        return null;
-    }
-    //? }
 
     // =========================================================================
     // 3. NBT PATH TRAVERSAL & MUTATION (EXACT VANILLA PARITY)
@@ -3157,7 +2598,7 @@ public final class NbtRuntimeOps {
         return readDeterministicPathFrom(level, start, segs, 0, macroArgs, paramNames);
     }
 
-    private static Tag readDeterministicPathFrom(
+    static Tag readDeterministicPathFrom(
             ServerLevel level, Tag start, List<CompiledPath.PathSegment> segs, int startIdx,
             Object[] macroArgs, List<String> paramNames
     ) {
@@ -3212,7 +2653,7 @@ public final class NbtRuntimeOps {
         return hasMultiMatchSegmentFrom(segs, 0);
     }
 
-    private static boolean hasMultiMatchSegmentFrom(List<CompiledPath.PathSegment> segs, int startIdx) {
+    static boolean hasMultiMatchSegmentFrom(List<CompiledPath.PathSegment> segs, int startIdx) {
         for (int i = startIdx, n = segs.size(); i < n; i++) {
             CompiledPath.PathSegment s = segs.get(i);
             if (s instanceof CompiledPath.PathSegment.AllElements
@@ -3276,7 +2717,7 @@ public final class NbtRuntimeOps {
         return cur;
     }
 
-    private static void collectUniqueComplexMatch(
+    static void collectUniqueComplexMatch(
             ServerLevel level, Tag cur, List<CompiledPath.PathSegment> segs, int idx,
             Object[] macroArgs, List<String> paramNames, Tag[] holder
     ) {
@@ -3385,7 +2826,7 @@ public final class NbtRuntimeOps {
         out.add(cur);
     }
 
-    private static int countComplexMatches(
+    static int countComplexMatches(
             ServerLevel level, Tag cur, List<CompiledPath.PathSegment> segs, int idx,
             Object[] macroArgs, List<String> paramNames
     ) {
@@ -4507,7 +3948,7 @@ public final class NbtRuntimeOps {
         return hasComplexSegmentsFrom(path.segments(), 0);
     }
 
-    private static boolean hasComplexSegmentsFrom(List<CompiledPath.PathSegment> segs, int startIdx) {
+    static boolean hasComplexSegmentsFrom(List<CompiledPath.PathSegment> segs, int startIdx) {
         for (int i = startIdx; i < segs.size(); i++) {
             CompiledPath.PathSegment s = segs.get(i);
             if (!(s instanceof CompiledPath.PathSegment.FieldKey)
@@ -4703,9 +4144,7 @@ public final class NbtRuntimeOps {
                 Tag fast = (fe.path() != null && !fe.path().hasDynamicSegments())
                         ? tryFastReadEntityNbtPath(level, e, fe.path(), copyMutable) : null;
                 if (fast != null) yield List.of(fast);
-                //? if >=1.20.5 {
-                if (isDefinitivelyAbsentEntityComponentPath(level, e, fe.path())) yield List.of();
-                //? }
+                if (FabricItemNbtCompat.isDefinitivelyAbsentEntityComponentPath(level, e, fe.path())) yield List.of();
                 CompoundTag partial = saveEntityForCompiledPath(e, fe.path(), macroArgs, paramNames);
                 yield readAllMcTagPath(level, partial, fe.path(), macroArgs, paramNames);
             }
@@ -4804,9 +4243,7 @@ public final class NbtRuntimeOps {
                 }
                 Tag fast = fe.path().hasDynamicSegments() ? null : tryFastReadEntityNbtPath(level, e, fe.path(), copyMutable);
                 if (fast != null) yield fast;
-                //? if >=1.20.5 {
-                if (isDefinitivelyAbsentEntityComponentPath(level, e, fe.path())) yield null;
-                //? }
+                if (FabricItemNbtCompat.isDefinitivelyAbsentEntityComponentPath(level, e, fe.path())) yield null;
                 CompoundTag partial = saveEntityForCompiledPath(e, fe.path(), macroArgs, paramNames);
                 yield readMcTagPath(level, partial, fe.path(), macroArgs, paramNames);
             }

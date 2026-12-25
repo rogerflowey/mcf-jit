@@ -61,6 +61,12 @@ import static org.objectweb.asm.Opcodes.*;
 public final class McfBytecodeCompiler {
 
     public static final int DEFAULT_SPLIT_BUDGET_BYTES = 5500;
+    /**
+     * HotSpot C2 {@code HugeMethodLimit} (8,000 B) safety ceiling for Phase-1 fused macro entry
+     * methods ({@code tryExecute}). Exceeding this declines single-class fusion cleanly ({@code null})
+     * so callers fall back to per-line Tier-4 / Tier-1 instead of trapping mega-macros in C1.
+     */
+    public static final int MAX_FUSED_PHASE1_ENTRY_BYTES = 7_800;
 
     private static final AtomicInteger CLASS_SEQ = new AtomicInteger(1);
 
@@ -440,9 +446,12 @@ public final class McfBytecodeCompiler {
             try {
                 CompiledFusedArtifact unboxed = compileFusedSingleUnboxed(
                         full, resolver, fullNonProp, prologueSpec, holeTypes, needsLazyMacroArray, writeBackLastResult);
-                int bodySize = unboxed.methodBytecodeSizes().getOrDefault("runFused", 0);
                 int entrySize = unboxed.methodBytecodeSizes().getOrDefault(prologueSpec.entryMethodName(), 0);
-                if (bodySize <= splitBudgetBytes && entrySize <= 60_000) {
+                if (entrySize > MAX_FUSED_PHASE1_ENTRY_BYTES) {
+                    return null;
+                }
+                int bodySize = unboxed.methodBytecodeSizes().getOrDefault("runFused", 0);
+                if (bodySize <= splitBudgetBytes) {
                     return unboxed;
                 }
             } catch (MethodTooLargeException ignored) {
@@ -453,6 +462,10 @@ public final class McfBytecodeCompiler {
         try {
             CompiledFusedArtifact boxed = compileFusedSingleBoxed(
                     full, resolver, fullNonProp, prologueSpec, writeBackLastResult);
+            int entrySize = boxed.methodBytecodeSizes().getOrDefault(prologueSpec.entryMethodName(), 0);
+            if (entrySize > MAX_FUSED_PHASE1_ENTRY_BYTES) {
+                return null;
+            }
             int bodySize = boxed.methodBytecodeSizes().getOrDefault("runMacro", 0);
             if (bodySize <= splitBudgetBytes) {
                 return boxed;
@@ -462,12 +475,21 @@ public final class McfBytecodeCompiler {
         }
 
         String className = makeClassName(fn.id());
-        CompiledArtifact outlined = CfgMethodOutliner.compileOutlinedFunction(
-                this, full, resolver, className, "runMacro", true, splitBudgetBytes, fullNonProp, prologueSpec);
-        return new CompiledFusedArtifact(
-                fn.id(), className, prologueSpec.entryMethodName(),
-                outlined.bytecode(), outlined.constPool(), full,
-                false, outlined.methodCount(), outlined.methodBytecodeSizes());
+        try {
+            CompiledArtifact outlined = CfgMethodOutliner.compileOutlinedFunction(
+                    this, full, resolver, className, "runMacro", true, splitBudgetBytes, fullNonProp, prologueSpec);
+            int entrySize = outlined.methodBytecodeSizes().getOrDefault(prologueSpec.entryMethodName(), 0);
+            if (entrySize > MAX_FUSED_PHASE1_ENTRY_BYTES) {
+                return null;
+            }
+            return new CompiledFusedArtifact(
+                    fn.id(), className, prologueSpec.entryMethodName(),
+                    outlined.bytecode(), outlined.constPool(), full,
+                    false, outlined.methodCount(), outlined.methodBytecodeSizes());
+        } catch (MethodTooLargeException ignored) {
+            // Phase-1 prologue exceeded the 64 KB JVM method limit -> decline single-class fusion cleanly
+            return null;
+        }
     }
 
     private CompiledFusedArtifact compileFusedSingleUnboxed(

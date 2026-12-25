@@ -11,18 +11,11 @@ import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityAnchorArgument;
-//? if <1.20.5 {
-//import net.minecraft.commands.arguments.SlotArgument;
-//? }
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.commands.arguments.item.ItemInput;
-import net.minecraft.commands.arguments.item.ItemParser;
 import net.minecraft.commands.arguments.item.ItemPredicateArgument;
 import net.minecraft.core.BlockPos;
-//? if >=1.20.5 {
-import net.minecraft.core.component.DataComponents;
-//? }
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.*;
@@ -36,11 +29,8 @@ import net.minecraft.util.Mth;
 import net.minecraft.util.ProblemReporter;
 //? }
 //? if >=1.21.2 {
-import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.Relative;
 import net.minecraft.world.level.portal.TeleportTransition;
-//? } else {
-//import net.minecraft.world.entity.MobSpawnType;
 //? }
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.entity.Display;
@@ -51,12 +41,6 @@ import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.PathfinderMob;
 import net.minecraft.world.entity.SlotAccess;
 import net.minecraft.world.entity.player.Player;
-//? if >=1.20.5 {
-import net.minecraft.world.inventory.SlotRange;
-import net.minecraft.world.inventory.SlotRanges;
-import net.minecraft.world.item.Item;
-import net.minecraft.world.item.component.CustomData;
-//? }
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 //? if >=1.21.6 {
@@ -1044,35 +1028,8 @@ public final class EntityRuntimeOps {
         if (level.getDifficulty() == Difficulty.PEACEFUL && !type.isAllowedInPeaceful()) return null;
         //? }
 
-        //? if >=1.21.5 {
-        Entity entity = type.create(level, EntitySpawnReason.COMMAND);
+        Entity entity = FabricItemNbtCompat.createAndFinalizeSummonedEntity(type, level, x, y, z);
         if (entity == null) return null;
-        entity.snapTo(x, y, z, entity.getYRot(), entity.getXRot());
-        if (entity instanceof Mob mob) {
-            mob.finalizeSpawn(level, level.getCurrentDifficultyAt(mob.blockPosition()), EntitySpawnReason.COMMAND, null);
-        }
-        //? } else if >=1.21.2 {
-        //Entity entity = type.create(level, EntitySpawnReason.COMMAND);
-        //if (entity == null) return null;
-        //entity.moveTo(x, y, z, entity.getYRot(), entity.getXRot());
-        //if (entity instanceof Mob mob) {
-        //    mob.finalizeSpawn(level, level.getCurrentDifficultyAt(mob.blockPosition()), EntitySpawnReason.COMMAND, null);
-        //}
-        //? } else if >=1.20.5 {
-        //Entity entity = type.create(level);
-        //if (entity == null) return null;
-        //entity.moveTo(x, y, z, entity.getYRot(), entity.getXRot());
-        //if (entity instanceof Mob mob) {
-        //    mob.finalizeSpawn(level, level.getCurrentDifficultyAt(mob.blockPosition()), MobSpawnType.COMMAND, null);
-        //}
-        //? } else {
-        //Entity entity = type.create(level);
-        //if (entity == null) return null;
-        //entity.moveTo(x, y, z, entity.getYRot(), entity.getXRot());
-        //if (entity instanceof Mob mob) {
-        //    mob.finalizeSpawn(level, level.getCurrentDifficultyAt(mob.blockPosition()), MobSpawnType.COMMAND, null, null);
-        //}
-        //? }
         if (!level.tryAddFreshEntityWithPassengers(entity)) {
             return null;
         }
@@ -1415,431 +1372,9 @@ public final class EntityRuntimeOps {
         return entry;
     }
 
-    //? if >=1.20.5 {
-    /**
-     * Direct zero-{@code itable-stub} matcher for the most common {@code execute if items}
-     * predicates ({@code *}, item ID, {@code #item_tag}, plus optional {@code custom_data~{...}},
-     * {@code custom_data={...}}, {@code custom_data}, {@code !custom_data}, and {@code count}
-     * clauses) with 100% Vanilla {@link ItemPredicateArgument} parity.
-     */
-    static final class FastItemMatcher implements Predicate<ItemStack> {
-        private static final int CLAUSE_CD_PARTIAL = 0;
-        private static final int CLAUSE_CD_EXACT = 1;
-        private static final int CLAUSE_CD_EXISTS = 2;
-        private static final int CLAUSE_COUNT_RANGE = 3;
-
-        private record Clause(
-                int kind,
-                boolean negated,
-                @Nullable CompoundTag expectedTag,
-                @Nullable CustomData expectedCustomData,
-                int minCount,
-                int maxCount
-        ) {}
-
-        @Nullable private final Item exactItem;
-        @Nullable private final TagKey<Item> itemTag;
-        @Nullable private final Clause[] clauses;
-
-        private FastItemMatcher(
-                @Nullable Item exactItem,
-                @Nullable TagKey<Item> itemTag,
-                @Nullable Clause[] clauses
-        ) {
-            this.exactItem = exactItem;
-            this.itemTag = itemTag;
-            this.clauses = clauses;
-        }
-
-        @Override
-        public boolean test(ItemStack stack) {
-            if (stack == null) {
-                return false;
-            }
-            if (this.exactItem != null && !stack.is(this.exactItem)) {
-                return false;
-            }
-            if (this.itemTag != null && !stack.is(this.itemTag)) {
-                return false;
-            }
-            Clause[] cs = this.clauses;
-            if (cs != null) {
-                for (int i = 0; i < cs.length; i++) {
-                    Clause c = cs[i];
-                    boolean matched;
-                    switch (c.kind) {
-                        case CLAUSE_CD_PARTIAL -> {
-                            CompoundTag exp = c.expectedTag;
-                            if (exp == null || exp.isEmpty()) {
-                                // Matches Vanilla NbtPredicate.matches(DataComponentGetter):
-                                // CustomData.EMPTY.matchedBy({}) == true!
-                                matched = true;
-                            } else {
-                                CustomData cd = stack.get(DataComponents.CUSTOM_DATA);
-                                CompoundTag actual = EntityNbtFilterBridge.readCustomDataReadOnly(cd);
-                                matched = actual != null && NbtUtils.compareNbt(exp, actual, true);
-                            }
-                        }
-                        case CLAUSE_CD_EXACT -> {
-                            CustomData cd = stack.get(DataComponents.CUSTOM_DATA);
-                            matched = c.expectedCustomData != null && c.expectedCustomData.equals(cd);
-                        }
-                        case CLAUSE_CD_EXISTS -> matched = stack.has(DataComponents.CUSTOM_DATA);
-                        case CLAUSE_COUNT_RANGE -> {
-                            int cnt = stack.getCount();
-                            matched = cnt >= c.minCount && cnt <= c.maxCount;
-                        }
-                        default -> matched = false;
-                    }
-                    if (c.negated ? matched : !matched) {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
-
-        @Nullable
-        static FastItemMatcher tryCompile(@Nullable String raw) {
-            if (raw == null) return null;
-            String s = raw.trim();
-            if (s.isEmpty()) return null;
-
-            int bracketIdx = s.indexOf('[');
-            String targetStr;
-            String bracketBody = null;
-            if (bracketIdx >= 0) {
-                if (!s.endsWith("]")) return null;
-                targetStr = s.substring(0, bracketIdx).trim();
-                bracketBody = s.substring(bracketIdx + 1, s.length() - 1).trim();
-                if (bracketBody.isEmpty()) return null;
-            } else {
-                targetStr = s;
-            }
-
-            Item exactItem = null;
-            TagKey<Item> itemTag = null;
-            if ("*".equals(targetStr)) {
-                // Match any non-empty item
-            } else if (targetStr.startsWith("#")) {
-                String tagIdStr = targetStr.substring(1);
-                if (tagIdStr.isEmpty() || hasWhitespace(tagIdStr)) return null;
-                var id = McIds.tryParse(tagIdStr);
-                if (id == null) return null;
-                itemTag = TagKey.create(Registries.ITEM, id);
-            } else {
-                if (targetStr.isEmpty() || hasWhitespace(targetStr)) return null;
-                var id = McIds.tryParse(targetStr);
-                if (id == null) return null;
-                exactItem = BuiltInRegistries.ITEM.getOptional(id).orElse(null);
-                if (exactItem == null) return null;
-            }
-
-            if (bracketBody == null) {
-                return new FastItemMatcher(exactItem, itemTag, null);
-            }
-
-            List<String> parts = splitTopLevelClauses(bracketBody);
-            if (parts == null || parts.isEmpty()) {
-                return null;
-            }
-            Clause[] clauses = new Clause[parts.size()];
-            for (int i = 0; i < parts.size(); i++) {
-                Clause parsed = parseClause(parts.get(i));
-                if (parsed == null) {
-                    return null;
-                }
-                clauses[i] = parsed;
-            }
-            return new FastItemMatcher(exactItem, itemTag, clauses);
-        }
-
-        private static boolean hasWhitespace(String s) {
-            for (int i = 0; i < s.length(); i++) {
-                if (Character.isWhitespace(s.charAt(i))) return true;
-            }
-            return false;
-        }
-
-        @Nullable
-        private static List<String> splitTopLevelClauses(String body) {
-            List<String> out = new ArrayList<>(2);
-            int braceDepth = 0;
-            int bracketDepth = 0;
-            char quote = 0;
-            int start = 0;
-            for (int i = 0; i < body.length(); i++) {
-                char c = body.charAt(i);
-                if (quote != 0) {
-                    if (c == '\\') {
-                        i++;
-                    } else if (c == quote) {
-                        quote = 0;
-                    }
-                    continue;
-                }
-                if (c == '"' || c == '\'') {
-                    quote = c;
-                } else if (c == '{') {
-                    braceDepth++;
-                } else if (c == '}') {
-                    if (--braceDepth < 0) return null;
-                } else if (c == '[') {
-                    bracketDepth++;
-                } else if (c == ']') {
-                    if (--bracketDepth < 0) return null;
-                } else if (braceDepth == 0 && bracketDepth == 0) {
-                    if (c == '|') {
-                        // Disjunction -> defer cleanly to Vanilla ItemPredicateArgument
-                        return null;
-                    }
-                    if (c == ',') {
-                        String part = body.substring(start, i).trim();
-                        if (part.isEmpty()) return null;
-                        out.add(part);
-                        start = i + 1;
-                    }
-                }
-            }
-            if (quote != 0 || braceDepth != 0 || bracketDepth != 0) {
-                return null;
-            }
-            String last = body.substring(start).trim();
-            if (last.isEmpty()) return null;
-            out.add(last);
-            return out;
-        }
-
-        @Nullable
-        private static Clause parseClause(String rawClause) {
-            String s = rawClause.trim();
-            if (s.isEmpty()) return null;
-            boolean negated = false;
-            if (s.charAt(0) == '!') {
-                negated = true;
-                s = s.substring(1).trim();
-                if (s.isEmpty()) return null;
-            }
-            int opIdx = -1;
-            char op = 0;
-            for (int i = 0; i < s.length(); i++) {
-                char c = s.charAt(i);
-                if (c == '~' || c == '=') {
-                    opIdx = i;
-                    op = c;
-                    break;
-                }
-            }
-            if (opIdx < 0) {
-                String key = stripMinecraftNamespace(s);
-                if ("custom_data".equals(key)) {
-                    return new Clause(CLAUSE_CD_EXISTS, negated, null, null, 0, 0);
-                }
-                return null;
-            }
-            String key = stripMinecraftNamespace(s.substring(0, opIdx).trim());
-            String valStr = s.substring(opIdx + 1).trim();
-            if (valStr.isEmpty()) return null;
-
-            if ("custom_data".equals(key)) {
-                CompoundTag parsed = parseStrictCompound(valStr);
-                if (parsed == null) return null;
-                if (op == '~') {
-                    return new Clause(CLAUSE_CD_PARTIAL, negated, parsed, null, 0, 0);
-                }
-                return new Clause(CLAUSE_CD_EXACT, negated, null, CustomData.of(parsed), 0, 0);
-            }
-            if ("count".equals(key)) {
-                if (op == '=') {
-                    Integer exact = parseNonNegativeInt(valStr);
-                    if (exact == null || exact <= 0) return null;
-                    return new Clause(CLAUSE_COUNT_RANGE, negated, null, null, exact, exact);
-                }
-                if (op == '~') {
-                    return parseCountRangeClause(valStr, negated);
-                }
-            }
-            return null;
-        }
-
-        private static String stripMinecraftNamespace(String key) {
-            return key.startsWith("minecraft:") ? key.substring("minecraft:".length()) : key;
-        }
-
-        @Nullable
-        private static CompoundTag parseStrictCompound(String snbt) {
-            if (snbt.isEmpty() || snbt.charAt(0) != '{') {
-                return null;
-            }
-            try {
-                //? if >=1.21.5 {
-                return TagParser.parseCompoundFully(snbt);
-                //? } else {
-                //StringReader reader = new StringReader(snbt);
-                //CompoundTag tag = new TagParser(reader).readStruct();
-                //reader.skipWhitespace();
-                //return reader.canRead() ? null : tag;
-                //? }
-            } catch (Exception ignored) {
-                return null;
-            }
-        }
-
-        @Nullable
-        private static Integer parseNonNegativeInt(String s) {
-            if (s.isEmpty()) return null;
-            for (int i = 0; i < s.length(); i++) {
-                char c = s.charAt(i);
-                if (c < '0' || c > '9') return null;
-            }
-            try {
-                return Integer.parseInt(s);
-            } catch (NumberFormatException ignored) {
-                return null;
-            }
-        }
-
-        @Nullable
-        private static Clause parseCountRangeClause(String s, boolean negated) {
-            if (!s.isEmpty() && s.charAt(0) == '{') {
-                CompoundTag tag = parseStrictCompound(s);
-                if (tag == null) return null;
-                //? if >=1.21.5 {
-                Set<String> keys = tag.keySet();
-                //? } else {
-                //Set<String> keys = tag.getAllKeys();
-                //? }
-                int min = Integer.MIN_VALUE;
-                int max = Integer.MAX_VALUE;
-                for (String k : keys) {
-                    Tag v = tag.get(k);
-                    if (!(v instanceof IntTag || v instanceof ShortTag || v instanceof ByteTag)) {
-                        return null;
-                    }
-                    int iv = NbtRuntimeOps.tagInt((NumericTag) v);
-                    if ("min".equals(k)) {
-                        min = iv;
-                    } else if ("max".equals(k)) {
-                        max = iv;
-                    } else {
-                        return null;
-                    }
-                }
-                if (min > max) return null;
-                return new Clause(CLAUSE_COUNT_RANGE, negated, null, null, min, max);
-            }
-            Integer exact = parseNonNegativeInt(s);
-            if (exact == null) return null;
-            return new Clause(CLAUSE_COUNT_RANGE, negated, null, null, exact, exact);
-        }
+    static Object linkItemCheckSpec(ServerRuntimeCaches caches, ItemCheckSpec spec) {
+        return FabricItemNbtCompat.linkItemCheckSpec(caches, spec);
     }
-
-    /**
-     * Link-time bound carrier for {@link ItemCheckSpec} stored directly in hidden-class
-     * {@code classData}: zero per-call {@code SlotRanges.nameToIds}, zero {@code CompactBoundedCache},
-     * and zero {@code itable stub} when {@link #fastMatcher} applies.
-     */
-    static final class LinkedItemCheckSlot {
-        @Nullable final EntityRef targetRef;
-        final boolean isSelf;
-        @Nullable final SelectorRuntimeOps.CompiledSelector compiledSelector;
-        final int[] slotIds;
-        final int singleSlotId;
-        @Nullable final FastItemMatcher fastMatcher;
-        final String itemPredRaw;
-        volatile ServerRuntimeCaches cachedOwner;
-        volatile long cachedEpoch;
-        volatile Predicate<ItemStack> cachedFallbackPred;
-
-        LinkedItemCheckSlot(
-                @Nullable EntityRef targetRef,
-                boolean isSelf,
-                @Nullable SelectorRuntimeOps.CompiledSelector compiledSelector,
-                @Nullable int[] slotIds,
-                @Nullable FastItemMatcher fastMatcher,
-                String itemPredRaw
-        ) {
-            this.targetRef = targetRef;
-            this.isSelf = isSelf;
-            this.compiledSelector = compiledSelector;
-            this.slotIds = slotIds;
-            this.singleSlotId = (slotIds != null && slotIds.length == 1) ? slotIds[0] : -1;
-            this.fastMatcher = fastMatcher;
-            this.itemPredRaw = itemPredRaw;
-        }
-
-        Predicate<ItemStack> resolvePredicate(ServerLevel level) {
-            FastItemMatcher fm = this.fastMatcher;
-            if (fm != null) {
-                return fm;
-            }
-            ServerRuntimeCaches caches = ServerRuntimeCaches.forLevelOrNull(level);
-            if (caches != null) {
-                long epoch = caches.reloadEpoch.get();
-                Predicate<ItemStack> cached = this.cachedFallbackPred;
-                if (cached != null && this.cachedOwner == caches && this.cachedEpoch == epoch) {
-                    return cached;
-                }
-                Predicate<ItemStack> resolved = resolveItemPredicate(level, this.itemPredRaw);
-                this.cachedOwner = caches;
-                this.cachedEpoch = epoch;
-                this.cachedFallbackPred = resolved;
-                return resolved;
-            }
-            return resolveItemPredicate(level, this.itemPredRaw);
-        }
-    }
-
-    static LinkedItemCheckSlot linkItemCheckSpec(ServerRuntimeCaches caches, ItemCheckSpec spec) {
-        EntityRef ref = spec.targetRef();
-        boolean isSelf = (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal);
-        SelectorRuntimeOps.CompiledSelector compiledSel = (ref instanceof EntityRef.SingleSelector ss)
-                ? SelectorRuntimeOps.compileSelector(caches, ss.selector())
-                : null;
-        SlotRange sr = SlotRanges.nameToIds(spec.slotSpec());
-        int[] slotIds = null;
-        if (sr != null) {
-            var ids = sr.slots();
-            int len = ids.size();
-            slotIds = new int[len];
-            for (int i = 0; i < len; i++) {
-                slotIds[i] = ids.getInt(i);
-            }
-        }
-        FastItemMatcher fastMatcher = FastItemMatcher.tryCompile(spec.itemPred());
-        return new LinkedItemCheckSlot(ref, isSelf, compiledSel, slotIds, fastMatcher, spec.itemPred());
-    }
-
-    private static int countEntitySlotsFast(Entity e, LinkedItemCheckSlot slot, Predicate<ItemStack> pred) {
-        int single = slot.singleSlotId;
-        if (single >= 0) {
-            SlotAccess sa = e.getSlot(single);
-            if (sa != null) {
-                ItemStack stack = sa.get();
-                if (!stack.isEmpty() && pred.test(stack)) {
-                    return stack.getCount();
-                }
-            }
-            return 0;
-        }
-        int total = 0;
-        int[] ids = slot.slotIds;
-        for (int i = 0; i < ids.length; i++) {
-            SlotAccess sa = e.getSlot(ids[i]);
-            if (sa != null) {
-                ItemStack stack = sa.get();
-                if (!stack.isEmpty() && pred.test(stack)) {
-                    total += stack.getCount();
-                }
-            }
-        }
-        return total;
-    }
-    //? } else {
-    //static Object linkItemCheckSpec(ServerRuntimeCaches caches, ItemCheckSpec spec) {
-    //    return spec;
-    //}
-    //? }
 
     public static int checkEntityItemsSlot(
             ServerLevel level,
@@ -1847,37 +1382,7 @@ public final class EntityRuntimeOps {
             double x, double y, double z,
             Object slotObj
     ) {
-        //? if >=1.20.5 {
-        if (slotObj instanceof LinkedItemCheckSlot slot) {
-            if (slot.slotIds == null) return -1;
-            Predicate<ItemStack> pred = slot.resolvePredicate(level);
-            if (pred == null) return -1;
-            if (slot.isSelf) {
-                return exec == null ? -1 : countEntitySlotsFast(exec, slot, pred);
-            }
-            List<Entity> targets;
-            if (slot.compiledSelector != null) {
-                targets = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, x, y, z, slot.compiledSelector, false);
-            } else if (slot.targetRef != null) {
-                Entity e = SelectorRuntimeOps.resolveEntityRef(slot.targetRef, level, exec, x, y, z, null, List.of());
-                targets = e == null ? List.of() : List.of(e);
-            } else {
-                return -1;
-            }
-            if (targets.isEmpty()) return -1;
-            int total = 0;
-            for (int t = 0, n = targets.size(); t < n; t++) {
-                total += countEntitySlotsFast(targets.get(t), slot, pred);
-            }
-            return total;
-        }
-        if (slotObj instanceof ItemCheckSpec spec) {
-            return checkEntityItems(level, exec, x, y, z, spec.targetRef(), spec.slotSpec(), spec.itemPred());
-        }
-        return -1;
-        //? } else {
-        //return -1;
-        //? }
+        return FabricItemNbtCompat.checkEntityItemsSlot(level, exec, x, y, z, slotObj);
     }
 
     public static int checkEntityItems(
@@ -1888,54 +1393,7 @@ public final class EntityRuntimeOps {
             String slotSpec,
             String itemPredRaw
     ) {
-        //? if >=1.20.5 {
-        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
-        SlotRange slotRange = caches.slotRangeCached(slotSpec);
-        if (slotRange == null) return -1;
-        Predicate<ItemStack> pred = caches.fastItemPredicateGet(itemPredRaw);
-        if (pred == null) {
-            pred = resolveItemPredicate(level, itemPredRaw);
-            if (pred != null) {
-                caches.fastItemPredicatePut(itemPredRaw, pred);
-            }
-        }
-        if (pred == null) return -1;
-
-        List<Entity> targets;
-        if (targetRefObj instanceof SelectorRuntimeOps.LinkedSingleSelectorRef linked) {
-            targets = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, x, y, z, linked.compiled(), false);
-        } else if (targetRefObj instanceof EntityRef ref) {
-            if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
-                targets = exec == null ? List.of() : List.of(exec);
-            } else if (ref instanceof EntityRef.SingleSelector ss) {
-                targets = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, ss.selector(), false);
-            } else {
-                Entity e = SelectorRuntimeOps.resolveEntityRef(ref, level, exec, x, y, z, null, List.of());
-                targets = e == null ? List.of() : List.of(e);
-            }
-        } else {
-            return -1;
-        }
-        if (targets.isEmpty()) return -1;
-
-        int total = 0;
-        var slotIds = slotRange.slots();
-        for (int t = 0; t < targets.size(); t++) {
-            Entity e = targets.get(t);
-            for (int i = 0; i < slotIds.size(); i++) {
-                SlotAccess sa = e.getSlot(slotIds.getInt(i));
-                if (sa != null) {
-                    ItemStack stack = sa.get();
-                    if (!stack.isEmpty() && pred.test(stack)) {
-                        total += stack.getCount();
-                    }
-                }
-            }
-        }
-        return total;
-        //? } else {
-        //return -1;
-        //? }
+        return FabricItemNbtCompat.checkEntityItems(level, exec, x, y, z, targetRefObj, slotSpec, itemPredRaw);
     }
 
     public static void invokeItemEntityOp(
@@ -1977,29 +1435,16 @@ public final class EntityRuntimeOps {
     }
 
     private static int resolveSingleSlotId(String slotSpec) {
-        //? if >=1.20.5 {
-        SlotRange slotRange = SlotRanges.nameToIds(slotSpec);
-        return (slotRange != null && slotRange.size() == 1) ? slotRange.slots().getInt(0) : -1;
-        //? } else {
-        //try {
-        //    StringReader reader = new StringReader(slotSpec);
-        //    Integer id = SlotArgument.slot().parse(reader);
-        //    return (id != null && !reader.canRead()) ? id : -1;
-        //} catch (Exception ignored) {
-        //    return -1;
-        //}
-        //? }
+        return FabricItemNbtCompat.resolveSingleSlotId(slotSpec);
     }
 
     static Predicate<ItemStack> resolveItemPredicate(ServerLevel level, String raw) {
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
         return caches.itemPredicates.computeIfAbsent(raw, s -> {
-            //? if >=1.20.5 {
-            FastItemMatcher fast = FastItemMatcher.tryCompile(s);
+            Predicate<ItemStack> fast = FabricItemNbtCompat.tryCompileFastItemMatcher(s);
             if (fast != null) {
                 return fast;
             }
-            //? }
             try {
                 CommandBuildContext ctx = Commands.createValidationContext(level.registryAccess());
                 return ItemPredicateArgument.itemPredicate(ctx).parse(new StringReader(s));
@@ -2011,20 +1456,7 @@ public final class EntityRuntimeOps {
 
     private static Optional<ItemInput> parseItemCached(ServerLevel level, String spec) {
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
-        Optional<ItemInput> opt = caches.itemSpecs.computeIfAbsent(spec, s -> {
-            try {
-                //? if >=1.20.5 {
-                ItemParser.ItemResult res = new ItemParser(level.registryAccess()).parse(new StringReader(s));
-                return Optional.of(new ItemInput(res.item(), res.components()));
-                //? } else {
-                //ItemParser.ItemResult res = ItemParser.parseForItem(
-                //        level.registryAccess().lookupOrThrow(Registries.ITEM), new StringReader(s));
-                //return Optional.of(new ItemInput(res.item(), res.nbt()));
-                //? }
-            } catch (Exception e) {
-                return Optional.empty();
-            }
-        });
+        Optional<ItemInput> opt = caches.itemSpecs.computeIfAbsent(spec, s -> FabricItemNbtCompat.parseItemSpec(level, s));
         return opt != null ? opt : Optional.empty();
     }
 }

@@ -174,6 +174,8 @@ class TrackDParityAndPerfTest {
         f.setAccessible(true);
         UNSAFE = (Unsafe) f.get(null);
         TurboConfig.setAllEnabled(true);
+        NbtRuntimeOps.registerTestTrustedBlockEntityClass(SpyChest.class);
+        NbtRuntimeOps.registerTestTrustedBlockEntityClass(SpyShulker.class);
     }
 
     @AfterEach
@@ -858,6 +860,120 @@ class TrackDParityAndPerfTest {
         //? }
     }
 
+    private static final class ModdedIronChest extends ChestBlockEntity {
+        int saveAdditionalCalls;
+        int loadAdditionalCalls;
+        int customTier = 7;
+
+        ModdedIronChest(StubLevel level, BlockPos pos) {
+            super(pos, Blocks.CHEST.defaultBlockState());
+            setLevel(level);
+        }
+
+        //? if >=1.21.6 {
+        @Override
+        protected void saveAdditional(net.minecraft.world.level.storage.ValueOutput out) {
+            saveAdditionalCalls++;
+            super.saveAdditional(out);
+            out.putInt("iron_tier", customTier);
+            out.putString("CustomName", "ModdedIronChest");
+        }
+
+        @Override
+        protected void loadAdditional(net.minecraft.world.level.storage.ValueInput in) {
+            loadAdditionalCalls++;
+            super.loadAdditional(in);
+            customTier = in.getIntOr("iron_tier", customTier);
+        }
+        //? } else if >=1.20.5 {
+        //@Override
+        //protected void saveAdditional(CompoundTag tag, HolderLookup.Provider registries) {
+        //    saveAdditionalCalls++;
+        //    super.saveAdditional(tag, registries);
+        //    tag.putInt("iron_tier", customTier);
+        //    tag.putString("CustomName", "ModdedIronChest");
+        //}
+        //
+        //@Override
+        //protected void loadAdditional(CompoundTag tag, HolderLookup.Provider registries) {
+        //    loadAdditionalCalls++;
+        //    super.loadAdditional(tag, registries);
+        //    if (tag.contains("iron_tier")) customTier = tag.getInt("iron_tier");
+        //}
+        //? } else {
+        //@Override
+        //protected void saveAdditional(CompoundTag tag) {
+        //    saveAdditionalCalls++;
+        //    super.saveAdditional(tag);
+        //    tag.putInt("iron_tier", customTier);
+        //    tag.putString("CustomName", "ModdedIronChest");
+        //}
+        //
+        //@Override
+        //public void load(CompoundTag tag) {
+        //    loadAdditionalCalls++;
+        //    super.load(tag);
+        //    if (tag.contains("iron_tier")) customTier = tag.getInt("iron_tier");
+        //}
+        //? }
+
+        @Override
+        public void setChanged() {}
+    }
+
+    @Test
+    void moddedBlockEntitySubclassFailsClosedAcrossAllDirectLensesWhileVanillaUsesFastPath() {
+        Env env = newEnv();
+        BlockPos vanillaPos = new BlockPos(20, 64, 20);
+        BlockPos moddedPos = new BlockPos(21, 64, 20);
+        ChestBlockEntity vanillaChest = new ChestBlockEntity(vanillaPos, Blocks.CHEST.defaultBlockState());
+        vanillaChest.setLevel(env.level);
+        ModdedIronChest moddedChest = new ModdedIronChest(env.level, moddedPos);
+        env.level.blockEntities.put(vanillaPos, vanillaChest);
+        env.level.blockEntities.put(moddedPos, moddedChest);
+
+        CompiledPath customNamePath = CompiledPath.parse("CustomName");
+        CompiledPath itemsPath = CompiledPath.parse("Items");
+        CompiledPath lootTablePath = CompiledPath.parse("LootTable");
+
+        // 1. Real vanilla ChestBlockEntity (net.minecraft.*) keeps using direct fast paths
+        assertTrue(NbtRuntimeOps.isVanillaBlockEntity(vanillaChest));
+        assertTrue(NbtRuntimeOps.isDefinitivelyAbsentBlockEntityPath(vanillaChest, customNamePath));
+        assertEquals(0, NbtRuntimeOps.tryFastBlockDataExists(vanillaChest, customNamePath));
+        assertEquals(1, NbtRuntimeOps.tryFastBlockDataExists(vanillaChest, itemsPath));
+
+        // 2. Modded ChestBlockEntity subclass fails closed on ALL direct lenses!
+        assertFalse(NbtRuntimeOps.isVanillaBlockEntity(moddedChest));
+        assertFalse(NbtRuntimeOps.isDefinitivelyAbsentBlockEntityPath(moddedChest, customNamePath));
+        assertFalse(NbtRuntimeOps.isDefinitivelyAbsentBlockEntityPath(moddedChest, lootTablePath));
+        assertNull(NbtRuntimeOps.tryFastReadBlockEntityNbtPath(env.level, moddedChest, itemsPath, false));
+        assertNull(NbtRuntimeOps.tryFastBlockDataExists(moddedChest, customNamePath));
+        assertNull(NbtRuntimeOps.tryFastBlockDataExists(moddedChest, itemsPath));
+
+        // 3. blockDataGet / blockDataExists / blockDataRemove invoke modded saveAdditional/loadAdditional!
+        JitExecState st = new JitExecState();
+        moddedChest.saveAdditionalCalls = 0;
+        assertEquals(1, BlockRuntimeOps.blockDataExists(env.level, 21, 64, 20, customNamePath),
+                "Modded CustomName injected by saveAdditional must be observed (not bypassed as absent!)");
+        assertTrue(moddedChest.saveAdditionalCalls > 0);
+
+        moddedChest.saveAdditionalCalls = 0;
+        NbtRuntimeOps.blockDataGet(st, env.level, 21, 64, 20, customNamePath, false, Double.NaN);
+        assertTrue(st.lastSuccess);
+        assertEquals("ModdedIronChest".length(), st.lastResult);
+        assertTrue(moddedChest.saveAdditionalCalls > 0);
+
+        moddedChest.saveAdditionalCalls = 0;
+        moddedChest.loadAdditionalCalls = 0;
+        NbtRuntimeOps.blockDataModify(st, env.level, null, 0, 64, 0, 21, 64, 20,
+                CompiledPath.parse("iron_tier"), StorageOpKind.SET.ordinal(), 0,
+                new NbtValueExpr.Literal(new NbtValue.NbtInt(42)), null, null);
+        assertTrue(st.lastSuccess);
+        assertEquals(42, moddedChest.customTier);
+        assertTrue(moddedChest.saveAdditionalCalls > 0);
+        assertTrue(moddedChest.loadAdditionalCalls > 0);
+    }
+
     // =========================================================================
     // PART 3: LINK-TIME SlotRange & ItemPredicate BINDING + FastItemMatcher
     // =========================================================================
@@ -905,7 +1021,7 @@ class TrackDParityAndPerfTest {
         );
 
         for (String predStr : predicates) {
-            Predicate<ItemStack> fast = EntityRuntimeOps.FastItemMatcher.tryCompile(predStr);
+            Predicate<ItemStack> fast = FabricItemNbtCompat.FastItemMatcher.tryCompile(predStr);
             assertNotNull(fast, "Expected FastItemMatcher for: " + predStr);
             Predicate<ItemStack> vanilla = vanillaArg.parse(new com.mojang.brigadier.StringReader(predStr));
             for (ItemStack s : stacks) {
@@ -915,14 +1031,14 @@ class TrackDParityAndPerfTest {
         }
 
         // Complex disjunction and non-Vanilla range syntax cleanly fall back (return null)
-        assertNull(EntityRuntimeOps.FastItemMatcher.tryCompile("diamond_sword|iron_sword"));
-        assertNull(EntityRuntimeOps.FastItemMatcher.tryCompile("*[count~2..8]"));
+        assertNull(FabricItemNbtCompat.FastItemMatcher.tryCompile("diamond_sword|iron_sword"));
+        assertNull(FabricItemNbtCompat.FastItemMatcher.tryCompile("*[count~2..8]"));
 
         // Verify LinkedItemCheckSlot for entity & block
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(env.level);
         Object linkedEntityObj = EntityRuntimeOps.linkConstPoolEntry(
                 caches, new ItemCheckSpec(EntityRef.SELF, "hotbar.0", "*[custom_data~{quest:1b}]"));
-        assertInstanceOf(EntityRuntimeOps.LinkedItemCheckSlot.class, linkedEntityObj);
+        assertInstanceOf(FabricItemNbtCompat.LinkedItemCheckSlot.class, linkedEntityObj);
 
         CapturingConnection conn = alloc(CapturingConnection.class);
         setField(conn, CapturingConnection.class, "sentPackets", new ArrayList<>());

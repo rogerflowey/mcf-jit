@@ -30,9 +30,25 @@ base {
 }
 
 if (isPre1205) {
+    sourceSets.named("main") {
+        java.srcDir(rootProject.file("fabric/src/mc1204/java"))
+    }
     tasks.named<JavaCompile>("compileJava") {
         exclude("com/mcfjit/fabric12111/mixin/AccessorCustomData.java")
     }
+} else {
+    val mc121plus = sourceSets.create("mc121plus")
+    sourceSets.named("main") {
+        java.srcDir(mc121plus.java.sourceDirectories)
+    }
+    if (!stonecutter.current.isActive) {
+        tasks.named("compileJava") {
+            dependsOn(stonecutter.tasks.generateTaskName(mc121plus))
+        }
+    }
+    tasks.named("compileMc121plusJava") { enabled = false }
+    tasks.named("processMc121plusResources") { enabled = false }
+    tasks.named("mc121plusClasses") { enabled = false }
 }
 
 dependencies {

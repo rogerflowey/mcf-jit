@@ -37,7 +37,7 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 //? if >=1.21.5 {
-import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
+import com.mcfjit.turbo.nbt.TurboItemNbtCompat;
 import net.minecraft.advancements.criterion.DataComponentMatchers;
 import net.minecraft.advancements.criterion.EntityEquipmentPredicate;
 import net.minecraft.advancements.criterion.EntityPredicate;
@@ -62,10 +62,6 @@ import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.scores.Team;
 import net.minecraft.world.level.storage.loot.LootContext;
-//? if <1.20.5 {
-//import net.minecraft.world.level.storage.loot.LootDataType;
-//import net.minecraft.world.level.storage.loot.predicates.LootItemConditions;
-//? }
 import net.minecraft.world.level.storage.loot.LootParams;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
@@ -73,9 +69,6 @@ import net.minecraft.world.level.storage.loot.predicates.AllOfCondition;
 import net.minecraft.world.level.storage.loot.predicates.AnyOfCondition;
 import net.minecraft.world.level.storage.loot.predicates.CompositeLootItemCondition;
 import net.minecraft.world.level.storage.loot.predicates.DamageSourceCondition;
-//? if >=1.20.5 {
-import net.minecraft.world.level.storage.loot.predicates.EnchantmentActiveCheck;
-//? }
 import net.minecraft.world.level.storage.loot.predicates.EntityHasScoreCondition;
 import net.minecraft.world.level.storage.loot.predicates.InvertedLootItemCondition;
 import net.minecraft.world.level.storage.loot.predicates.LocationCheck;
@@ -180,11 +173,7 @@ public final class PredicateRuntimeBridge {
         final ResourceId predId;
         volatile ServerRuntimeCaches cachedOwner;
         volatile long cachedEpoch;
-        //? if >=1.20.5 {
-        volatile Optional<Holder.Reference<LootItemCondition>> cachedOpt;
-        //? } else {
-        //volatile Optional<LootItemCondition> cachedOpt;
-        //? }
+        volatile Optional<LootItemCondition> cachedOpt;
 
         LinkedNamedPredicateSlot(ResourceId predId) {
             this.predId = predId;
@@ -385,11 +374,7 @@ public final class PredicateRuntimeBridge {
     }
 
     static Codec<LootItemCondition> conditionCodec() {
-        //? if >=1.20.5 {
-        return LootItemCondition.DIRECT_CODEC;
-        //? } else {
-        //return LootItemConditions.CODEC;
-        //? }
+        return FabricItemNbtCompat.conditionCodec();
     }
 
     private static CompiledNamedPredicate compileNamedPredicateForSelector(ServerLevel level, ResourceId predId) {
@@ -448,27 +433,8 @@ public final class PredicateRuntimeBridge {
 
     @Nullable
     private static LootItemCondition lookupNamedPredicateValue(ServerLevel level, ResourceId id) {
-        //? if >=1.20.5 {
-        return lookupNamedPredicate(level, id).map(Holder.Reference::value).orElse(null);
-        //? } else {
-        //if (level == null || level.getServer() == null) return null;
-        //var mcId = McIds.tryBuild(id.namespace(), id.path());
-        //if (mcId == null) return null;
-        //return level.getServer().getLootData().getElement(LootDataType.PREDICATE, mcId);
-        //? }
+        return FabricItemNbtCompat.lookupNamedPredicate(level, id).orElse(null);
     }
-
-    //? if >=1.20.5 {
-    private static Optional<Holder.Reference<LootItemCondition>> lookupNamedPredicate(ServerLevel level, ResourceId id) {
-        if (level == null || level.getServer() == null) return Optional.empty();
-        var mcId = McIds.tryBuild(id.namespace(), id.path());
-        if (mcId == null) return Optional.empty();
-        ResourceKey<LootItemCondition> key = ResourceKey.create(Registries.PREDICATE, mcId);
-        return level.getServer().reloadableRegistries().lookup()
-                .lookup(Registries.PREDICATE)
-                .flatMap(reg -> reg.get(key));
-    }
-    //? }
 
     // =========================================================================
     // 2. WORLD / GLOBAL PURE PREDICATE QUERIES (LICM-HOISTABLE)
@@ -1116,71 +1082,14 @@ public final class PredicateRuntimeBridge {
         //? }
     }
 
-    //? if >=1.20.5 {
-    private static Optional<List<Holder<MobEffect>>> buildResolvedEffectList(List<String> list) {
-        List<Holder<MobEffect>> out = new ArrayList<>(list.size());
-        for (String s : list) {
-            var id = McIds.tryParse(s);
-            //? if >=1.21.2 {
-            Optional<Holder.Reference<MobEffect>> opt = (id == null) ? Optional.empty() : BuiltInRegistries.MOB_EFFECT.get(id);
-            //? } else {
-            //Optional<Holder.Reference<MobEffect>> opt = (id == null) ? Optional.empty() : BuiltInRegistries.MOB_EFFECT.getHolder(id);
-            //? }
-            if (opt.isEmpty()) return Optional.empty();
-            out.add(opt.get());
-        }
-        return Optional.of(List.copyOf(out));
+    private static Optional<?> buildResolvedEffectList(List<String> list) {
+        return FabricItemNbtCompat.buildResolvedEffectList(list);
     }
 
-    @SuppressWarnings("unchecked")
     public static boolean predEntityEffects(Entity exec, Object effectIdsObj) {
         if (!(exec instanceof LivingEntity le)) return false;
-        Optional<List<Holder<MobEffect>>> optHolders;
-        if (effectIdsObj instanceof Optional<?> linked) {
-            optHolders = (Optional<List<Holder<MobEffect>>>) linked;
-        } else if (effectIdsObj instanceof PredicateSpecs.EffectListSpec spec) {
-            optHolders = buildResolvedEffectList(spec.effectIds());
-        } else {
-            optHolders = buildResolvedEffectList((List<String>) effectIdsObj);
-        }
-        if (optHolders == null || optHolders.isEmpty()) return false;
-        List<Holder<MobEffect>> holders = optHolders.get();
-        for (int i = 0; i < holders.size(); i++) {
-            if (!le.hasEffect(holders.get(i))) return false;
-        }
-        return true;
+        return FabricItemNbtCompat.hasAllResolvedEffects(le, effectIdsObj);
     }
-    //? } else {
-    //private static Optional<List<MobEffect>> buildResolvedEffectList(List<String> list) {
-    //    List<MobEffect> out = new ArrayList<>(list.size());
-    //    for (String s : list) {
-    //        var id = McIds.tryParse(s);
-    //        Optional<MobEffect> opt = (id == null) ? Optional.empty() : BuiltInRegistries.MOB_EFFECT.getOptional(id);
-    //        if (opt.isEmpty()) return Optional.empty();
-    //        out.add(opt.get());
-    //    }
-    //    return Optional.of(List.copyOf(out));
-    //}
-    //
-    //@SuppressWarnings("unchecked")
-    //public static boolean predEntityEffects(Entity exec, Object effectIdsObj) {
-    //    if (!(exec instanceof LivingEntity le)) return false;
-    //    Optional<List<MobEffect>> optEffects;
-    //    if (effectIdsObj instanceof Optional<?> linked) {
-    //        optEffects = (Optional<List<MobEffect>>) linked;
-    //    } else if (effectIdsObj instanceof PredicateSpecs.EffectListSpec spec) {
-    //        optEffects = buildResolvedEffectList(spec.effectIds());
-    //    } else {
-    //        optEffects = buildResolvedEffectList((List<String>) effectIdsObj);
-    //    }
-    //    if (optEffects == null || optEffects.isEmpty()) return false;
-    //    List<MobEffect> effects = optEffects.get();
-    //    for (int i = 0; i < effects.size(); i++) {
-    //        if (!le.hasEffect(effects.get(i))) return false;
-    //    }
-    //    return true;
-    //}
-    //? }
 
     // === STAGE 3C: BUCKET-A ENTITY PREDICATE QUERIES ===
 
@@ -1268,7 +1177,7 @@ public final class PredicateRuntimeBridge {
                 if (!s.count.matches(stack.getCount())) return false;
                 if (s.expectedCustomData != null) {
                     CustomData cd = stack.get(DataComponents.CUSTOM_DATA);
-                    CompoundTag actual = EntityNbtFilterBridge.readCustomDataReadOnly(cd);
+                    CompoundTag actual = TurboItemNbtCompat.readCustomDataReadOnly(cd);
                     if (actual == null || !NbtUtils.compareNbt(s.expectedCustomData, actual, true)) {
                         return false;
                     }
@@ -1386,15 +1295,14 @@ public final class PredicateRuntimeBridge {
         }
         if (predId == null) return false;
         ServerRuntimeCaches caches = ServerRuntimeCaches.forStateOrNull(state, level);
-        //? if >=1.20.5 {
-        Optional<Holder.Reference<LootItemCondition>> opt;
+        Optional<LootItemCondition> opt;
         if (caches != null) {
             if (linkedSlot != null) {
                 long epoch = caches.reloadEpoch.get();
                 if (linkedSlot.cachedOwner == caches && linkedSlot.cachedEpoch == epoch && linkedSlot.cachedOpt != null) {
                     opt = linkedSlot.cachedOpt;
                 } else {
-                    opt = lookupNamedPredicate(level, predId);
+                    opt = FabricItemNbtCompat.lookupNamedPredicate(level, predId);
                     linkedSlot.cachedOwner = caches;
                     linkedSlot.cachedEpoch = epoch;
                     linkedSlot.cachedOpt = opt;
@@ -1402,39 +1310,14 @@ public final class PredicateRuntimeBridge {
             } else {
                 opt = caches.namedPredicates.get(predId);
                 if (opt == null) {
-                    opt = caches.namedPredicates.computeIfAbsent(predId, id -> lookupNamedPredicate(level, id));
+                    opt = caches.namedPredicates.computeIfAbsent(predId, id -> FabricItemNbtCompat.lookupNamedPredicate(level, id));
                 }
             }
         } else {
-            opt = lookupNamedPredicate(level, predId);
+            opt = FabricItemNbtCompat.lookupNamedPredicate(level, predId);
         }
         if (opt == null || opt.isEmpty()) return false;
-        LootItemCondition cond = opt.get().value();
-        //? } else {
-        //Optional<LootItemCondition> opt;
-        //if (caches != null) {
-        //    if (linkedSlot != null) {
-        //        long epoch = caches.reloadEpoch.get();
-        //        if (linkedSlot.cachedOwner == caches && linkedSlot.cachedEpoch == epoch && linkedSlot.cachedOpt != null) {
-        //            opt = linkedSlot.cachedOpt;
-        //        } else {
-        //            opt = Optional.ofNullable(lookupNamedPredicateValue(level, predId));
-        //            linkedSlot.cachedOwner = caches;
-        //            linkedSlot.cachedEpoch = epoch;
-        //            linkedSlot.cachedOpt = opt;
-        //        }
-        //    } else {
-        //        opt = caches.namedPredicates.get(predId);
-        //        if (opt == null) {
-        //            opt = caches.namedPredicates.computeIfAbsent(predId, id -> Optional.ofNullable(lookupNamedPredicateValue(level, id)));
-        //        }
-        //    }
-        //} else {
-        //    opt = Optional.ofNullable(lookupNamedPredicateValue(level, predId));
-        //}
-        //if (opt == null || opt.isEmpty()) return false;
-        //LootItemCondition cond = opt.get();
-        //? }
+        LootItemCondition cond = opt.get();
         boolean trackVisited = !isNonRecursiveLeaf(cond);
         if (state != null && state.lootContext instanceof LootContext lc) {
             if (!trackVisited) {
@@ -1539,9 +1422,7 @@ public final class PredicateRuntimeBridge {
                 || cond instanceof DamageSourceCondition
                 || cond instanceof MatchTool
                 || cond instanceof LootItemKilledByPlayerCondition
-                //? if >=1.20.5 {
-                || cond instanceof EnchantmentActiveCheck
-                //? }
+                || FabricItemNbtCompat.isExtraNonRecursiveLeaf(cond)
                 || cond instanceof LootItemBlockStatePropertyCondition
                 || cond instanceof ValueCheckCondition) {
             return true;

@@ -99,6 +99,9 @@ class NbtHotPathsTurboTest {
         LEVEL = alloc(StubLevel.class);
         LEVEL.stubRegistries = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
         TurboConfig.setAllEnabled(true);
+        EntityNbtFilterBridge.registerTestTrustedVanillaClass(SpyMarker.class);
+        EntityNbtFilterBridge.registerTestTrustedVanillaClass(SpyMob.class);
+        EntityNbtFilterBridge.registerTestTrustedVanillaClass(SpyBarrelBlockEntity.class);
     }
 
     @SuppressWarnings("unchecked")

@@ -135,6 +135,31 @@ class SelectiveNbtDeserializationTest {
                 "Subclass overriding Entity.load must be detected");
         assertEquals(0, SelectiveNbtKeys.computeExcludedEntityMaskSingle(customLoad, "NoGravity"),
                 "Custom Entity.load subclass must fall back to full save/load");
+
+        // Modded subclass NOT overriding Entity.load (only extending Marker/Mob outside net.minecraft.*)
+        // MUST ALSO fail closed cleanly!
+        ModdedCustomMob moddedMob = alloc(ModdedCustomMob.class);
+        assertFalse(EntityNbtFilterBridge.usesVanillaLoad(moddedMob),
+                "Modded Entity subclass outside net.minecraft.* must fail closed for usesVanillaLoad");
+        assertEquals(0, SelectiveNbtKeys.computeExcludedEntityMaskSingle(moddedMob, "NoAI"),
+                "Modded Entity subclass must receive 0 exclusion mask (full Vanilla save/load)");
+        assertEquals(0, SelectiveNbtKeys.computeExcludedEntityMask(moddedMob, Set.of("NoAI", "Silent")));
+        assertEquals(-1, EntityNbtFilterBridge.writeEntityDeathLootTable(moddedMob, "minecraft:entities/pig"),
+                "Modded Mob subclass must fail closed for direct DeathLootTable write");
+        assertFalse(EntityNbtFilterBridge.writeEntityCustomDataDirect(moddedMob, new CompoundTag()),
+                "Modded Entity subclass must fail closed for direct custom data write");
+
+        // Real vanilla classes (net.minecraft.*) remain eligible for selective load & write
+        assertTrue(EntityNbtFilterBridge.usesVanillaLoad(villager),
+                "Vanilla Villager (net.minecraft.*) must remain eligible for selective load");
+        assertTrue(EntityNbtFilterBridge.usesVanillaLoad(stand),
+                "Vanilla ArmorStand (net.minecraft.*) must remain eligible for selective load");
+    }
+
+    private static final class ModdedCustomMob extends net.minecraft.world.entity.Mob {
+        ModdedCustomMob() {
+            super(EntityType.ZOMBIE, null);
+        }
     }
 
     @Test

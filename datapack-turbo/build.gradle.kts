@@ -30,6 +30,25 @@ base {
     archivesName.set("datapack-turbo-$mcVersion")
 }
 
+if (isPre1205) {
+    sourceSets.named("main") {
+        java.srcDir(rootProject.file("datapack-turbo/src/mc1204/java"))
+    }
+} else {
+    val mc121plus = sourceSets.create("mc121plus")
+    sourceSets.named("main") {
+        java.srcDir(mc121plus.java.sourceDirectories)
+    }
+    if (!stonecutter.current.isActive) {
+        tasks.named("compileJava") {
+            dependsOn(stonecutter.tasks.generateTaskName(mc121plus))
+        }
+    }
+    tasks.named("compileMc121plusJava") { enabled = false }
+    tasks.named("processMc121plusResources") { enabled = false }
+    tasks.named("mc121plusClasses") { enabled = false }
+}
+
 if (isPre1216) {
     sourceSets.named("main") {
         java.srcDir(rootProject.file("datapack-turbo/src/pre1216/java"))
