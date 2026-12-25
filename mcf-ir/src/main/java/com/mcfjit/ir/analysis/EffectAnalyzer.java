@@ -115,10 +115,6 @@ public final class EffectAnalyzer {
         return false;
     }
 
-    public Map<ResourceId, EffectSummary> allFunctionEffects() {
-        return Collections.unmodifiableMap(fnEffects);
-    }
-
     public EffectSummary analyzeRegion(Region region) {
         return analyzeRegionStatic(region, fnEffects, pack);
     }
@@ -985,11 +981,6 @@ public final class EffectAnalyzer {
     public static int entityRefCtxRead(EntityRef ref) {
         if (ref == null) return 0;
         return entityRefResolutionEffect(ref).ctxReadMask();
-    }
-
-    public static EntityEffect entityRefReadEffect(EntityRef ref) {
-        if (ref == null) return EntityEffect.NONE;
-        return entityRefResolutionEffect(ref).entities();
     }
 
     public static long entityRefTypeMask(EntityRef ref) {

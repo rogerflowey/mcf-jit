@@ -3,16 +3,11 @@ package com.mcfjit.ir.model;
 import java.util.Objects;
 
 /**
- * Immutable callsite predicate carrier (inline JSON/SNBT leaf or named predicate {@link ResourceId})
- * with an inline epoch-validated runtime cache slot for zero-map-lookup, lock-free predicate dispatch.
+ * Immutable callsite predicate carrier (inline JSON/SNBT leaf or named predicate {@link ResourceId}).
  */
 public final class PredicateCacheSlot {
     private final String predicateKey;
     private final ResourceId resourceId;
-
-    /** Epoch-validated runtime cached condition or NOT_FOUND sentinel (excluded from equals/hashCode). */
-    public transient volatile Object runtimeCache;
-    public transient volatile long runtimeCacheEpoch;
 
     public PredicateCacheSlot(String predicateKey) {
         this.predicateKey = Objects.requireNonNull(predicateKey, "predicateKey");

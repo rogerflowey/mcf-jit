@@ -211,12 +211,13 @@ public final class SelectorAliasAnalysis {
 
         EntityEffect e1 = firstEffects.entities();
 
-        // If first mutates any Ctx slot that second reads live-in, reject fusion so first
-        // cannot clobber second's expected outer Ctx (e.g. `as @e` + `at @e`).
-        // Valid `as @e` + `as @e` fusions still work because EffectAnalyzer.analyzeRegionStatic
-        // clears CTX_EXECUTOR from secondEffects.ctxReadMask() when second unconditionally overwrites
-        // CTX_EXECUTOR before reading it.
-        if ((firstEffects.ctxWriteMask() & secondEffects.ctxReadMask()) != 0) {
+        // If first net-clobbers any Ctx slot (ignoring balanced save/restore scopes such as `at @s`)
+        // that second reads live-in, reject fusion so first cannot clobber second's expected outer Ctx
+        // (e.g. `as @e` + `at @e`).
+        // Valid `as @e` + `as @e` and `as @e at @s` + `as @e at @s` fusions work because
+        // EffectAnalyzer.analyzeRegionStatic clears CTX_EXECUTOR from secondEffects.ctxReadMask()
+        // and netClobberedCtxMask clears balanced save/restore slots.
+        if ((netClobberedCtxMask(first.body(), firstEffects) & secondEffects.ctxReadMask()) != 0) {
             return false;
         }
 
@@ -238,6 +239,16 @@ public final class SelectorAliasAnalysis {
     public static boolean canFuseForEachAcc(
             IrOp.ForEachEntity first,
             EffectAnalyzer.MutableEffectAcc firstAcc,
+            IrOp.ForEachEntity second,
+            EffectSummary secondEffects
+    ) {
+        return canFuseForEachAcc(first, firstAcc, firstAcc.ctxWriteMask, second, secondEffects);
+    }
+
+    public static boolean canFuseForEachAcc(
+            IrOp.ForEachEntity first,
+            EffectAnalyzer.MutableEffectAcc firstAcc,
+            int firstNetCtxClobberMask,
             IrOp.ForEachEntity second,
             EffectSummary secondEffects
     ) {
@@ -263,7 +274,7 @@ public final class SelectorAliasAnalysis {
             if (requiresSnapshot(second.selector(), null, secondEffects)) return false;
         }
 
-        if ((firstAcc.ctxWriteMask & secondEffects.ctxReadMask()) != 0) {
+        if ((firstNetCtxClobberMask & secondEffects.ctxReadMask()) != 0) {
             return false;
         }
 
@@ -274,6 +285,79 @@ public final class SelectorAliasAnalysis {
         if (firstWritesRot && (secondEffects.ctxReadMask() & StateLoc.CTX_ROT_MASK) != 0) return false;
 
         return true;
+    }
+
+    /**
+     * Computes the coarse 5D Ctx mask that {@code body} may leave modified on normal exit,
+     * excluding slots proven to be saved before modification into an immutable local and
+     * unconditionally restored from that local before region exit (e.g., {@code execute ... at @s}).
+     */
+    public static int netClobberedCtxMask(Region body, EffectSummary bodyEff) {
+        int coarseWrites = bodyEff.ctxWriteMask();
+        if (coarseWrites == 0 || bodyEff.mayReturn()) {
+            return coarseWrites;
+        }
+        int[] saveLocal = new int[8];
+        java.util.Arrays.fill(saveLocal, -1);
+        int writtenFine = 0;
+        int restoredFine = 0;
+
+        for (IrOp op : body.ops()) {
+            if (op instanceof IrOp.WriteState ws) {
+                if (ws.target() instanceof StateLoc.Local loc) {
+                    int id = loc.id();
+                    for (int s = 0; s < 8; s++) {
+                        if (saveLocal[s] == id) saveLocal[s] = -1;
+                    }
+                    if (ws.value() instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Ctx c) {
+                        int idx = c.slot().ordinal();
+                        int bit = 1 << idx;
+                        if ((writtenFine & bit) == 0 || (restoredFine & bit) != 0) {
+                            saveLocal[idx] = id;
+                        }
+                    }
+                } else if (ws.target() instanceof StateLoc.Ctx c) {
+                    int idx = c.slot().ordinal();
+                    int bit = 1 << idx;
+                    writtenFine |= bit;
+                    if (ws.value() instanceof Expr.Load ld
+                            && ld.loc() instanceof StateLoc.Local loc
+                            && loc.id() == saveLocal[idx]) {
+                        restoredFine |= bit;
+                    } else {
+                        restoredFine &= ~bit;
+                    }
+                }
+            } else if (op instanceof IrOp.LoopControl) {
+                return coarseWrites;
+            } else {
+                invalidateWrittenSaveLocals(op, saveLocal);
+                if (!(op instanceof IrOp.ForEachEntity)) {
+                    writtenFine |= 0xFF;
+                    restoredFine = 0;
+                }
+            }
+        }
+        int clobberedFine = ContextLivenessAnalysis.coarseToFineMask(coarseWrites) & ~restoredFine;
+        return ContextLivenessAnalysis.fineToCoarseMask(clobberedFine);
+    }
+
+    private static void invalidateWrittenSaveLocals(IrOp op, int[] saveLocal) {
+        if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Local loc) {
+            int id = loc.id();
+            for (int s = 0; s < 8; s++) if (saveLocal[s] == id) saveLocal[s] = -1;
+        } else if (op instanceof IrOp.Intrinsic intr && intr.dstLocal() >= 0) {
+            int id = intr.dstLocal();
+            for (int s = 0; s < 8; s++) if (saveLocal[s] == id) saveLocal[s] = -1;
+        } else if (op instanceof IrOp.ForEachEntity fe) {
+            int id = fe.elemLocal();
+            for (int s = 0; s < 8; s++) if (saveLocal[s] == id) saveLocal[s] = -1;
+        }
+        for (Region child : op.childRegions()) {
+            for (IrOp c : child.ops()) {
+                invalidateWrittenSaveLocals(c, saveLocal);
+            }
+        }
     }
 
     private static boolean mutatesRelationMembershipAcc(EntityRelation relation, EffectAnalyzer.MutableEffectAcc acc) {

@@ -304,7 +304,7 @@ class CodexCodegenP0RegressionTest {
 
         // Disable TagDevirtualizePass so execution MUST go through TieredJitEngine.tagDispatch!
         IrPassPipeline.Options noDevirt = new IrPassPipeline.Options(
-                false, true, true, true, true, true, true, true, true, true);
+                false, true, true, true, true, true, true, false);
         try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
                 new IrPassPipeline(noDevirt), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             for (String name : List.of("demo:store_t", "demo:ret_t", "demo:store_partial")) {

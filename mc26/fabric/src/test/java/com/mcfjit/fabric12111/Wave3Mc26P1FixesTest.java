@@ -404,36 +404,25 @@ final class Wave3Mc26P1FixesTest {
         AtomicInteger failureCalls = new AtomicInteger();
         CommandResultCallback cb = (success, val) -> { if (!success) failureCalls.incrementAndGet(); };
 
-        //? if >=26.4 {
         Method m = Class.forName("com.mcfjit.fabric12111.mixin.MixinFunctionCommand")
-                .getDeclaredMethod("fallbackVanillaCall",
+                .getDeclaredMethod("mcfjit$fallbackVanillaCall",
                         CommandFunction.class, CompoundTag.class, CommandSourceStack.class,
+                        Object.class,
                         ExecutionContext.class, Frame.class, CommandResultCallback.class, boolean.class);
         m.setAccessible(true);
-        m.invoke(null, failingFn, new CompoundTag(), css, execCtx, null, cb, false);
+        //? if >=26.4 {
+        Object dispArg = null;
+        //? } else {
+        //Object dispArg = new com.mojang.brigadier.CommandDispatcher<>();
+        //? }
+        m.invoke(null, failingFn, new CompoundTag(), css, dispArg, execCtx, null, cb, false);
         assertNotNull(failureMsg.get());
         assertEquals(1, failureCalls.get());
         failureMsg.set(null);
         failureCalls.set(0);
-        m.invoke(null, failingFn, new CompoundTag(), css, execCtx, null, cb, true);
+        m.invoke(null, failingFn, new CompoundTag(), css, dispArg, execCtx, null, cb, true);
         assertNotNull(failureMsg.get());
         assertEquals(0, failureCalls.get());
-        //? } else {
-        //Method m = Class.forName("com.mcfjit.fabric12111.mixin.MixinFunctionCommand")
-        //        .getDeclaredMethod("fallbackVanillaCall",
-        //                CommandFunction.class, CompoundTag.class, CommandSourceStack.class,
-        //                com.mojang.brigadier.CommandDispatcher.class,
-        //                ExecutionContext.class, Frame.class, CommandResultCallback.class, boolean.class);
-        //m.setAccessible(true);
-        //m.invoke(null, failingFn, new CompoundTag(), css, new com.mojang.brigadier.CommandDispatcher<>(), execCtx, null, cb, false);
-        //assertNotNull(failureMsg.get());
-        //assertEquals(1, failureCalls.get());
-        //failureMsg.set(null);
-        //failureCalls.set(0);
-        //m.invoke(null, failingFn, new CompoundTag(), css, new com.mojang.brigadier.CommandDispatcher<>(), execCtx, null, cb, true);
-        //assertNotNull(failureMsg.get());
-        //assertEquals(0, failureCalls.get());
-        //? }
     }
 
     // ---- P1-31 & P1-34 ----

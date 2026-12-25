@@ -137,7 +137,6 @@ public final class DatapackTurboCommand {
 
     private static int setAll(CommandSourceStack src, boolean enabled) {
         TurboServerAccess.of(src.getServer()).config().setAllEnabled(enabled);
-        TurboConfig.syncFieldsFromActive();
         src.sendSuccess(() -> Component.literal(
                 "[dpturbo] All optimizations " + (enabled ? "ENABLED" : "DISABLED")
         ), true);
@@ -148,7 +147,6 @@ public final class DatapackTurboCommand {
         TurboConfigState cfg = TurboServerAccess.of(src.getServer()).config();
         if (enabled && !cfg.isEnabled()) cfg.setEnabled(true);
         cfg.setEntityIndexEnabled(enabled);
-        TurboConfig.syncFieldsFromActive();
         src.sendSuccess(() -> Component.literal(
                 "[dpturbo] Entity index " + (enabled ? "ENABLED" : "DISABLED")
         ), true);
@@ -159,7 +157,6 @@ public final class DatapackTurboCommand {
         TurboConfigState cfg = TurboServerAccess.of(src.getServer()).config();
         if (enabled && !cfg.isEnabled()) cfg.setEnabled(true);
         cfg.setAdvancementIndexEnabled(enabled);
-        TurboConfig.syncFieldsFromActive();
         src.sendSuccess(() -> Component.literal(
                 "[dpturbo] Advancement index " + (enabled ? "ENABLED" : "DISABLED")
         ), true);
@@ -170,7 +167,6 @@ public final class DatapackTurboCommand {
         TurboConfigState cfg = TurboServerAccess.of(src.getServer()).config();
         if (enabled && !cfg.isEnabled()) cfg.setEnabled(true);
         cfg.setNbtFilterEnabled(enabled);
-        TurboConfig.syncFieldsFromActive();
         src.sendSuccess(() -> Component.literal(
                 "[dpturbo] Entity NBT filter " + (enabled ? "ENABLED" : "DISABLED")
         ), true);

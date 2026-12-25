@@ -6,7 +6,7 @@ import com.mcfjit.ir.lower.opt.*;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.parser.PredicateLowerer;
-import com.mcfjit.ir.pass.Mem2RegAndDsePass;
+import com.mcfjit.ir.lower.PromotedSlotAnalyzer;
 import com.mcfjit.ir.verify.IrVerifier;
 import org.junit.jupiter.api.Test;
 
@@ -619,7 +619,7 @@ final class AuditP0P1IrRegressionTest {
                         new IrOp.WriteState(new StateLoc.Score(macroSlot), Expr.Const.ofInt(99), false, 4)
                 ), ConstPool.EMPTY);
         IrPack pMacro = IrPack.builder().dummyObjective("s").addFunction(fnMacro).build();
-        assertTrue(Mem2RegAndDsePass.analyzePromotableSlots(fnMacro, pMacro).isEmpty(),
+        assertTrue(PromotedSlotAnalyzer.analyzePromotableSlots(fnMacro, pMacro).isEmpty(),
                 "Fake player #x MUST NOT be promoted when MacroHolder touches the same objective");
 
         // 2. Wildcard Named("*") touching objective `s` MUST exclude fake player `#x` on `s` from promotion!
@@ -631,7 +631,7 @@ final class AuditP0P1IrRegressionTest {
                         new IrOp.WriteState(new StateLoc.Score(wildcardSlot), Expr.Const.ofInt(0), false, 4)
                 ), ConstPool.EMPTY);
         IrPack pWild = IrPack.builder().dummyObjective("s").addFunction(fnWild).build();
-        assertTrue(Mem2RegAndDsePass.analyzePromotableSlots(fnWild, pWild).isEmpty(),
+        assertTrue(PromotedSlotAnalyzer.analyzePromotableSlots(fnWild, pWild).isEmpty(),
                 "Fake player #x MUST NOT be promoted when wildcard Named('*') touches the same objective");
 
         // 3. AnalysisManager.prepopulate + fine-grained concurrent access without coarse lock blocking

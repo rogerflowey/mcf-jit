@@ -111,22 +111,6 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     //private static final Field F_LOCAL_COORD_UP = findField(LocalCoordinates.class, "up");
     //private static final Field F_LOCAL_COORD_FORWARDS = findField(LocalCoordinates.class, "forwards");
     //? }
-    private static final Field F_ES_PLAYER_NAME = findField(EntitySelector.class, "playerName");
-    private static final Field F_ES_ENTITY_UUID = findField(EntitySelector.class, "entityUUID");
-    //? if >=1.20.5 {
-    private static final Field F_ES_PREDS = findField(EntitySelector.class, "contextFreePredicates");
-    //? } else {
-    //private static final Field F_ES_PREDS = findField(EntitySelector.class, "predicate");
-    //static final Object DEFAULT_ES_PRED = probeDefaultSelectorPredicate("@s");
-    //static final Object ALIVE_ES_PRED = probeDefaultSelectorPredicate("@e");
-    //? }
-    private static final Field F_ES_RANGE = findField(EntitySelector.class, "range");
-    private static final Field F_ES_AABB = findField(EntitySelector.class, "aabb");
-    private static final Field F_ES_POSITION = findField(EntitySelector.class, "position");
-    private static final Field F_ES_TYPE = findField(EntitySelector.class, "type");
-    private static final Field F_ES_ORDER = findField(EntitySelector.class, "order");
-    private static final Vec3 PROBE_POS_A = new Vec3(1.0, 2.0, 3.0);
-    private static final Vec3 PROBE_POS_B = new Vec3(4.0, 5.0, 6.0);
     private static final int MAX_NBT_MACRO_DEPTH = 512;
     private static final BoundedIdentityCache<ArgumentType<?>, Boolean> CENTER_CORRECT_CACHE =
             new BoundedIdentityCache<>(256);
@@ -502,8 +486,7 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         if (slice != null && !slice.isEmpty()) {
             return safeParseSelectorPlan(slice);
         }
-        // 3. Direct field reconstruction for simple selectors without opaque predicates
-        return reconstructSimpleSelector(es);
+        return null;
     }
 
     @Nullable
@@ -513,132 +496,6 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         } catch (RuntimeException ex) {
             return null;
         }
-    }
-
-    @Nullable
-    @SuppressWarnings("unchecked")
-    private static SelectorPlan reconstructSimpleSelector(EntitySelector es) {
-        // Fail closed if reflective fields are unavailable (e.g. Intermediary without RawSelectorAccess/slice)
-        if (F_ES_PLAYER_NAME == null || F_ES_ENTITY_UUID == null || F_ES_PREDS == null
-                || F_ES_RANGE == null || F_ES_AABB == null || F_ES_POSITION == null
-                || F_ES_TYPE == null || F_ES_ORDER == null) {
-            return null;
-        }
-        String playerName = (String) readField(es, F_ES_PLAYER_NAME);
-        if (playerName != null) {
-            return safeParseSelectorPlan(playerName);
-        }
-        UUID uuid = (UUID) readField(es, F_ES_ENTITY_UUID);
-        if (uuid != null) {
-            return safeParseSelectorPlan(uuid.toString());
-        }
-        Object aabb = readField(es, F_ES_AABB);
-        MinMaxBounds.Doubles range = (MinMaxBounds.Doubles) readField(es, F_ES_RANGE);
-        Object typeTest = readField(es, F_ES_TYPE);
-        boolean hasRange = range != null && !range.isAny();
-        //? if >=1.20.5 {
-        List<?> preds = (List<?>) readField(es, F_ES_PREDS);
-        boolean hasPreds = preds != null && !preds.isEmpty();
-        //? } else {
-        //Object pred = readField(es, F_ES_PREDS);
-        //boolean hasPreds = pred != null
-        //        && pred != DEFAULT_ES_PRED
-        //        && !(es.includesEntities() && !es.isSelfSelector() && pred == ALIVE_ES_PRED);
-        //? }
-        if (hasPreds || aabb != null) {
-            return null; // Opaque predicates or bounding box without raw text -> fail closed!
-        }
-        Function<Vec3, Vec3> posFn = (Function<Vec3, Vec3>) readField(es, F_ES_POSITION);
-        if (posFn == null
-                || !PROBE_POS_A.equals(posFn.apply(PROBE_POS_A))
-                || !PROBE_POS_B.equals(posFn.apply(PROBE_POS_B))) {
-            return null; // Custom x/y/z coordinate filter cannot be reconstructed without raw text -> fail closed!
-        }
-        // Without aabb or custom x/y/z position, worldLimited is true if and only if a distance range is set.
-        if (es.isWorldLimited() != hasRange) {
-            return null;
-        }
-        if (es.isSelfSelector()) {
-            if (!hasRange && !es.isWorldLimited() && es.getMaxResults() == 1
-                    && (typeTest == null || typeTest.getClass().getEnclosingClass() == EntitySelector.class)) {
-                return SelectorPlan.SELF;
-            }
-            return null;
-        }
-        // Check entity type constraint faithfully
-        String typeClause = null;
-        if (!es.includesEntities()) {
-            if (typeTest != net.minecraft.world.entity.EntityType.PLAYER) {
-                return null;
-            }
-        } else if (typeTest instanceof net.minecraft.world.entity.EntityType<?> et) {
-            var id = BuiltInRegistries.ENTITY_TYPE.getKey(et);
-            typeClause = "type=" + id;
-        } else if (typeTest != null && typeTest.getClass().getEnclosingClass() != EntitySelector.class) {
-            return null;
-        }
-        int limit = es.getMaxResults();
-        if (limit <= 0) {
-            return null;
-        }
-        Object order = readField(es, F_ES_ORDER);
-        String base;
-        String sortClause = null;
-        if (!es.includesEntities()) {
-            if (limit == 1 && order == EntitySelectorParser.ORDER_NEAREST) {
-                base = "@p";
-            } else if (limit == 1 && order == EntitySelectorParser.ORDER_RANDOM) {
-                base = "@r";
-            } else if (order == EntitySelector.ORDER_ARBITRARY) {
-                base = "@a";
-            } else if (order == EntitySelectorParser.ORDER_NEAREST) {
-                base = "@a";
-                sortClause = "sort=nearest";
-            } else if (order == EntitySelectorParser.ORDER_FURTHEST) {
-                base = "@a";
-                sortClause = "sort=furthest";
-            } else if (order == EntitySelectorParser.ORDER_RANDOM) {
-                base = "@a";
-                sortClause = "sort=random";
-            } else {
-                return null;
-            }
-        } else {
-            //? if >=1.21 {
-            if (limit == 1 && order == EntitySelectorParser.ORDER_NEAREST) {
-                base = "@n";
-            } else if (order == EntitySelector.ORDER_ARBITRARY) {
-            //? } else {
-            //if (order == EntitySelector.ORDER_ARBITRARY) {
-            //? }
-                base = "@e";
-            } else if (order == EntitySelectorParser.ORDER_NEAREST) {
-                base = "@e";
-                sortClause = "sort=nearest";
-            } else if (order == EntitySelectorParser.ORDER_FURTHEST) {
-                base = "@e";
-                sortClause = "sort=furthest";
-            } else if (order == EntitySelectorParser.ORDER_RANDOM) {
-                base = "@e";
-                sortClause = "sort=random";
-            } else {
-                return null;
-            }
-        }
-        List<String> args = new ArrayList<>(4);
-        if (typeClause != null) args.add(typeClause);
-        if (sortClause != null) args.add(sortClause);
-        if (hasRange) {
-            String lo = range.min().map(Object::toString).orElse("");
-            String hi = range.max().map(Object::toString).orElse("");
-            args.add("distance=" + lo + ".." + hi);
-        }
-        boolean implicitLimitOne = base.equals("@p") || base.equals("@r") || base.equals("@n");
-        if (limit < EntitySelector.INFINITE && !(implicitLimitOne && limit == 1)) {
-            args.add("limit=" + limit);
-        }
-        String raw = args.isEmpty() ? base : (base + "[" + String.join(",", args) + "]");
-        return safeParseSelectorPlan(raw);
     }
 
     @Override
@@ -1455,19 +1312,6 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         @Override public void display(@Nullable Component display) {}
         @Override public void numberFormatOverride(@Nullable NumberFormat format) {}
     }
-
-    //? if <1.20.5 {
-    //@Nullable
-    //private static Object probeDefaultSelectorPredicate(String raw) {
-    //    if (F_ES_PREDS == null) return null;
-    //    try {
-    //        EntitySelector sel = new EntitySelectorParser(new com.mojang.brigadier.StringReader(raw), true).parse();
-    //        return readField(sel, F_ES_PREDS);
-    //    } catch (Throwable ignored) {
-    //        return null;
-    //    }
-    //}
-    //? }
 
     @Nullable
     private static Field findField(Class<?> cls, String name) {

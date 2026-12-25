@@ -11,6 +11,7 @@ import com.mcfjit.frontend.packrat.PackratEngineConfig;
 import com.mcfjit.frontend.packrat.TestPackratArgumentBindings;
 import com.mcfjit.frontend.packrat.brigadier.ArgumentGrammarRegistry;
 import com.mcfjit.jit.macro.FusedMacroGuardCompiler;
+import com.mcfjit.jit.macro.FusedMacroTestCompiler;
 import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor.ExtractedSpine;
 import com.mcfjit.jit.macro.Tier4FusedMacroLine;
 import com.mcfjit.ir.analysis.EffectSummary;
@@ -371,7 +372,7 @@ final class CodexP1FrontendRegressionTest {
         ExtractedSpine<TestSource> wordSpine = TestPackratArgumentBindings.extractSampleSpine(
                 customEngine, "demo $(value)", Map.of("value", "other"), compileSource, 0);
         assertNotNull(wordSpine);
-        var compiledWordGuard = FusedMacroGuardCompiler.compileGuard(
+        var compiledWordGuard = FusedMacroTestCompiler.compileGuard(
                 FusedMacroGuardCompiler.LineSpec.identity(wordSpine.template(), wordSpine.guardPlan()),
                 fx.unpacker, customEngine.maxRedirectDepth());
         assertTrue(compiledWordGuard.guard().validateAndExtract(
@@ -384,7 +385,7 @@ final class CodexP1FrontendRegressionTest {
         ExtractedSpine<TestSource> greedySpine = TestPackratArgumentBindings.extractSampleSpine(
                 customEngine, "demo_greedy $(value)", Map.of("value", "other msg"), compileSource, 0);
         assertNotNull(greedySpine);
-        var compiledGreedyGuard = FusedMacroGuardCompiler.compileGuard(
+        var compiledGreedyGuard = FusedMacroTestCompiler.compileGuard(
                 FusedMacroGuardCompiler.LineSpec.identity(greedySpine.template(), greedySpine.guardPlan()),
                 fx.unpacker, customEngine.maxRedirectDepth());
         assertFalse(compiledGreedyGuard.guard().validateAndExtract(
@@ -503,7 +504,7 @@ final class CodexP1FrontendRegressionTest {
         ExtractedSpine<PermSource> modSpine = TestPackratArgumentBindings.extractSampleSpine(
                 sudoEngine, "sudo ping $(n)", Map.of("n", "3"), level2, 0);
         assertNotNull(modSpine);
-        var modGuard = FusedMacroGuardCompiler.compileGuard(
+        var modGuard = FusedMacroTestCompiler.compileGuard(
                 FusedMacroGuardCompiler.LineSpec.identity(modSpine.template(), modSpine.guardPlan()),
                 fx.unpacker, sudoEngine.maxRedirectDepth());
         assertTrue(modGuard.guard().validateAndExtract(

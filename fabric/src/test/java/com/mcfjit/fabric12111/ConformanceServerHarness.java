@@ -107,7 +107,6 @@ final class ConformanceServerHarness {
                     // Phase A: Pure Vanilla (JIT OFF + Turbo OFF)
                     mgr.setEnabled(false);
                     turboCfg.setAllEnabled(false);
-                    TurboConfig.syncFieldsFromActive();
 
                     runConformancePass(server, src);
                     baselineSnapshot = captureWorldSnapshot(server);
@@ -126,7 +125,6 @@ final class ConformanceServerHarness {
 
                     // Phase B: MCF-JIT + Datapack Turbo ON
                     turboCfg.setAllEnabled(true);
-                    TurboConfig.syncFieldsFromActive();
                     mgr.setEnabled(true);
 
                     for (int i = 0; i < 10; i++) {

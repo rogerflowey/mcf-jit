@@ -21,6 +21,8 @@ import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
 import com.mcfjit.frontend.packrat.grammar.SnbtHostOps;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
+import com.mcfjit.frontend.packrat.grammar.StandaloneSnbtHostOps;
+import com.mcfjit.jit.macro.FusedMacroTestCompiler;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.BlockMatcher;
 import com.mcfjit.ir.model.CompiledPath;
@@ -91,8 +93,8 @@ class MinecraftPackratGrammarsTest {
 
     @Test
     void snbtPrimitivesStringsListsTypedArraysAndCompounds() {
-        Grammar<TrackedInput, NbtValue> valueGrammar = SnbtPackratGrammar.createValueGrammar();
-        Grammar<TrackedInput, NbtValue.NbtCompound> compoundGrammar = SnbtPackratGrammar.createCompoundGrammar();
+        Grammar<TrackedInput, NbtValue> valueGrammar = StandaloneSnbtHostOps.createValueGrammar();
+        Grammar<TrackedInput, NbtValue.NbtCompound> compoundGrammar = StandaloneSnbtHostOps.createCompoundGrammar();
 
         // Primitives & booleans
         assertEquals(new NbtValue.NbtByte((byte) 1), parseOnce(valueGrammar, "true"));
@@ -154,8 +156,8 @@ class MinecraftPackratGrammarsTest {
 
     @Test
     void snbtRejectsMalformedInputsAndEscapes() {
-        Grammar<TrackedInput, NbtValue> valueGrammar = SnbtPackratGrammar.createValueGrammar();
-        Grammar<TrackedInput, NbtValue.NbtCompound> compoundGrammar = SnbtPackratGrammar.createCompoundGrammar();
+        Grammar<TrackedInput, NbtValue> valueGrammar = StandaloneSnbtHostOps.createValueGrammar();
+        Grammar<TrackedInput, NbtValue.NbtCompound> compoundGrammar = StandaloneSnbtHostOps.createCompoundGrammar();
 
         // Malformed escapes
         assertNull(parseOnce(valueGrammar, "\"bad\\qescape\""));
@@ -367,7 +369,7 @@ class MinecraftPackratGrammarsTest {
     @Test
     void allActiveGrammarsComposeIdempotentlyInSingleSharedDictionary() {
         Dictionary<TrackingStringReader> dict = new Dictionary<>();
-        var snbt1 = SnbtPackratGrammar.install(dict);
+        var snbt1 = StandaloneSnbtHostOps.installSnbt(dict);
         var coords1 = CoordsPackratGrammar.install(dict);
         var res1 = ScalarPackratGrammars.resourceId(dict, false);
         var resTag1 = ScalarPackratGrammars.resourceId(dict, true);
@@ -376,7 +378,7 @@ class MinecraftPackratGrammarsTest {
         var op1 = ScalarPackratGrammars.scoreOp(dict);
 
         // Second installation into the same Dictionary must be completely idempotent
-        assertSame(snbt1.compoundRule(), SnbtPackratGrammar.install(dict).compoundRule());
+        assertSame(snbt1.compoundRule(), StandaloneSnbtHostOps.installSnbt(dict).compoundRule());
         assertSame(coords1.vec3Rule(), CoordsPackratGrammar.install(dict).vec3Rule());
         assertSame(res1, ScalarPackratGrammars.resourceId(dict, false));
         assertSame(resTag1, ScalarPackratGrammars.resourceId(dict, true));
@@ -414,7 +416,7 @@ class MinecraftPackratGrammarsTest {
         int editStart = initial.indexOf("k25:100") + 4; // points at "100"
         TextEdit edit = TextEdit.replace(editStart, editStart + 3, "9999");
 
-        Grammar<TrackedInput, NbtValue.NbtCompound> grammar = SnbtPackratGrammar.createCompoundGrammar();
+        Grammar<TrackedInput, NbtValue.NbtCompound> grammar = StandaloneSnbtHostOps.createCompoundGrammar();
         int compoundEntryRuleId = grammar.rules().getOrThrow(SnbtPackratGrammar.SNBT_COMPOUND_ENTRY).ruleId();
         IncrementalSession<TrackedInput, NbtValue.NbtCompound> session = new IncrementalSession<>(grammar, true);
 
@@ -506,7 +508,7 @@ class MinecraftPackratGrammarsTest {
     @Test
     void incrementalValidToInvalidToValidTransitionsAcrossSnbt() {
         // SNBT: valid typed int array [I; 1, 2, 3] -> edit middle element -> reuses siblings
-        Grammar<TrackedInput, NbtValue> snbtGrammar = SnbtPackratGrammar.createValueGrammar();
+        Grammar<TrackedInput, NbtValue> snbtGrammar = StandaloneSnbtHostOps.createValueGrammar();
         IncrementalSession<TrackedInput, NbtValue> snbtSession = new IncrementalSession<>(snbtGrammar);
         ParseResult<NbtValue> s0 = snbtSession.parseInitial(new TrackingStringReader("[I; 1, 2, 3]"));
         assertEquals(new NbtValue.NbtIntArray(new int[]{1, 2, 3}), s0.value());
@@ -660,7 +662,7 @@ class MinecraftPackratGrammarsTest {
     @Test
     void phase3NbtPathGrammarAllSixSegmentsRejectionAndIncrementalReuse() {
         Grammar<TrackedInput, NbtPathPackratGrammar.ParsedNbtPath> pathG =
-                NbtPathPackratGrammar.createGrammar();
+                StandaloneSnbtHostOps.createNbtPathGrammar();
 
         // 1. Simple unquoted + quoted field keys
         var pSimple = parseOnce(pathG, "a.b");
@@ -766,8 +768,8 @@ class MinecraftPackratGrammarsTest {
 
     @Test
     void phase3SnbtTypedArraysDynamicKeysAndQuotedStrings() {
-        Grammar<TrackedInput, NbtValue> valG = SnbtPackratGrammar.createValueGrammar();
-        Grammar<TrackedInput, NbtValue.NbtCompound> cmpG = SnbtPackratGrammar.createCompoundGrammar();
+        Grammar<TrackedInput, NbtValue> valG = StandaloneSnbtHostOps.createValueGrammar();
+        Grammar<TrackedInput, NbtValue.NbtCompound> cmpG = StandaloneSnbtHostOps.createCompoundGrammar();
 
         // Byte array with explicit suffix + booleans (`true`/`false`)
         NbtValue ba = parseOnce(valG, "[B; 1b, true, false, -5b]");
@@ -823,7 +825,7 @@ class MinecraftPackratGrammarsTest {
     @Test
     void nbtPathStrictQuotedEscapesCommaInUnquotedKeysAndDotBracket() {
         Grammar<TrackedInput, NbtPathPackratGrammar.ParsedNbtPath> pathG =
-                NbtPathPackratGrammar.createGrammar();
+                StandaloneSnbtHostOps.createNbtPathGrammar();
 
         // Brigadier-strict quoted string: ONLY \\ and the opening quote are valid escapes (R2-P1-4)
         var validQuoted = parseOnce(pathG, "\"a\\\"b\\\\c\".'x\\'y\\\\z'");
@@ -857,11 +859,11 @@ class MinecraftPackratGrammarsTest {
 
     @Test
     void snbtDialectsSupportSnbt2ViaHostOpsAndEnforceLegacyRules() {
-        // SNBT_2 (MC >= 1.21.5 / 26.x via SnbtHostOps.STANDALONE_SNBT2):
+        // SNBT_2 (MC >= 1.21.5 / 26.x via StandaloneSnbtHostOps.STANDALONE_SNBT2):
         // Parses modern SNBT directly (hex, binary, underscores, unsigned byte, uuid/bool builtins,
         // heterogeneous lists, unicode escapes) while STILL rejecting invalid numeric-prefixed unquoted strings!
-        Grammar<TrackedInput, NbtValue> snbt2Val = SnbtPackratGrammar.createValueGrammar(SnbtPackratGrammar.Dialect.SNBT_2);
-        Grammar<TrackedInput, NbtValue.NbtCompound> snbt2Cmp = SnbtPackratGrammar.createCompoundGrammar(SnbtPackratGrammar.Dialect.SNBT_2);
+        Grammar<TrackedInput, NbtValue> snbt2Val = StandaloneSnbtHostOps.createValueGrammar(StandaloneSnbtHostOps.Dialect.SNBT_2);
+        Grammar<TrackedInput, NbtValue.NbtCompound> snbt2Cmp = StandaloneSnbtHostOps.createCompoundGrammar(StandaloneSnbtHostOps.Dialect.SNBT_2);
 
         assertEquals(new NbtValue.NbtInt(255), parseOnce(snbt2Val, "0xFF"));
         assertEquals(new NbtValue.NbtInt(10), parseOnce(snbt2Val, "0b1010"));
@@ -903,7 +905,7 @@ class MinecraftPackratGrammarsTest {
         assertEquals(new NbtValue.NbtString("0xFF"), parseOnce(snbt2Val, "\"0xFF\""));
 
         // LEGACY_1_21_1 (MC < 1.21.5 TagParser): strict Brigadier escapes, homogeneous lists, strict typed arrays
-        Grammar<TrackedInput, NbtValue> legacyVal = SnbtPackratGrammar.createValueGrammar(SnbtPackratGrammar.Dialect.LEGACY_1_21_1);
+        Grammar<TrackedInput, NbtValue> legacyVal = StandaloneSnbtHostOps.createValueGrammar(StandaloneSnbtHostOps.Dialect.LEGACY_1_21_1);
         assertNull(parseOnce(legacyVal, "\"line1\\nline2\""), "LEGACY_1_21_1 MUST reject \\n escape!");
         assertNull(parseOnce(legacyVal, "\"\\u0041\""), "LEGACY_1_21_1 MUST reject \\u escape!");
         assertEquals(new NbtValue.NbtString("a\"b\\c"), parseOnce(legacyVal, "\"a\\\"b\\\\c\""));
@@ -918,7 +920,7 @@ class MinecraftPackratGrammarsTest {
         assertEquals(new NbtValue.NbtString("200ub"), parseOnce(legacyVal, "200ub"));
         // Empty compound key rejected on both dialects
         assertNull(parseOnce(snbt2Cmp, "{\"\":1}"));
-        assertNull(parseOnce(SnbtPackratGrammar.createCompoundGrammar(SnbtPackratGrammar.Dialect.LEGACY_1_21_1), "{\"\":1}"));
+        assertNull(parseOnce(StandaloneSnbtHostOps.createCompoundGrammar(StandaloneSnbtHostOps.Dialect.LEGACY_1_21_1), "{\"\":1}"));
     }
 
     // =========================================================================
@@ -1009,7 +1011,7 @@ class MinecraftPackratGrammarsTest {
     @Test
     void hostOpsFreezesLeavesOncePerStaticSiblingPreserves49Of50ReuseAndZeroTier4SteadyStateCalls() {
         // 1. Quantitative 49/50 sibling memoization: editing 1 of 50 entries invokes hostOps.parseLeaf ONLY ONCE!
-        CountingSnbtHostOps countingOps = new CountingSnbtHostOps(SnbtHostOps.STANDALONE_SNBT2);
+        CountingSnbtHostOps countingOps = new CountingSnbtHostOps(StandaloneSnbtHostOps.STANDALONE_SNBT2);
         Grammar<TrackedInput, NbtValue.NbtCompound> cmpGrammar = SnbtPackratGrammar.createCompoundGrammar(countingOps);
         int entryRuleId = cmpGrammar.rules().getOrThrow(SnbtPackratGrammar.SNBT_COMPOUND_ENTRY).ruleId();
 
@@ -1057,7 +1059,7 @@ class MinecraftPackratGrammarsTest {
 
         // 2. End-to-end Tier-4 compilation with modern SNBT static leaves + dynamic hole:
         //    `hostOps` runs during compile/learn ONLY, and ZERO times on Tier-4 steady-state execution!
-        CountingSnbtHostOps tier4HostOps = new CountingSnbtHostOps(SnbtHostOps.STANDALONE_SNBT2);
+        CountingSnbtHostOps tier4HostOps = new CountingSnbtHostOps(StandaloneSnbtHostOps.STANDALONE_SNBT2);
         TestBrigadierFixture fx = new TestBrigadierFixture();
         BrigadierIncrementalMacroEngine<TestBrigadierFixture.TestSource> engine =
                 BrigadierIncrementalMacroEngine.create(
@@ -1109,7 +1111,7 @@ class MinecraftPackratGrammarsTest {
         } catch (ReflectiveOperationException e) {
             throw new AssertionError(e);
         }
-        IrPhase2Compiler captureCompiler = irFn -> captureMh;
+        IrPhase2Compiler captureCompiler = FusedMacroTestCompiler.phase2Stub(irFn -> captureMh);
 
         Tier4FusedMacroLine<TestBrigadierFixture.TestSource> tier4 = new Tier4FusedMacroLine<>(
                 engine,
@@ -1155,7 +1157,7 @@ class MinecraftPackratGrammarsTest {
         assertInstanceOf(NbtValueExpr.MacroParam.class, xsList.elements().get(1));
 
         // NbtPathPackratGrammar passes custom SnbtHostOps into `{filter}` compounds!
-        CountingSnbtHostOps pathHostOps = new CountingSnbtHostOps(SnbtHostOps.STANDALONE_SNBT2);
+        CountingSnbtHostOps pathHostOps = new CountingSnbtHostOps(StandaloneSnbtHostOps.STANDALONE_SNBT2);
         Grammar<TrackedInput, NbtPathPackratGrammar.ParsedNbtPath> pathG =
                 NbtPathPackratGrammar.createGrammar(pathHostOps);
         var parsedPath = parseOnce(pathG, "items[{id: \"stone\", count: 0x10, active: bool(1)}].name");
@@ -1168,7 +1170,7 @@ class MinecraftPackratGrammarsTest {
         assertEquals(1, pathHostOps.quotedCalls.get());
 
         // `allowsTrailingCommas() == false` host cleanly rejects trailing commas in compounds, lists, typed arrays
-        CountingSnbtHostOps noTrailing = new CountingSnbtHostOps(SnbtHostOps.STANDALONE_SNBT2, false);
+        CountingSnbtHostOps noTrailing = new CountingSnbtHostOps(StandaloneSnbtHostOps.STANDALONE_SNBT2, false);
         Grammar<TrackedInput, NbtValue> noTrailingG = SnbtPackratGrammar.createValueGrammar(noTrailing);
         assertNotNull(parseOnce(noTrailingG, "{a:1,b:2}"));
         assertNull(parseOnce(noTrailingG, "{a:1,}"), "Host with allowsTrailingCommas=false MUST reject {a:1,}");

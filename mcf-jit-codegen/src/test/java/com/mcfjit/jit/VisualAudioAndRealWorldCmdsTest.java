@@ -58,17 +58,18 @@ class VisualAudioAndRealWorldCmdsTest {
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(rayId).bytecode());
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(animId).bytecode());
 
-        // 1. Raycast with `particle` + `playsound`: MUST still form generic Loop, LICM-hoist step, and promote scores!
+        // 1. Raycast with `particle` + `playsound`: MUST still form generic Loop, Layer-2 CfgLicmPass hoist step, and promote scores!
         boolean hasLoop = jit.currentPack().function(rayId).body().ops().stream()
                 .anyMatch(op -> op instanceof IrOp.Loop);
         assertTrue(hasLoop, "Expected TailRecToLoopPass to form generic IrOp.Loop");
-        long hoistedLocalDirs = jit.currentPack().function(rayId).body().ops().stream()
-                .filter(op -> op instanceof IrOp.WriteState ws
+        com.mcfjit.ir.lower.LoweredFunction rayLowered = jit.compiledArtifact(rayId).lowered();
+        long hoistedLocalDirs = rayLowered.blocks().stream().flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof com.mcfjit.ir.lower.LoweredInst.WriteStateInst ws
                         && ws.target() instanceof StateLoc.Local
                         && ws.value() instanceof Expr.LocalDir)
                 .count();
-        assertEquals(3, hoistedLocalDirs, "Expected generic LicmPass to hoist dx/dy/dz LocalDir before Loop");
-        assertFalse(jit.compiledArtifact(rayId).lowered().containsOpaqueBarrier(),
+        assertEquals(3, hoistedLocalDirs, "Expected Layer-2 CfgLicmPass to hoist dx/dy/dz LocalDir before Loop");
+        assertFalse(rayLowered.containsOpaqueBarrier(),
                 "particle/playsound must NOT be treated as opaque world barriers!");
 
         MockWorld rw1 = new MockWorld();
@@ -95,13 +96,14 @@ class VisualAudioAndRealWorldCmdsTest {
                 .findFirst()
                 .orElseThrow(() -> new AssertionError("Expected fused ForEachEntity"));
         assertFalse(jit.snapshotAnalysis().requiresSnapshot(animFork));
-        long syncsInAnim = animFork.body().ops().stream()
-                .filter(op -> op instanceof IrOp.Intrinsic ins && ins.desc() == OpRegistry.ENTITY_SYNC)
+        com.mcfjit.ir.lower.LoweredFunction animLowered = jit.compiledArtifact(animId).lowered();
+        long syncsInAnim = animLowered.blocks().stream().flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof com.mcfjit.ir.lower.LoweredInst.IntrinsicInst ins && ins.desc() == OpRegistry.ENTITY_SYNC)
                 .count();
-        long visualInAnim = animFork.body().ops().stream()
-                .filter(op -> op instanceof IrOp.Intrinsic ins && ins.desc() == OpRegistry.PARTICLE)
+        long visualInAnim = animLowered.blocks().stream().flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof com.mcfjit.ir.lower.LoweredInst.IntrinsicInst ins && ins.desc() == OpRegistry.PARTICLE)
                 .count();
-        assertEquals(1, syncsInAnim, "RedundantFenceElimPass should coalesce 2 ENTITY_SYNCs across particle into 1");
+        assertEquals(1, syncsInAnim, "Layer-2 CfgFenceElimPass should coalesce 2 ENTITY_SYNCs across particle into 1");
         assertEquals(1, visualInAnim, "Expected 1 VISUAL_AUDIO intrinsic in fused loop");
 
         MockWorld aw1 = new MockWorld();
@@ -175,13 +177,17 @@ class VisualAudioAndRealWorldCmdsTest {
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
 
-        // Verify `data merge entity @n[type=shulker] {...}` resolves entity once, emits 4 field writes (Glowing+Invulnerable+NoAI+CUSTOM_MERGE) + 1 ENTITY_LOCAL_SYNC!
-        int entityLocalWrites = countOpsRecursive(jit.currentPack().function(fnId).body(),
-                op -> op instanceof IrOp.WriteState ws
+        // Verify `data merge entity @n[type=shulker] {...}` resolves entity once, emits 4 field writes (Glowing+Invulnerable+NoAI+CUSTOM_MERGE) + 1 ENTITY_LOCAL_SYNC after Layer-2 CfgFenceElimPass!
+        com.mcfjit.ir.lower.LoweredFunction lowered = jit.compiledArtifact(fnId).lowered();
+        long entityLocalWrites = lowered.blocks().stream().flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof com.mcfjit.ir.lower.LoweredInst.WriteStateInst ws
                         && ws.target() instanceof StateLoc.EntityField ef
-                        && ef.entity() instanceof EntityRef.EntityLocal);
-        int entityLocalSyncs = countOpsRecursive(jit.currentPack().function(fnId).body(),
-                op -> op instanceof IrOp.Intrinsic ins && ins.desc() == OpRegistry.ENTITY_LOCAL_SYNC);
+                        && ef.entity() instanceof EntityRef.EntityLocal)
+                .count();
+        long entityLocalSyncs = lowered.blocks().stream().flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof com.mcfjit.ir.lower.LoweredInst.IntrinsicInst ins
+                        && ins.desc() == OpRegistry.ENTITY_LOCAL_SYNC)
+                .count();
         assertEquals(4, entityLocalWrites, "Expected Glowing+Invulnerable+NoAI+CUSTOM_MERGE writes on resolved @n[type=shulker]");
         assertEquals(1, entityLocalSyncs, "Expected single ENTITY_LOCAL_SYNC fence after all 4 writes");
 

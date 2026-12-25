@@ -275,12 +275,10 @@ public final class TurboAuditRunner {
                     EntitySelector selIndexed = new EntitySelectorParser(new StringReader(raw), true).parse();
 
                     cfg.setEntityIndexEnabled(false);
-                    TurboConfig.syncFieldsFromActive();
                     List<? extends Entity> expected = selVanilla.findEntities(source);
 
                     cfg.setEnabled(true);
                     cfg.setEntityIndexEnabled(true);
-                    TurboConfig.syncFieldsFromActive();
                     List<? extends Entity> actual = selIndexed.findEntities(source);
 
                     audited++;
@@ -304,7 +302,6 @@ public final class TurboAuditRunner {
         } finally {
             cfg.setEnabled(prevEnabled);
             cfg.setEntityIndexEnabled(prevEntity);
-            TurboConfig.syncFieldsFromActive();
         }
         return audited;
     }
@@ -332,7 +329,6 @@ public final class TurboAuditRunner {
         try {
             cfg.setEnabled(true);
             cfg.setNbtFilterEnabled(true);
-            TurboConfig.syncFieldsFromActive();
 
             for (EntityType<?> type : BuiltInRegistries.ENTITY_TYPE) {
                 if (type == EntityType.PLAYER) continue;
@@ -398,7 +394,6 @@ public final class TurboAuditRunner {
         } finally {
             cfg.setEnabled(prevEnabled);
             cfg.setNbtFilterEnabled(prevNbt);
-            TurboConfig.syncFieldsFromActive();
         }
         return new int[]{entityTypesAudited, checksPerformed};
     }

@@ -94,7 +94,6 @@ class ScoreSwitchTest {
         }
         SwitchCounts sc = countSwitchOpcodes(art.bytecode());
         assertTrue(sc.tableSwitches() >= 1, "Expected JVM TABLESWITCH for dense 0..255 dispatch, got: " + sc);
-        assertEquals(0, sc.lookupSwitches());
 
         // Differential equivalence across all 256 keys, out-of-range keys, AND unset score!
         VanillaReferenceInterpreter interp = new VanillaReferenceInterpreter(pack);

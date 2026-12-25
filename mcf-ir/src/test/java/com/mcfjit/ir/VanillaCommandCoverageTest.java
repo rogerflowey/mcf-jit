@@ -76,16 +76,18 @@ class VanillaCommandCoverageTest {
         assertEquals(0, countOp(plain.body(), OpRegistry.OPAQUE_ACTION), "Zero OPAQUE_ACTION expected in Group 1 plain function!");
         assertEquals(0, countOp(plain.body(), OpRegistry.MACRO_TEMPLATE_LINE), "Zero MACRO_TEMPLATE_LINE expected!");
 
-        // Verify macro lists lift cleanly and RedundantFenceElim coalesces 2 ENTITY_SYNCs -> 1!
+        // Verify macro lists lift cleanly and Layer-2 CfgFenceElimPass coalesces 2 ENTITY_SYNCs -> 1!
         IrPack opt = IrPassPipeline.allEnabled().run(pack);
         IrFunction macro = opt.function(ResourceId.parse("demo:g1_macro"));
         assertEquals(FunctionKind.STRUCTURED_MACRO, macro.kind());
         assertEquals(0, countOp(macro.body(), OpRegistry.MACRO_TEMPLATE_LINE),
                 "2-elem Rotation & 16-elem transformation macro lists MUST NOT fall back to MACRO_TEMPLATE_LINE!");
-        long syncCount = macro.body().ops().stream()
-                .filter(op -> op instanceof IrOp.Intrinsic i && i.desc().isFence())
+        com.mcfjit.ir.lower.LoweredFunction loweredMacro = new com.mcfjit.ir.lower.SemanticToCfgLowerer(true, true, true).lower(macro, opt);
+        long syncCount = loweredMacro.blocks().stream()
+                .flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof com.mcfjit.ir.lower.LoweredInst.IntrinsicInst ii && ii.desc().isFence())
                 .count();
-        assertEquals(1, syncCount, "RedundantFenceElimPass must coalesce macro Rotation + transformation syncs to 1!");
+        assertEquals(1, syncCount, "Layer-2 CfgFenceElimPass must coalesce macro Rotation + transformation syncs to 1!");
     }
 
     @Test

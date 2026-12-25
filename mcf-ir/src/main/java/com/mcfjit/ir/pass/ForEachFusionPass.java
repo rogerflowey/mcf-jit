@@ -107,6 +107,7 @@ public final class ForEachFusionPass implements IrPass {
         List<IrOp> runOps = null;
         EffectAnalyzer.MutableEffectAcc runEffAcc = null;
         EffectSummary runHeadEff = null;
+        int runNetCtxClobber = 0;
 
         for (IrOp op : recursed) {
             if (op instanceof IrOp.ForEachEntity next) {
@@ -118,9 +119,10 @@ public final class ForEachFusionPass implements IrPass {
                             runEffAcc = new EffectAnalyzer.MutableEffectAcc();
                             if (runHeadEff == null) runHeadEff = effects.analyzeRegion(runHead.body());
                             runEffAcc.merge(runHeadEff);
+                            runNetCtxClobber = SelectorAliasAnalysis.netClobberedCtxMask(runHead.body(), runHeadEff);
                         }
                         EffectSummary nextEff = effects.analyzeRegion(next.body());
-                        if (SelectorAliasAnalysis.canFuseForEachAcc(runHead, runEffAcc, next, nextEff)) {
+                        if (SelectorAliasAnalysis.canFuseForEachAcc(runHead, runEffAcc, runNetCtxClobber, next, nextEff)) {
                             if (runOps == null) {
                                 runOps = new ArrayList<>(runHead.body().ops().size() + next.body().ops().size());
                                 runOps.addAll(runHead.body().ops());
@@ -130,6 +132,7 @@ public final class ForEachFusionPass implements IrPass {
                                     : IrTraversal.renameLocal(next.body(), next.elemLocal(), runHead.elemLocal());
                             runOps.addAll(renamedNext.ops());
                             runEffAcc.merge(nextEff);
+                            runNetCtxClobber |= SelectorAliasAnalysis.netClobberedCtxMask(next.body(), nextEff);
                             changed[0] = true;
                             continue;
                         }
@@ -139,6 +142,7 @@ public final class ForEachFusionPass implements IrPass {
                         runOps = null;
                         runEffAcc = null;
                         runHeadEff = nextEff;
+                        runNetCtxClobber = 0;
                         continue;
                     }
                     flushRun(out, runHead, runOps);
@@ -147,6 +151,7 @@ public final class ForEachFusionPass implements IrPass {
                 runOps = null;
                 runEffAcc = null;
                 runHeadEff = null;
+                runNetCtxClobber = 0;
                 continue;
             }
             if (runHead != null) {
@@ -155,6 +160,7 @@ public final class ForEachFusionPass implements IrPass {
                 runOps = null;
                 runEffAcc = null;
                 runHeadEff = null;
+                runNetCtxClobber = 0;
             }
             out.add(op);
         }

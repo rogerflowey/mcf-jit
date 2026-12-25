@@ -64,7 +64,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import sun.misc.Unsafe;
 
-import java.lang.invoke.SwitchPoint;
 import java.lang.reflect.Field;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -241,7 +240,7 @@ class ArchV2FabricIntegrationTest {
         assertEquals(new ScoreHolder.Named("*"),
                 unpacker.unpackScoreHolders(ScoreHolderArgument.scoreHolders().parse(new StringReader("*"))));
         assertEquals(ScoreHolder.SELF,
-                unpacker.unpackScoreHolders(ScoreHolderArgument.scoreHolders().parse(new StringReader("@s"))));
+                unpacker.unpackScoreHolders(ScoreHolderArgument.scoreHolders().parse(new StringReader("@s")), "@s"));
 
         // RangeArgument.Ints
         ScoreRange rng = unpacker.unpackIntRange(RangeArgument.intRange().parse(new StringReader("5..20")));
@@ -682,15 +681,11 @@ class ArchV2FabricIntegrationTest {
         mgr.runtime().compileNow(fnId, false);
         assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, mgr.runtime().tierOf(fnId, false));
 
-        SwitchPoint spBefore = mgr.runtime().currentSwitchPoint();
         long genBefore = mgr.reloadGeneration();
-        assertFalse(spBefore.hasBeenInvalidated());
 
         // Trigger MixinServerScoreboard deopt hook!
         ServerJitManager.invalidateScoreboardAssumptions(srv);
 
-        assertTrue(spBefore.hasBeenInvalidated(),
-                "invalidateScoreboardAssumptions MUST atomically invalidate the active SwitchPoint!");
         assertTrue(mgr.reloadGeneration() > genBefore);
         assertEquals(1, mgr.assumptionInvalidationCount());
         assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, mgr.runtime().tierOf(fnId, false),
@@ -835,7 +830,10 @@ class ArchV2FabricIntegrationTest {
         cache.put("#p", "pts", holder, obj, sc, false, false);
         int slotIdx = cache.findSlot("#p", "pts");
         assertTrue(slotIdx >= 0);
-        assertSame(obj, cache.getObjectiveFast(sb, "pts", ServerScoreboard::getObjective));
+        cache.putObjective("pts", obj, false, false);
+        int objIdx = cache.findObjectiveSlotOrAbsent("pts");
+        assertTrue(objIdx >= 0);
+        assertSame(obj, cache.objectiveCacheAt(objIdx));
 
         // Same-scoreboard gen bump invalidates logical lookups in O(1) WITHOUT zeroing the backing array!
         cache.ensureValid(sb, 2L);

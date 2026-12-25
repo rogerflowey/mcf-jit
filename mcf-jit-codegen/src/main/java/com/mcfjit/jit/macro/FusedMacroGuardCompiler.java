@@ -21,38 +21,27 @@ import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.ValueType;
 import com.mcfjit.jit.codegen.FusedMacroPrologueSpec;
-import com.mcfjit.jit.codegen.SafeClassWriter;
 import com.mojang.brigadier.arguments.ArgumentType;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
 import com.mojang.brigadier.tree.CommandNode;
 import org.objectweb.asm.ClassWriter;
-import org.objectweb.asm.ConstantDynamic;
-import org.objectweb.asm.Handle;
 import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Type;
 
-import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicLong;
 
 import static org.objectweb.asm.Opcodes.*;
 
 /**
- * OW2 ASM Java 21 ({@code V21}) compiler generating unloadable non-{@code STRONG} hidden classes
- * implementing {@link FusedMacroGuard} (Phase-1 standalone guard + hole extractor) and
- * {@link FusedMacroInvoker} (direct Phase-1 → {@code condy MethodHandle.invokeExact} → Phase-2
- * Orthogonal IR v2 bytecode fusion).
+ * OW2 ASM Java 21 ({@code V21}) Phase-1 guard &amp; hole-extractor bytecode emitter for Wave R3
+ * single-class unboxed Parse+IR macro fusion ({@link FusedMacroInvoker}).
  * <p>
  * Supports BOTH single-line stabilized macros AND multi-line atomic macro functions where ALL
  * lines' guards &amp; holes are hoisted into Phase 1 before executing a single IR instruction
@@ -60,19 +49,6 @@ import static org.objectweb.asm.Opcodes.*;
  */
 public final class FusedMacroGuardCompiler {
 
-    private static final MethodHandles.Lookup LOOKUP = MethodHandles.lookup();
-    private static final AtomicLong CLASS_SEQ = new AtomicLong(0);
-    private static final String GENERATED_CLASS_PREFIX = "com/mcfjit/jit/macro/GeneratedFusedMacro$";
-
-    private static final Handle CLASS_DATA_AT_BSM = new Handle(
-            H_INVOKESTATIC,
-            "java/lang/invoke/MethodHandles",
-            "classDataAt",
-            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;I)Ljava/lang/Object;",
-            false
-    );
-
-    private static final String GUARD_IFACE = Type.getInternalName(FusedMacroGuard.class);
     private static final String INVOKER_IFACE = Type.getInternalName(FusedMacroInvoker.class);
     private static final String HELPER_INTERNAL = Type.getInternalName(FusedMacroRuntimeHelper.class);
     private static final String SPINE_HELPER_INTERNAL = Type.getInternalName(SpineRuntimeHelper.class);
@@ -96,24 +72,15 @@ public final class FusedMacroGuardCompiler {
     private static final String EARLIER_ARG_GUARD_DESC = Type.getDescriptor(SpineIr.EarlierArgGuard.class);
     private static final String SPACE_CAP_DESC = Type.getDescriptor(FirstCharSpaceAnalyzer.SpaceMatchCapability.class);
     private static final String MAP_DESC = Type.getDescriptor(Map.class);
-    private static final String MH_INTERNAL = "java/lang/invoke/MethodHandle";
-    private static final String MH_DESC = "Ljava/lang/invoke/MethodHandle;";
     private static final String NBT_VAL_DESC = Type.getDescriptor(NbtValue.class);
     private static final String STRING_DESC = "Ljava/lang/String;";
     private static final String OBJ_DESC = "Ljava/lang/Object;";
     private static final String OBJ_ARRAY_DESC = "[Ljava/lang/Object;";
 
-    private static final String GUARD_METHOD_DESC =
-            "(Ljava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;[Ljava/lang/Object;"
-                    + STATE_DESC + ")Z";
-
     private static final String INVOKER_METHOD_DESC =
             "(Ljava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;"
                     + STATE_DESC
                     + "Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;DDDFFI)Z";
-
-    private static final String PHASE2_INVOKE_DESC =
-            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;DDDFFI[Ljava/lang/Object;)V";
 
     /**
      * Wave R3 reusable single-class Phase-1 prologue emitter implementing {@link FusedMacroPrologueSpec}
@@ -181,7 +148,7 @@ public final class FusedMacroGuardCompiler {
 
         @Override
         public void emitFieldsAndCtor(ClassWriter cw, String generatedClassInternalName) {
-            Emitter e = new Emitter(generatedClassInternalName, lines, unpacker, maxRedirectDepth, null, null);
+            Emitter e = new Emitter(generatedClassInternalName, lines, unpacker, maxRedirectDepth, null);
             e.emitIsolatedCacheField(cw);
             e.emitCtor(cw);
         }
@@ -197,9 +164,30 @@ public final class FusedMacroGuardCompiler {
                 int nextFreeLocal,
                 Label deoptLabel
         ) {
-            Emitter e = new Emitter(generatedClassInternalName, lines, unpacker, maxRedirectDepth, null, constEmitter);
+            Emitter e = new Emitter(generatedClassInternalName, lines, unpacker, maxRedirectDepth, constEmitter);
             return e.emitEmbeddedTryExecuteBody(
                     mv, holeTargetTypes, holeTargetLocals, boxedHoleArrayLocal, nextFreeLocal, deoptLabel);
+        }
+
+        /**
+         * Emits Phase-1 guards and boxed hole extraction into {@code localHoleOut} for standalone
+         * test harnesses.
+         */
+        public boolean emitBoxedPhase1Body(
+                MethodVisitor mv,
+                String generatedClassInternalName,
+                FusedMacroPrologueSpec.ConstEmitter constEmitter,
+                int localSource,
+                int localPermKey,
+                int localRawArgs,
+                int localHoleOut,
+                int localState,
+                int nextFreeLocal,
+                Label deoptLabel
+        ) {
+            Emitter e = new Emitter(generatedClassInternalName, lines, unpacker, maxRedirectDepth, constEmitter);
+            return e.emitBoxedPhase1Body(
+                    mv, localSource, localPermKey, localRawArgs, localHoleOut, localState, nextFreeLocal, deoptLabel);
         }
 
         private static ValueType storageTypeFor(SpineHoleSpec.HoleKind kind) {
@@ -288,110 +276,7 @@ public final class FusedMacroGuardCompiler {
         }
     }
 
-    /** Compiled standalone Phase-1 guard artifact exposing raw bytecode for verification tests. */
-    public record CompiledGuardArtifact<S>(
-            FusedMacroGuard<S> guard,
-            byte[] bytecode,
-            int totalHoles,
-            boolean allLinesZeroStringify
-    ) {
-    }
-
-    /** Compiled fused Phase-1 + Phase-2 invoker artifact exposing raw bytecode for verification tests. */
-    public record CompiledInvokerArtifact<S>(
-            FusedMacroInvoker<S> invoker,
-            byte[] bytecode,
-            int totalHoles,
-            boolean allLinesZeroStringify
-    ) {
-    }
-
     private FusedMacroGuardCompiler() {
-    }
-
-    /** Compiles a standalone Phase-1 {@link FusedMacroGuard} for a single line. */
-    public static <S> CompiledGuardArtifact<S> compileGuard(
-            LineSpec line,
-            McArgUnpacker unpacker,
-            int maxRedirectDepth
-    ) {
-        return compileMultiLineGuard(List.of(line), unpacker, maxRedirectDepth);
-    }
-
-    /** Compiles an atomic multi-line Phase-1 {@link FusedMacroGuard} hoisting all lines' guards together. */
-    public static <S> CompiledGuardArtifact<S> compileMultiLineGuard(
-            List<LineSpec> lines,
-            McArgUnpacker unpacker,
-            int maxRedirectDepth
-    ) {
-        Objects.requireNonNull(lines, "lines");
-        if (lines.isEmpty()) {
-            throw new IllegalArgumentException("lines must not be empty");
-        }
-        String className = GENERATED_CLASS_PREFIX + "Guard$" + CLASS_SEQ.incrementAndGet();
-        Emitter emitter = new Emitter(className, lines, unpacker, maxRedirectDepth, null, null);
-        byte[] bytecode = emitter.emitGuardClass();
-        List<Object> classData = List.copyOf(emitter.constants);
-        try {
-            MethodHandles.Lookup hl = LOOKUP.defineHiddenClassWithClassData(bytecode, classData, false);
-            Class<?> cls = hl.lookupClass();
-            MethodHandle ctor = hl.findConstructor(cls, MethodType.methodType(void.class));
-            @SuppressWarnings("unchecked")
-            FusedMacroGuard<S> guard = (FusedMacroGuard<S>) ctor.invoke();
-            return new CompiledGuardArtifact<>(guard, bytecode, emitter.totalHoles, emitter.allZeroStringify);
-        } catch (VirtualMachineError vme) {
-            throw vme;
-        } catch (Throwable t) {
-            throw new IllegalStateException("Failed to define hidden FusedMacroGuard class " + className, t);
-        }
-    }
-
-    /** Compiles a fused single-line Phase-1 → Phase-2 {@link FusedMacroInvoker}. */
-    public static <S> CompiledInvokerArtifact<S> compileInvoker(
-            LineSpec line,
-            MethodHandle phase2Handle,
-            McArgUnpacker unpacker,
-            int maxRedirectDepth
-    ) {
-        return compileMultiLineInvoker(List.of(line), phase2Handle, unpacker, maxRedirectDepth);
-    }
-
-    /**
-     * Compiles a fused atomic multi-line Phase-1 → Phase-2 {@link FusedMacroInvoker}.
-     * {@code phase2Handle} is automatically adapted to {@link FusedMacroInvoker#PHASE2_METHOD_TYPE}
-     * and loaded via {@code ConstantDynamic} so HotSpot C2 inlines Phase 1 and Phase 2 together.
-     */
-    public static <S> CompiledInvokerArtifact<S> compileMultiLineInvoker(
-            List<LineSpec> lines,
-            MethodHandle phase2Handle,
-            McArgUnpacker unpacker,
-            int maxRedirectDepth
-    ) {
-        Objects.requireNonNull(lines, "lines");
-        Objects.requireNonNull(phase2Handle, "phase2Handle");
-        if (lines.isEmpty()) {
-            throw new IllegalArgumentException("lines must not be empty");
-        }
-        MethodHandle adapted = phase2Handle.type().equals(FusedMacroInvoker.PHASE2_METHOD_TYPE)
-                ? phase2Handle
-                : phase2Handle.asType(FusedMacroInvoker.PHASE2_METHOD_TYPE);
-
-        String className = GENERATED_CLASS_PREFIX + "Invoker$" + CLASS_SEQ.incrementAndGet();
-        Emitter emitter = new Emitter(className, lines, unpacker, maxRedirectDepth, adapted, null);
-        byte[] bytecode = emitter.emitInvokerClass();
-        List<Object> classData = List.copyOf(emitter.constants);
-        try {
-            MethodHandles.Lookup hl = LOOKUP.defineHiddenClassWithClassData(bytecode, classData, false);
-            Class<?> cls = hl.lookupClass();
-            MethodHandle ctor = hl.findConstructor(cls, MethodType.methodType(void.class));
-            @SuppressWarnings("unchecked")
-            FusedMacroInvoker<S> invoker = (FusedMacroInvoker<S>) ctor.invoke();
-            return new CompiledInvokerArtifact<>(invoker, bytecode, emitter.totalHoles, emitter.allZeroStringify);
-        } catch (VirtualMachineError vme) {
-            throw vme;
-        } catch (Throwable t) {
-            throw new IllegalStateException("Failed to define hidden FusedMacroInvoker class " + className, t);
-        }
     }
 
     // =========================================================================
@@ -636,15 +521,10 @@ public final class FusedMacroGuardCompiler {
         private final List<LineSpec> lines;
         private final McArgUnpacker unpacker;
         private final int maxRedirectDepth;
-        private final MethodHandle phase2Handle;
         private final FusedMacroPrologueSpec.ConstEmitter externalConstLoader;
-        private final int totalHoles;
-        private final boolean allZeroStringify;
         private final int localCacheCount;
         private int nextLocalCacheIdx = 0;
 
-        private final List<Object> constants = new ArrayList<>();
-        private final IdentityHashMap<Object, Integer> constantIds = new IdentityHashMap<>();
         private int nextLocal;
         private boolean deoptReferenced;
         private ValueType[] unboxedHoleTypes;
@@ -656,27 +536,19 @@ public final class FusedMacroGuardCompiler {
                 List<LineSpec> lines,
                 McArgUnpacker unpacker,
                 int maxRedirectDepth,
-                MethodHandle phase2Handle,
                 FusedMacroPrologueSpec.ConstEmitter externalConstLoader
         ) {
             this.className = className;
             this.lines = lines;
             this.unpacker = unpacker;
             this.maxRedirectDepth = maxRedirectDepth;
-            this.phase2Handle = phase2Handle;
             this.externalConstLoader = externalConstLoader;
-            int holes = 0;
             int cacheSlots = 0;
-            boolean allZero = true;
             Set<HoleDedupKey> seenDedupCacheKeys = new HashSet<>();
             for (LineSpec line : lines) {
                 boolean lineZero = line.guardPlan().supportsZeroStringifyFastPath();
-                if (!lineZero) {
-                    allZero = false;
-                }
                 int[] varToSlot = line.templateVarToCallerSlot();
                 for (SpineHoleSpec h : line.guardPlan().holes()) {
-                    holes = Math.max(holes, h.holeIndex() + 1);
                     if (lineZero && h.needsLocalCacheSlot()) {
                         HoleDedupKey dk = tryBuildHoleDedupKey(h, varToSlot, unpacker);
                         if (dk == null || seenDedupCacheKeys.add(dk)) {
@@ -685,93 +557,23 @@ public final class FusedMacroGuardCompiler {
                     }
                 }
             }
-            this.totalHoles = holes;
-            this.allZeroStringify = allZero;
             this.localCacheCount = cacheSlots;
         }
 
-        byte[] emitGuardClass() {
-            ClassWriter cw = new SafeClassWriter(ClassWriter.COMPUTE_FRAMES, FusedMacroGuardCompiler.class.getClassLoader());
-            cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object",
-                    new String[]{GUARD_IFACE});
-            emitIsolatedCacheField(cw);
-            emitCtor(cw);
-
-            MethodVisitor mv = cw.visitMethod(ACC_PUBLIC, "validateAndExtract", GUARD_METHOD_DESC, null, null);
-            mv.visitCode();
-            nextLocal = 6; // 0=this, 1=source, 2=permKey, 3=rawMacroArgs, 4=holeValuesOut, 5=state
-            deoptReferenced = false;
-            Label deoptLabel = new Label();
-
-            emitAllLinesPhase1(mv, 1, 2, 3, 4, 5, deoptLabel);
-
-            mv.visitInsn(ICONST_1);
-            mv.visitInsn(IRETURN);
-            if (deoptReferenced) {
-                mv.visitLabel(deoptLabel);
-                mv.visitInsn(ICONST_0);
-                mv.visitInsn(IRETURN);
-            }
-            mv.visitMaxs(0, 0);
-            mv.visitEnd();
-
-            cw.visitEnd();
-            return cw.toByteArray();
-        }
-
-        byte[] emitInvokerClass() {
-            ClassWriter cw = new SafeClassWriter(ClassWriter.COMPUTE_FRAMES, FusedMacroGuardCompiler.class.getClassLoader());
-            cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object",
-                    new String[]{INVOKER_IFACE});
-            emitIsolatedCacheField(cw);
-            emitCtor(cw);
-
-            MethodVisitor mv = cw.visitMethod(ACC_PUBLIC, "tryExecute", INVOKER_METHOD_DESC, null, null);
-            mv.visitCode();
-            // 0=this, 1=source, 2=permKey, 3=rawMacroArgs, 4=state,
-            // 5=execState, 6=level, 7=executor, 8..9=x, 10..11=y, 12..13=z, 14=yaw, 15=pitch, 16=ctxFlags
-            nextLocal = 17;
-            deoptReferenced = false;
-            Label deoptLabel = new Label();
-
-            int holeArgsLocal = allocLocal();
-            if (totalHoles == 0) {
-                mv.visitFieldInsn(GETSTATIC, HELPER_INTERNAL, "EMPTY_OBJECT_ARRAY", OBJ_ARRAY_DESC);
-            } else {
-                emitIntConst(mv, totalHoles);
-                mv.visitTypeInsn(ANEWARRAY, "java/lang/Object");
-            }
-            mv.visitVarInsn(ASTORE, holeArgsLocal);
-
-            emitAllLinesPhase1(mv, 1, 2, 3, holeArgsLocal, 4, deoptLabel);
-
-            // Direct Phase-1 -> Phase-2 C2-inlined call via condy MethodHandle.invokeExact!
-            emitLoadConst(mv, phase2Handle, MH_DESC);
-            mv.visitVarInsn(ALOAD, 5);   // execState
-            mv.visitVarInsn(ALOAD, 6);   // level
-            mv.visitVarInsn(ALOAD, 7);   // executor
-            mv.visitVarInsn(DLOAD, 8);   // x
-            mv.visitVarInsn(DLOAD, 10);  // y
-            mv.visitVarInsn(DLOAD, 12);  // z
-            mv.visitVarInsn(FLOAD, 14);  // yaw
-            mv.visitVarInsn(FLOAD, 15);  // pitch
-            mv.visitVarInsn(ILOAD, 16);  // ctxFlags
-            mv.visitVarInsn(ALOAD, holeArgsLocal);
-            mv.visitMethodInsn(INVOKEVIRTUAL, MH_INTERNAL, "invokeExact", PHASE2_INVOKE_DESC, false);
-
-            mv.visitInsn(ICONST_1);
-            mv.visitInsn(IRETURN);
-
-            if (deoptReferenced) {
-                mv.visitLabel(deoptLabel);
-                mv.visitInsn(ICONST_0);
-                mv.visitInsn(IRETURN);
-            }
-            mv.visitMaxs(0, 0);
-            mv.visitEnd();
-
-            cw.visitEnd();
-            return cw.toByteArray();
+        boolean emitBoxedPhase1Body(
+                MethodVisitor mv,
+                int localSource,
+                int localPermKey,
+                int localRawArgs,
+                int localHoleOut,
+                int localState,
+                int nextFreeLocal,
+                Label deoptLabel
+        ) {
+            this.nextLocal = nextFreeLocal;
+            this.deoptReferenced = false;
+            emitAllLinesPhase1(mv, localSource, localPermKey, localRawArgs, localHoleOut, localState, deoptLabel);
+            return deoptReferenced;
         }
 
         boolean emitEmbeddedTryExecuteBody(
@@ -1939,20 +1741,7 @@ public final class FusedMacroGuardCompiler {
         }
 
         private void emitLoadConst(MethodVisitor mv, Object value, String descriptor) {
-            if (externalConstLoader != null) {
-                externalConstLoader.emitConst(mv, value, descriptor);
-                return;
-            }
-            Integer existing = constantIds.get(value);
-            int idx;
-            if (existing != null) {
-                idx = existing;
-            } else {
-                idx = constants.size();
-                constants.add(value);
-                constantIds.put(value, idx);
-            }
-            mv.visitLdcInsn(new ConstantDynamic("_", descriptor, CLASS_DATA_AT_BSM, idx));
+            externalConstLoader.emitConst(mv, value, descriptor);
         }
 
         private void emitJump(MethodVisitor mv, int opcode, Label deoptLabel) {
@@ -2020,14 +1809,6 @@ public final class FusedMacroGuardCompiler {
                 }
             }
             return false;
-        }
-
-        private static int maxOf(int[] arr) {
-            int m = -1;
-            for (int v : arr) {
-                if (v > m) m = v;
-            }
-            return m;
         }
     }
 }

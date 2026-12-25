@@ -165,30 +165,6 @@ public final class HiddenClassLoader {
     }
 
     /**
-     * Resolves a direct monomorphic {@link MethodHandle} to {@code methodName} on a hidden-class
-     * instance defined by {@link #defineHiddenInstance}, bound to {@code hiddenInstance} so callers
-     * can install it directly into a {@link java.lang.invoke.MutableCallSite} without megamorphic
-     * {@code invokeinterface} dispatch.
-     */
-    public static MethodHandle findBoundVirtual(
-            Object hiddenInstance,
-            String methodName,
-            MethodType methodType
-    ) {
-        if (hiddenInstance == null) {
-            return null;
-        }
-        try {
-            return LOOKUP.findVirtual(hiddenInstance.getClass(), methodName, methodType)
-                    .bindTo(hiddenInstance);
-        } catch (VirtualMachineError vme) {
-            throw vme;
-        } catch (Throwable t) {
-            return null;
-        }
-    }
-
-    /**
      * Runs OW2 ASM {@link CheckClassAdapter#verify} (full bytecode + stack-map + dataflow verifier).
      * Throws {@link AssertionError} if any bytecode verification error is detected.
      */

@@ -118,7 +118,15 @@ public final class CfgSsaOptimizer {
             if (options.verifyIr()) IrVerifier.assertValid(current);
         }
 
-        // Stage 4: Post-Dominator Redundant Fence Elimination
+        // Stage 4: Fixed-Point Backward DSE (prunes dead `at @s` Ctx reads/writes & dead copies BEFORE fence elim!)
+        if (options.enableDse()) {
+            CfgDsePass.DseResult dr = CfgDsePass.run(current, pack, ea, ctxLive, am.cfg(current));
+            current = dr.function();
+            dseElim += dr.eliminatedInsts();
+            if (options.verifyIr()) IrVerifier.assertValid(current);
+        }
+
+        // Stage 5: Post-Dominator Redundant Fence Elimination
         if (options.enableFenceElim()) {
             CfgFenceElimPass.FenceElimResult fr = CfgFenceElimPass.run(
                     current, pack, ea, am.cfg(current), am.postDominatorTree(current));
@@ -127,11 +135,11 @@ public final class CfgSsaOptimizer {
             if (options.verifyIr()) IrVerifier.assertValid(current);
         }
 
-        // Stage 5: Fixed-Point Backward DSE
-        if (options.enableDse()) {
-            CfgDsePass.DseResult dr = CfgDsePass.run(current, pack, ea, ctxLive, am.cfg(current));
-            current = dr.function();
-            dseElim = dr.eliminatedInsts();
+        // Stage 6: Follow-up DSE when fence elimination exposed newly dead overwritten EntityField writes
+        if (options.enableDse() && fencesElim > 0) {
+            CfgDsePass.DseResult dr2 = CfgDsePass.run(current, pack, ea, ctxLive, am.cfg(current));
+            current = dr2.function();
+            dseElim += dr2.eliminatedInsts();
             if (options.verifyIr()) IrVerifier.assertValid(current);
         }
 

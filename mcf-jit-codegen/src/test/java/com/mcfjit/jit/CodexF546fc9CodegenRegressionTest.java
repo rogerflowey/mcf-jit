@@ -192,7 +192,6 @@ class CodexF546fc9CodegenRegressionTest {
             Object c = art.constPool().get(i);
             if (c instanceof MacroTemplateSlot slot) {
                 foundSlot = true;
-                assertEquals(MacroTemplateSlot.TemplateKind.GENERAL_COMMAND, slot.kind());
                 assertEquals(2, slot.paramCount());
                 assertEquals("say hello World 42", slot.expand(new Object[]{"World", 42}, String::valueOf));
             }

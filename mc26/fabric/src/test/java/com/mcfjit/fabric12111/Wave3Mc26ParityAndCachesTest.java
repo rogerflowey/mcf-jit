@@ -948,7 +948,6 @@ class Wave3Mc26ParityAndCachesTest {
         JitExecState predState = new JitExecState();
         PredicateCacheSlot slot = new PredicateCacheSlot("{\"condition\":\"minecraft:weather_check\",\"raining\":true}");
         assertFalse(PredicateRuntimeBridge.evalPredicateInline(predState, null, null, 0, 0, 0, (Object) slot));
-        assertNull(slot.runtimeCache, "PredicateCacheSlot MUST remain unmutated");
         assertFalse(PredicateRuntimeBridge.evalPredicateById(predState, null, null, 0, 0, 0, ResourceId.parse("demo:x")));
     }
 }

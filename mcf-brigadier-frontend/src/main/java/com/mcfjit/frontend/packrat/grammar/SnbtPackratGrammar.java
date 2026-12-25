@@ -33,16 +33,6 @@ import java.util.Objects;
  */
 public final class SnbtPackratGrammar {
 
-    /**
-     * Standalone SNBT syntax dialect shorthand mapping onto built-in {@link SnbtHostOps}
-     * implementations (for Minecraft-free tests and callers without a live {@code TagParser}).
-     */
-    public enum Dialect {
-        COMPAT,
-        LEGACY_1_21_1,
-        SNBT_2
-    }
-
     public static final Atom<NbtValue> SNBT_VALUE = Atom.of("snbt:value");
     public static final Atom<NbtValue.NbtCompound> SNBT_COMPOUND = Atom.of("snbt:compound");
     public static final Atom<Map.Entry<String, NbtValue>> SNBT_COMPOUND_ENTRY = Atom.of("snbt:compound_entry");
@@ -84,34 +74,10 @@ public final class SnbtPackratGrammar {
     ) {
     }
 
-    /** Maps a standalone {@link Dialect} to its corresponding zero-dependency {@link SnbtHostOps}. */
-    public static SnbtHostOps hostOpsForDialect(Dialect dialect) {
-        Objects.requireNonNull(dialect, "dialect");
-        return switch (dialect) {
-            case COMPAT -> SnbtHostOps.STANDALONE_COMPAT;
-            case LEGACY_1_21_1 -> SnbtHostOps.STANDALONE_LEGACY;
-            case SNBT_2 -> SnbtHostOps.STANDALONE_SNBT2;
-        };
-    }
-
-    /**
-     * Installs (idempotently) all SNBT rules using {@link SnbtHostOps#STANDALONE_COMPAT}.
-     * Installed rules do not consume surrounding whitespace or EOF so they compose cleanly inside
-     * parent grammars (selectors, NBT paths, block states, commands).
-     */
-    public static <S extends TrackedInput> SnbtRules<S> install(Dictionary<S> dict) {
-        return install(dict, SnbtHostOps.STANDALONE_COMPAT);
-    }
-
-    /**
-     * Installs (idempotently) all SNBT rules for the specified standalone {@link Dialect}.
-     */
-    public static <S extends TrackedInput> SnbtRules<S> install(Dictionary<S> dict, Dialect dialect) {
-        return install(dict, hostOpsForDialect(dialect));
-    }
-
     /**
      * Installs (idempotently) all SNBT structural-splitter rules backed by {@code hostOps}.
+     * Installed rules do not consume surrounding whitespace or EOF so they compose cleanly inside
+     * parent grammars (selectors, NBT paths, block states, commands).
      */
     public static <S extends TrackedInput> SnbtRules<S> install(Dictionary<S> dict, SnbtHostOps hostOps) {
         Objects.requireNonNull(dict, "dict");
@@ -287,16 +253,6 @@ public final class SnbtPackratGrammar {
         );
     }
 
-    /** Creates a standalone full-input grammar for any SNBT {@link NbtValue}. */
-    public static <S extends TrackedInput> Grammar<S, NbtValue> createValueGrammar() {
-        return createValueGrammar(SnbtHostOps.STANDALONE_COMPAT);
-    }
-
-    /** Creates a standalone full-input grammar for any SNBT {@link NbtValue} using the given {@link Dialect}. */
-    public static <S extends TrackedInput> Grammar<S, NbtValue> createValueGrammar(Dialect dialect) {
-        return createValueGrammar(hostOpsForDialect(dialect));
-    }
-
     /** Creates a standalone full-input grammar for any SNBT {@link NbtValue} backed by {@code hostOps}. */
     public static <S extends TrackedInput> Grammar<S, NbtValue> createValueGrammar(SnbtHostOps hostOps) {
         Dictionary<S> dict = new Dictionary<>();
@@ -312,16 +268,6 @@ public final class SnbtPackratGrammar {
                 scope -> scope.getOrThrow(TOP_VALUE)
         );
         return new Grammar<>(dict, top);
-    }
-
-    /** Creates a standalone full-input grammar specifically for an SNBT {@link NbtValue.NbtCompound}. */
-    public static <S extends TrackedInput> Grammar<S, NbtValue.NbtCompound> createCompoundGrammar() {
-        return createCompoundGrammar(SnbtHostOps.STANDALONE_COMPAT);
-    }
-
-    /** Creates a standalone full-input grammar for an SNBT {@link NbtValue.NbtCompound} using the given {@link Dialect}. */
-    public static <S extends TrackedInput> Grammar<S, NbtValue.NbtCompound> createCompoundGrammar(Dialect dialect) {
-        return createCompoundGrammar(hostOpsForDialect(dialect));
     }
 
     /** Creates a standalone full-input grammar for an SNBT {@link NbtValue.NbtCompound} backed by {@code hostOps}. */

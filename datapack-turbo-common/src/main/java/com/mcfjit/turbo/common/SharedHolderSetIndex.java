@@ -31,126 +31,13 @@ import java.util.function.IntConsumer;
 public final class SharedHolderSetIndex<K> {
 
     private static final VarHandle BYTE_ARRAY_VH = MethodHandles.arrayElementVarHandle(byte[].class);
-    private static final VarHandle NODE_ARRAY_VH = MethodHandles.arrayElementVarHandle(IdentityNode[].class);
 
     private static final byte STATE_ABSENT = 0;
     private static final byte STATE_BOUND = 1;
     private static final byte STATE_PENDING = 2;
 
-    /**
-     * Zero-allocation lock-free-read identity map node (immutable once published).
-     */
-    private static final class IdentityNode {
-        final Object key;
-        final DenseIdList value;
-        final IdentityNode next;
-
-        IdentityNode(Object key, DenseIdList value, IdentityNode next) {
-            this.key = key;
-            this.value = value;
-            this.next = next;
-        }
-    }
-
-    /**
-     * Lock-free-read identity-keyed table supporting add, remove, and clear without mutating
-     * published nodes or resizing in place.
-     */
-    private static final class IdentityBucketTable<K> {
-        private static final int INITIAL_CAP = 16;
-        private volatile IdentityNode[] table = new IdentityNode[INITIAL_CAP];
-        private volatile int size;
-
-        DenseIdList get(K key) {
-            if (key == null) return null;
-            IdentityNode[] t = this.table;
-            int idx = mix(System.identityHashCode(key)) & (t.length - 1);
-            for (IdentityNode n = (IdentityNode) NODE_ARRAY_VH.getAcquire(t, idx); n != null; n = n.next) {
-                if (n.key == key) {
-                    return n.value;
-                }
-            }
-            return null;
-        }
-
-        synchronized DenseIdList getOrCreate(K key) {
-            IdentityNode[] t = this.table;
-            int idx = mix(System.identityHashCode(key)) & (t.length - 1);
-            IdentityNode head = t[idx];
-            for (IdentityNode n = head; n != null; n = n.next) {
-                if (n.key == key) {
-                    return n.value;
-                }
-            }
-            DenseIdList created = new DenseIdList();
-            if ((this.size + 1) > ((t.length * 3) >>> 2)) {
-                IdentityNode[] grown = resize(t);
-                int gIdx = mix(System.identityHashCode(key)) & (grown.length - 1);
-                grown[gIdx] = new IdentityNode(key, created, grown[gIdx]);
-                this.table = grown;
-                this.size++;
-            } else {
-                NODE_ARRAY_VH.setRelease(t, idx, new IdentityNode(key, created, head));
-                this.size++;
-            }
-            return created;
-        }
-
-        synchronized void remove(K key) {
-            IdentityNode[] t = this.table;
-            int idx = mix(System.identityHashCode(key)) & (t.length - 1);
-            IdentityNode head = t[idx];
-            boolean found = false;
-            for (IdentityNode n = head; n != null; n = n.next) {
-                if (n.key == key) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                return;
-            }
-            IdentityNode rebuilt = null;
-            for (IdentityNode n = head; n != null; n = n.next) {
-                if (n.key != key) {
-                    rebuilt = new IdentityNode(n.key, n.value, rebuilt);
-                }
-            }
-            NODE_ARRAY_VH.setRelease(t, idx, rebuilt);
-            this.size--;
-        }
-
-        boolean isEmpty() {
-            return this.size == 0;
-        }
-
-        synchronized void clear() {
-            if (this.size > 0) {
-                this.table = new IdentityNode[INITIAL_CAP];
-                this.size = 0;
-            }
-        }
-
-        private static IdentityNode[] resize(IdentityNode[] old) {
-            int newCap = old.length << 1;
-            int mask = newCap - 1;
-            IdentityNode[] next = new IdentityNode[newCap];
-            for (int i = 0; i < old.length; i++) {
-                for (IdentityNode n = old[i]; n != null; n = n.next) {
-                    int idx = mix(System.identityHashCode(n.key)) & mask;
-                    next[idx] = new IdentityNode(n.key, n.value, next[idx]);
-                }
-            }
-            return next;
-        }
-
-        private static int mix(int h) {
-            return h ^ (h >>> 16);
-        }
-    }
-
     private final boolean identityKeys;
-    private final IdentityBucketTable<K> identityByKey;
+    private final IdentityLookupCache<K, DenseIdList> identityByKey;
     private final ConcurrentHashMap<K, DenseIdList> equalityByKey;
     private final DenseIdList pending = new DenseIdList();
 
@@ -164,7 +51,7 @@ public final class SharedHolderSetIndex<K> {
     private SharedHolderSetIndex(boolean identityKeys) {
         this.identityKeys = identityKeys;
         if (identityKeys) {
-            this.identityByKey = new IdentityBucketTable<>();
+            this.identityByKey = IdentityLookupCache.unbounded(16);
             this.equalityByKey = null;
         } else {
             this.identityByKey = null;
@@ -182,7 +69,7 @@ public final class SharedHolderSetIndex<K> {
 
     private DenseIdList getOrCreateBucket(K key) {
         if (identityKeys) {
-            return identityByKey.getOrCreate(key);
+            return identityByKey.computeIfAbsent(key, DenseIdList::new);
         }
         return equalityByKey.computeIfAbsent(key, k -> new DenseIdList());
     }

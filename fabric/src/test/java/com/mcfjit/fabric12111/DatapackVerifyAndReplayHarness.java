@@ -210,16 +210,13 @@ final class DatapackVerifyAndReplayHarness {
             case "vanilla" -> {
                 mgr.setEnabled(false);
                 turboCfg.setAllEnabled(false);
-                TurboConfig.syncFieldsFromActive();
             }
             case "turbo" -> {
                 mgr.setEnabled(false);
                 turboCfg.setAllEnabled(true);
-                TurboConfig.syncFieldsFromActive();
             }
             default -> {
                 turboCfg.setAllEnabled(true);
-                TurboConfig.syncFieldsFromActive();
                 mgr.setEnabled(true);
             }
         }

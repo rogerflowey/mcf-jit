@@ -335,48 +335,6 @@ class Wave3RuntimeP1FixesTest {
         }
     }
 
-    // ---- P1-25: hotSwapTier2 preserves objKinds in fallback IrPack ----
-
-    @Test
-    void p1_25_hotSwapTier2PreservesObjKindsWhenLoadClosurePackReturnsEmpty() {
-        ResourceId fnId = ResourceId.parse("p125:spec");
-        IrPack pack = new McFunctionParser.PackSourceBuilder()
-                .function("p125:spec", """
-                        scoreboard players set #a dummy_obj 1
-                        scoreboard players set #b crit_obj 2
-                        """)
-                .build();
-        IrFunction specFn = pack.function(fnId);
-        assertNotNull(specFn);
-
-        LazyFunctionProvider emptyClosureProvider = new LazyFunctionProvider() {
-            @Override public boolean functionExists(ResourceId id) { return fnId.equals(id); }
-            @Override public int estimateOpCount(ResourceId id) { return 2; }
-            @Override public List<ResourceId> resolveTagTargets(ResourceId tagId) { return List.of(); }
-            @Override public Optional<IrPack> loadClosurePack(ResourceId id, boolean isMacro, Map<String, ObjectiveKind> objKinds) {
-                return Optional.empty();
-            }
-            @Override public Map<String, ObjectiveKind> snapshotObjectiveKinds() {
-                return Map.of(
-                        IrPack.AUTHORITATIVE_SNAPSHOT_KEY, ObjectiveKind.CRITERION,
-                        "dummy_obj", ObjectiveKind.DUMMY,
-                        "crit_obj", ObjectiveKind.CRITERION
-                );
-            }
-        };
-
-        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec()).tier1Threshold(1).build();
-        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
-                cfg, emptyClosureProvider, (id, m, st, w, e, x, y, z, yaw, pitch, fl, a) -> {})) {
-            HiddenClassLoader.LoadedClass loaded = rt.hotSwapTier2(fnId, specFn);
-            assertNotNull(loaded);
-            assertTrue(rt.hasAssumedDummyObjective("dummy_obj"),
-                    "dummy_obj should be recognized as DUMMY from snapshotObjectiveKinds");
-            assertFalse(rt.hasAssumedDummyObjective("crit_obj"),
-                    "crit_obj MUST NOT be miscompiled as DUMMY when loadClosurePack returns empty");
-        }
-    }
-
     // ---- P1-26: tryExecuteMacroPrevalidated rejects schema change with same arity ----
 
     @Test

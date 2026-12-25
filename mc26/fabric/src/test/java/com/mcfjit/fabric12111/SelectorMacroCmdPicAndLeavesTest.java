@@ -636,7 +636,7 @@ class SelectorMacroCmdPicAndLeavesTest {
         assertEquals(expectedFurthest, SelectorRuntimeOps.selectEntitiesTyped(
                 lvl, null, 0, 0, 0, SelectorPlan.parse("@e[tag=tie_pool,sort=furthest]"), true));
 
-        Entity[] rawAfterNearest = lvl.entityIndex.tagBucketArray("tie_pool", false);
+        Entity[] rawAfterNearest = lvl.entityIndex.smallestTagBucketArray(Set.of("tie_pool"), false);
         assertNotNull(rawAfterNearest);
         assertSame(allTie.get(allTie.size() - 1), rawAfterNearest[0],
                 "sort=nearest/furthest MUST skip TagBucket full-bucket tracking-order sort!");
@@ -658,6 +658,14 @@ class SelectorMacroCmdPicAndLeavesTest {
 
         AtomicInteger fallbackDynCalls = new AtomicInteger();
         CommandDispatcher<CommandSourceStack> disp = new CommandDispatcher<>();
+        //? if >=26.4 {
+        net.minecraft.server.commands.ScoreboardCommand.register(disp);
+        //? } else {
+        //var sbBuildCtx = Commands.createValidationContext(
+        //        net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(net.minecraft.core.registries.BuiltInRegistries.REGISTRY));
+        //net.minecraft.server.commands.ScoreboardCommand.register(disp, sbBuildCtx);
+        //? }
+        net.minecraft.server.commands.ReturnCommand.register(disp);
         disp.register(Commands.literal("dyn_echo")
                 .then(Commands.argument("n", IntegerArgumentType.integer())
                         .executes(c -> {
@@ -677,19 +685,35 @@ class SelectorMacroCmdPicAndLeavesTest {
         Identifier plainMcId = Identifier.fromNamespaceAndPath(plainId.namespace(), plainId.path());
         Identifier macroMcId = Identifier.fromNamespaceAndPath(macroId.namespace(), macroId.path());
 
-        FunctionSourceCapture.record(plainMcId, List.of(
+        List<String> plainSrc = List.of(
                 "scoreboard players add #cnt acc 1",
                 "return 42"
-        ));
-        FunctionSourceCapture.record(macroMcId, List.of(
+        );
+        List<String> macroSrc = List.of(
                 "$scoreboard players add #sum acc $(v)",
                 "return 7"
-        ));
+        );
+        FunctionSourceCapture.record(plainMcId, plainSrc);
+        FunctionSourceCapture.record(macroMcId, macroSrc);
 
         ServerFunctionLibrary lib = alloc(ServerFunctionLibrary.class);
+        //? if >=26.4 {
+        var parseCtx = new net.minecraft.commands.ParseContext.Simple(
+                gls.permissions(),
+                net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(net.minecraft.core.registries.BuiltInRegistries.REGISTRY),
+                FeatureFlags.VANILLA_SET,
+                net.minecraft.commands.arguments.ValidationWrapper.Provider.IMMEDIATE);
+        CommandFunction<CommandSourceStack> plainFn = CommandFunction.fromLines(
+                plainMcId, id -> reader -> srv.stubCommands.parseBox().parse(reader, parseCtx).unpack(), plainSrc);
+        CommandFunction<CommandSourceStack> macroFn = CommandFunction.fromLines(
+                macroMcId, id -> reader -> srv.stubCommands.parseBox().parse(reader, parseCtx).unpack(), macroSrc);
+        //? } else {
+        //CommandFunction<CommandSourceStack> plainFn = CommandFunction.fromLines(plainMcId, disp, gls, plainSrc);
+        //CommandFunction<CommandSourceStack> macroFn = CommandFunction.fromLines(macroMcId, disp, gls, macroSrc);
+        //? }
         Map<Identifier, CommandFunction<CommandSourceStack>> fnMap = Map.of(
-                plainMcId, stubFn(plainMcId),
-                macroMcId, stubFn(macroMcId));
+                plainMcId, plainFn,
+                macroMcId, macroFn);
         setField(lib, ServerFunctionLibrary.class, "functions", fnMap);
         setField(lib, ServerFunctionLibrary.class, "tags", Map.of());
         mgr.onReload(lib);
@@ -827,18 +851,6 @@ class SelectorMacroCmdPicAndLeavesTest {
         }
         assertEquals(CommandDispatchRuntimeOps.MACRO_CMD_PIC_MAX, lruLinked.picSize());
         assertEquals(300, fallbackDynCalls.get());
-    }
-
-    private static CommandFunction<CommandSourceStack> stubFn(Identifier mcId) {
-        return new CommandFunction<>() {
-            @Override public Identifier id() { return mcId; }
-            //? if >=26.4 {
-            @Override public InstantiatedFunction<CommandSourceStack> instantiate(CompoundTag args) { return null; }
-            //? } else {
-            //@Override public InstantiatedFunction<CommandSourceStack> instantiate(
-            //        CompoundTag args, CommandDispatcher<CommandSourceStack> d) { return null; }
-            //? }
-        };
     }
 
     // =========================================================================

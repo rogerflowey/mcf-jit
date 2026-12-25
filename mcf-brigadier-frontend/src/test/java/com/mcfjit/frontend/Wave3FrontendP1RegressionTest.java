@@ -90,12 +90,10 @@ final class Wave3FrontendP1RegressionTest {
                 "{\"condition\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"location\":{\"can_see_sky\":false}}}"));
         assertTrue(entityLoc.fullyNative());
         assertTrue(exprContainsOp(entityLoc.expr(), OpRegistry.PRED_CAN_SEE_SKY));
-        assertFalse(exprContainsOp(entityLoc.expr(), OpRegistry.LEVEL_CHUNK_LOADED),
-                "entity_properties.location.can_see_sky MUST NOT be gated by LEVEL_CHUNK_LOADED (matching Vanilla)");
+        assertFalse(exprContainsOp(entityLoc.expr(), OpRegistry.POS_LOADED_IN_BOUNDS),
+                "entity_properties.location.can_see_sky MUST NOT be gated by POS_LOADED_IN_BOUNDS (matching Vanilla)");
         assertFalse(exprContainsOp(entityLoc.expr(), OpRegistry.ENTITY_LEVEL),
                 "entity_properties.location MUST evaluate against caller CTX_DIM (matching Vanilla LootItemEntityPropertyCondition)");
-        assertEquals("isPosLoaded", OpRegistry.LEVEL_CHUNK_LOADED.abiMethodName(),
-                "LEVEL_CHUNK_LOADED must invoke BlockRuntimeOps.isPosLoaded (enforcing build bounds & border chunks)");
     }
 
     // ---- P1-04: LOOT_CONTEXT preserves ORIGIN requirement on empty location_check / position / alwaysTrue distance ----

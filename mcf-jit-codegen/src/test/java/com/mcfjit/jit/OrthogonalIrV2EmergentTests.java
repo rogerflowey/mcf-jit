@@ -5,11 +5,16 @@ import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.interp.MockEntity;
 import com.mcfjit.ir.interp.MockWorld;
 import com.mcfjit.ir.interp.VanillaReferenceInterpreter;
+import com.mcfjit.ir.lower.LoweredFunction;
+import com.mcfjit.ir.lower.LoweredInst;
+import com.mcfjit.ir.lower.SemanticToCfgLowerer;
+import com.mcfjit.ir.lower.opt.CfgFenceElimPass;
+import com.mcfjit.ir.lower.opt.CfgGraph;
+import com.mcfjit.ir.lower.opt.CfgLicmPass;
+import com.mcfjit.ir.lower.opt.DominatorTree;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.pass.IrPassPipeline;
-import com.mcfjit.ir.pass.LicmPass;
-import com.mcfjit.ir.pass.RedundantFenceElimPass;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
@@ -118,18 +123,17 @@ class OrthogonalIrV2EmergentTests {
 
         IrPack pack = new IrPack(Map.of(fnId, fn), Map.of(), Map.of(), Map.of("m", ObjectiveKind.DUMMY));
 
-        IrPassPipeline.RunResult res = IrPassPipeline.allEnabled().runWithStats(pack);
-        assertTrue(res.licmHoistedExprs() >= 1,
-                "Generic LicmPass MUST hoist non-raycast (#a * #b) out of generic Loop! Got: " + res.licmHoistedExprs());
-
-        IrFunction opt = res.pack().function(fnId);
-        // Verify preheader contains hoisted WriteState(Local, Binary(MUL, ...)) BEFORE Loop!
-        boolean preheaderHasMul = opt.body().ops().stream()
-                .takeWhile(op -> !(op instanceof IrOp.Loop))
-                .anyMatch(op -> op instanceof IrOp.WriteState ws
+        // Layer-2 CfgLicmPass hoists non-raycast (#a * #b) out of generic Loop!
+        LoweredFunction rawLow = new SemanticToCfgLowerer(true, false, false).lower(fn, pack);
+        CfgLicmPass.LicmResult licmRes = CfgLicmPass.run(rawLow, pack, new EffectAnalyzer(pack));
+        assertTrue(licmRes.hoistedCount() >= 1,
+                "Generic CfgLicmPass MUST hoist non-raycast (#a * #b) out of generic Loop! Got: " + licmRes.hoistedCount());
+        boolean hoistedMul = licmRes.function().blocks().stream()
+                .flatMap(b -> b.instructions().stream())
+                .anyMatch(i -> i instanceof LoweredInst.WriteStateInst ws
                         && ws.target() instanceof StateLoc.Local
                         && ws.value() instanceof Expr.Binary b && b.op() == Expr.BinaryOp.MUL);
-        assertTrue(preheaderHasMul, "Expected hoisted MUL expression in Loop preheader: " + opt.body().ops());
+        assertTrue(hoistedMul, "Expected hoisted MUL expression in Loop preheader!");
 
         // Compile, verify bytecode, and run differentially against interpreter!
         TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
@@ -174,11 +178,15 @@ class OrthogonalIrV2EmergentTests {
                 .count();
         assertEquals(4, rawSyncs, "Parser must emit 4 decoupled ENTITY_SYNC fences before optimization");
 
-        IrPassPipeline.RunResult res = IrPassPipeline.allEnabled().runWithStats(pack);
-        assertEquals(3, res.eliminatedSyncFences(), "RedundantFenceElimPass must eliminate 3 of 4 redundant ENTITY_SYNC fences");
+        LoweredFunction rawLow = new SemanticToCfgLowerer(false, false, false).lower(pack.function(fnId), pack);
+        CfgGraph cfg = CfgGraph.build(rawLow);
+        var fenceRes = CfgFenceElimPass.run(
+                rawLow, pack, new EffectAnalyzer(pack), cfg, DominatorTree.computePostDominators(cfg));
+        assertEquals(3, fenceRes.eliminatedFences(), "CfgFenceElimPass must eliminate 3 of 4 redundant ENTITY_SYNC fences");
 
-        long optSyncs = res.pack().function(fnId).body().ops().stream()
-                .filter(op -> op instanceof IrOp.Intrinsic ins && ins.desc() == OpRegistry.ENTITY_SYNC)
+        long optSyncs = fenceRes.function().blocks().stream()
+                .flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof LoweredInst.IntrinsicInst ins && ins.desc() == OpRegistry.ENTITY_SYNC)
                 .count();
         assertEquals(1, optSyncs, "Exactly 1 trailing ENTITY_SYNC fence must remain (4x reduction!)");
 
@@ -263,6 +271,44 @@ class OrthogonalIrV2EmergentTests {
     }
 
     @Test
+    void cfgMethodOutlinerBinarySplitsOversized600CaseSwitchUnderBudgetAndMatchesVanilla() {
+        StateLoc.Score keyLoc = new StateLoc.Score(ScoreSlot.dummyNamed("#k", "sw"));
+        StateLoc.Score outLoc = new StateLoc.Score(ScoreSlot.dummyNamed("#out", "sw"));
+        List<IrOp.SwitchCase> cases = new java.util.ArrayList<>(600);
+        for (int i = 0; i < 600; i++) {
+            int key = i * 3 - 900; // 600 sparse keys spanning [-900 .. 897] -> >256 binary switch split!
+            cases.add(new IrOp.SwitchCase(key, Region.of(
+                    new IrOp.WriteState(outLoc, Expr.Const.ofInt(i * 10 + 7), true, i + 1))));
+        }
+        ResourceId fnId = ResourceId.parse("demo:huge_600_switch");
+        IrFunction fn = new IrFunction(fnId, FunctionKind.PLAIN, List.of(),
+                Region.of(new IrOp.Switch(new Expr.Load(keyLoc, ValueType.INT), cases,
+                        Region.of(new IrOp.WriteState(outLoc, Expr.Const.ofInt(-1), true, 601)), 1)),
+                ConstPool.EMPTY);
+        IrPack pack = IrPack.builder().dummyObjective("sw").addFunction(fn).build();
+
+        try (TieredJitEngine jit = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
+                IrPassPipeline.structuralOnly(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
+            jit.compileNow(fnId);
+            McfBytecodeCompiler.CompiledArtifact art = jit.compiledArtifact(fnId);
+            HiddenClassLoader.verifyBytecode(art.bytecode());
+            for (var e : art.methodBytecodeSizes().entrySet()) {
+                assertTrue(e.getValue() <= McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES,
+                        "Method " + e.getKey() + " exceeded 5500 B budget: " + e.getValue());
+            }
+            for (int probe : new int[]{-999, -900, -450, 0, 1, 447, 897, 9999}) {
+                MockWorld wRef = new MockWorld();
+                wRef.setScore("#k", "sw", probe);
+                MockWorld wJit = wRef.deepCopy();
+                new VanillaReferenceInterpreter(pack).execute(fnId, wRef, null, 0, 64, 0, 0, 0,
+                        VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
+                jit.execute(fnId, new JitExecState(), wJit, null, 0, 64, 0, 0, 0);
+                wRef.assertEquivalentTo(wJit);
+            }
+        }
+    }
+
+    @Test
     void dynamicallyRegisteredOpDescWorksAutomaticallyAcrossAllPassesAndBytecodeCompiler() {
         // Register a brand-new OpDesc at runtime — ZERO changes to IrOp, EffectAnalyzer, LicmPass, Lowerer, or McfBytecodeCompiler!
         OpDesc customPureFma = OpRegistry.register(OpDesc.builder("test.custom_pure_fma", "customTestPureOp")
@@ -314,12 +360,14 @@ class OrthogonalIrV2EmergentTests {
         EffectSummary fnEff = new EffectAnalyzer(pack).analyzeRegion(fn.body());
         assertFalse(fnEff.opaqueWorldBarrier());
 
-        // 2. LicmPass automatically hoists the custom PURE_FUNC query out of the Loop!
-        IrPassPipeline.RunResult res = IrPassPipeline.allEnabled().runWithStats(pack);
-        assertTrue(res.licmHoistedExprs() >= 1, "Expected LicmPass to automatically hoist custom PURE_FUNC OpDesc!");
-        boolean hoistedInPreheader = res.pack().function(fnId).body().ops().stream()
-                .takeWhile(op -> !(op instanceof IrOp.Loop))
-                .anyMatch(op -> op instanceof IrOp.WriteState ws
+        // 2. Layer-2 CfgLicmPass automatically hoists the custom PURE_FUNC query out of the Loop!
+        LoweredFunction rawCustom = new SemanticToCfgLowerer(true, false, false).lower(fn, pack);
+        CfgLicmPass.LicmResult customLicm = CfgLicmPass.run(rawCustom, pack, new EffectAnalyzer(pack));
+        assertTrue(customLicm.hoistedCount() >= 1, "Expected CfgLicmPass to automatically hoist custom PURE_FUNC OpDesc!");
+        boolean hoistedInPreheader = customLicm.function().blocks().stream()
+                .flatMap(b -> b.instructions().stream())
+                .anyMatch(i -> i instanceof LoweredInst.WriteStateInst ws
+                        && ws.target() instanceof StateLoc.Local
                         && ws.value() instanceof Expr.Query q && q.desc() == customPureFma);
         assertTrue(hoistedInPreheader, "Custom OpDesc query should be hoisted to Loop preheader");
 

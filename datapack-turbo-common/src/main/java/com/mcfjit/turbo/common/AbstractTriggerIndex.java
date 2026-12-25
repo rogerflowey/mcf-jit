@@ -2,7 +2,6 @@ package com.mcfjit.turbo.common;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -23,10 +22,8 @@ import java.util.function.Predicate;
  * <ul>
  *     <li>Per-player bucket lifecycle ({@link #addListener}, {@link #removeListener},
  *         {@link #removeAllListeners}, {@link #clear}).</li>
- *     <li>Reusable {@link PlayerBucketBase} with wildcard set &amp; counters.</li>
+ *     <li>Reusable {@link PlayerBucketBase} exposing listener counts &amp; {@link PlayerBucketBase#clear()}.</li>
  *     <li>Weak player tracking for {@link #coverageSnapshot()} without pinning unloaded players.</li>
- *     <li>Deterministic two-phase dispatch helpers ({@link #collectMatches} &amp; {@link #runMatches})
- *         matching Vanilla Phase-1 (predicate evaluation) / Phase-2 (award execution) semantics.</li>
  * </ul>
  *
  * @param <T> trigger instance type
@@ -83,35 +80,9 @@ public abstract class AbstractTriggerIndex<T, P, L> {
     }
 
     /**
-     * Base per-player bucket exposing common listener counts, lazy wildcard set, and {@link #clear()}.
-     * <p>
-     * {@link #wildcardListeners} is allocated lazily on first wildcard insertion so trigger indices
-     * that maintain shared or specialized wildcard storage incur zero per-player set allocation.
+     * Base per-player bucket exposing common listener counts and {@link #clear()}.
      */
     public abstract static class PlayerBucketBase<L> {
-        private LinkedHashSet<L> wildcardListeners;
-
-        protected final LinkedHashSet<L> wildcardListeners() {
-            LinkedHashSet<L> set = this.wildcardListeners;
-            if (set == null) {
-                set = new LinkedHashSet<>(4);
-                this.wildcardListeners = set;
-            }
-            return set;
-        }
-
-        protected final Set<L> wildcardListenersOrNull() {
-            return this.wildcardListeners;
-        }
-
-        protected final boolean addWildcardListener(L listener) {
-            return wildcardListeners().add(listener);
-        }
-
-        protected final boolean removeWildcardListener(L listener) {
-            return this.wildcardListeners != null && this.wildcardListeners.remove(listener);
-        }
-
         public abstract boolean add(L listener);
 
         public abstract boolean remove(L listener);
@@ -129,7 +100,7 @@ public abstract class AbstractTriggerIndex<T, P, L> {
         }
 
         public int wildcardCount() {
-            return wildcardListeners == null ? 0 : wildcardListeners.size();
+            return 0;
         }
 
         public int pendingTagCount() {
@@ -141,9 +112,6 @@ public abstract class AbstractTriggerIndex<T, P, L> {
         }
 
         public void clear() {
-            if (wildcardListeners != null) {
-                wildcardListeners.clear();
-            }
         }
     }
 
@@ -358,39 +326,5 @@ public abstract class AbstractTriggerIndex<T, P, L> {
             pending += b.pendingTagCount();
         }
         return new IndexCoverageSnapshot(triggerName, players, total, indexed, parked, gated, wildcard, pending);
-    }
-
-    /**
-     * Deterministic Phase-1 match collector. Allocates zero objects when no candidate matches.
-     */
-    public static <L> List<L> collectMatches(List<L> candidates, Predicate<L> matcher) {
-        if (candidates == null || candidates.isEmpty()) {
-            return null;
-        }
-        List<L> matched = null;
-        for (int i = 0, n = candidates.size(); i < n; i++) {
-            L candidate = candidates.get(i);
-            if (matcher.test(candidate)) {
-                if (matched == null) {
-                    matched = new ArrayList<>(2);
-                }
-                matched.add(candidate);
-            }
-        }
-        return matched;
-    }
-
-    /**
-     * Deterministic Phase-2 match runner. Executes matched listeners in exact Phase-1 order.
-     */
-    public static <L> int runMatches(List<L> matched, Consumer<L> runner) {
-        if (matched == null || matched.isEmpty()) {
-            return 0;
-        }
-        int n = matched.size();
-        for (int i = 0; i < n; i++) {
-            runner.accept(matched.get(i));
-        }
-        return n;
     }
 }

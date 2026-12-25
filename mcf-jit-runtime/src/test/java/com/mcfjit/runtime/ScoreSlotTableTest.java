@@ -4,7 +4,6 @@ import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -44,20 +43,12 @@ class ScoreSlotTableTest {
 
         table.ensureValid(sb, 10L);
         assertEquals(-1, table.findSlot("#alice", "pts"));
+        assertEquals(-1, table.findObjectiveSlotOrAbsent("pts"));
 
-        AtomicInteger loaderCalls = new AtomicInteger();
-        FakeObjective loaded1 = table.getObjectiveFast(sb, "pts", (b, n) -> {
-            loaderCalls.incrementAndGet();
-            return b.getObjective(n);
-        });
-        FakeObjective loaded2 = table.getObjectiveFast(sb, "pts", (b, n) -> {
-            loaderCalls.incrementAndGet();
-            return b.getObjective(n);
-        });
-        assertSame(obj, loaded1);
-        assertSame(obj, loaded2);
-        assertEquals(1, loaderCalls.get(), "Objective lookup must hit direct-mapped cache on second access");
-        assertSame(obj, table.getCachedObjective("pts"));
+        int objIdx = table.putObjective("pts", obj, false, false);
+        assertTrue(objIdx >= 0);
+        assertEquals(objIdx, table.findObjectiveSlotOrAbsent("pts"));
+        assertSame(obj, table.objectiveCacheAt(objIdx));
 
         table.put("#alice", "pts", holder, obj, score, true, false);
         int idx = table.findSlot("#alice", "pts");
@@ -92,14 +83,14 @@ class ScoreSlotTableTest {
 
         table.ensureValid(sb, 1L);
         table.put("#p", "pts", holder, obj, score, false, false);
-        table.putObjective("pts", obj);
+        table.putObjective("pts", obj, false, false);
         int idx = table.findSlot("#p", "pts");
         assertTrue(idx >= 0);
 
         // Single generation bump invalidates logical lookup in O(1) without scrubbing arrays yet
         table.ensureValid(sb, 2L);
         assertEquals(-1, table.findSlot("#p", "pts"));
-        assertNull(table.getCachedObjective("pts"));
+        assertEquals(-1, table.findObjectiveSlotOrAbsent("pts"));
         assertSame(score, table.scoreAt(idx), "O(1) generation bump must NOT zero 16K arrays on every single bump");
         assertEquals(1, table.genBumpsSinceScrub());
 
@@ -126,14 +117,14 @@ class ScoreSlotTableTest {
 
         table.ensureValid(sb1, 1L);
         table.put("#h", "obj", holder, obj, score, false, false);
-        table.putObjective("obj", obj);
+        table.putObjective("obj", obj, false, false);
         assertTrue(table.hasAnyRetainedRef());
 
         // Epoch bump scrubs all 7 arrays immediately
         epoch.incrementAndGet();
         table.ensureValid(sb1, 1L);
         assertEquals(-1, table.findSlot("#h", "obj"));
-        assertNull(table.getCachedObjective("obj"));
+        assertEquals(-1, table.findObjectiveSlotOrAbsent("obj"));
         table.clearAll();
         assertFalse(table.hasAnyRetainedRef(), "clearAll() must release EVERY strong reference including lastSb");
 
@@ -249,23 +240,22 @@ class ScoreSlotTableTest {
 
         table.ensureValid(sb, 5L);
 
-        // Metadata-less putObjective / getObjectiveFast must NOT falsely hit findObjectiveMetaSlot
-        assertSame(trackedRw, table.getObjectiveFast(sb, "tracked_rw", FakeBoard::getObjective));
-        assertSame(trackedRw, table.getCachedObjective("tracked_rw"));
-        assertEquals(-1, table.findObjectiveMetaSlot("tracked_rw"),
+        // Metadata-less putObjective must NOT falsely hit findObjectiveSlotOrAbsent
+        table.putObjective("tracked_rw", trackedRw);
+        assertEquals(-1, table.findObjectiveSlotOrAbsent("tracked_rw"),
                 "Metadata-less cache entry must not report stale tracked/readOnly flags");
 
         // Populating with explicit metadata enables single-lookup Objective + tracked + readOnly access
         int idxTracked = table.putObjective("tracked_rw", trackedRw, true, false);
         assertTrue(idxTracked >= 0);
-        assertEquals(idxTracked, table.findObjectiveMetaSlot("tracked_rw"));
+        assertEquals(idxTracked, table.findObjectiveSlotOrAbsent("tracked_rw"));
         assertSame(trackedRw, table.objectiveCacheAt(idxTracked));
         assertTrue(table.isObjectiveTrackedAt(idxTracked));
         assertFalse(table.isObjectiveReadOnlyAt(idxTracked));
 
         int idxRo = table.putObjective("untracked_ro", untrackedRo, false, true);
         assertTrue(idxRo >= 0);
-        assertEquals(idxRo, table.findObjectiveMetaSlot("untracked_ro"));
+        assertEquals(idxRo, table.findObjectiveSlotOrAbsent("untracked_ro"));
         assertSame(untrackedRo, table.objectiveCacheAt(idxRo));
         assertFalse(table.isObjectiveTrackedAt(idxRo));
         assertTrue(table.isObjectiveReadOnlyAt(idxRo));
@@ -275,15 +265,15 @@ class ScoreSlotTableTest {
 
         // Generation bump invalidates objective metadata slots in O(1)
         table.ensureValid(sb, 6L);
-        assertEquals(-1, table.findObjectiveMetaSlot("tracked_rw"));
-        assertEquals(-1, table.findObjectiveMetaSlot("untracked_ro"));
+        assertEquals(-1, table.findObjectiveSlotOrAbsent("tracked_rw"));
+        assertEquals(-1, table.findObjectiveSlotOrAbsent("untracked_ro"));
 
         // Re-populating after clearAll works cleanly
         table.clearAll();
         table.ensureValid(sb, 7L);
-        assertEquals(-1, table.findObjectiveMetaSlot("tracked_rw"));
+        assertEquals(-1, table.findObjectiveSlotOrAbsent("tracked_rw"));
         int idxAgain = table.putObjective("tracked_rw", trackedRw, false, false);
-        assertEquals(idxAgain, table.findObjectiveMetaSlot("tracked_rw"));
+        assertEquals(idxAgain, table.findObjectiveSlotOrAbsent("tracked_rw"));
         assertFalse(table.isObjectiveTrackedAt(idxAgain));
     }
 
@@ -293,23 +283,22 @@ class ScoreSlotTableTest {
         FakeBoard sb = new FakeBoard();
         table.ensureValid(sb, 10L);
 
-        // 400 objectives in 2048-slot 4-way probed table must avoid direct-mapped thrashing
+        // 64 objectives in 256-slot 4-way probed table must avoid direct-mapped thrashing
         int hits = 0;
-        for (int i = 0; i < 400; i++) {
+        for (int i = 0; i < 64; i++) {
             String name = "obj_stat_" + i;
             FakeObjective obj = new FakeObjective(name, false);
             table.putObjective(name, obj, false, false);
         }
-        for (int i = 0; i < 400; i++) {
+        for (int i = 0; i < 64; i++) {
             if (table.findObjectiveSlotOrAbsent("obj_stat_" + i) >= 0) hits++;
         }
-        assertTrue(hits >= 390, "4-way 2048-slot objective table should retain >=390/400 objectives (got " + hits + ")");
+        assertTrue(hits >= 60, "4-way 256-slot objective table should retain >=60/64 objectives (got " + hits + ")");
 
         // Absent objective caching + generation-bump invalidation
         assertEquals(-1, table.findObjectiveSlotOrAbsent("missing_obj"));
         table.putAbsentObjective("missing_obj");
         assertEquals(ScoreSlotTable.OBJ_ABSENT, table.findObjectiveSlotOrAbsent("missing_obj"));
-        assertEquals(-1, table.findObjectiveMetaSlot("missing_obj"));
         table.ensureValid(sb, 11L);
         assertEquals(-1, table.findObjectiveSlotOrAbsent("missing_obj"),
                 "Generation bump must invalidate cached absent objectives");

@@ -322,11 +322,9 @@ class PredicateBytecodeTest {
         var loadedRef = predCompiler.compileAndLoad("ref_slot_test", refExpr);
         assertNotNull(loadedRef);
 
-        // Verify PredicateCacheSlot value semantics (equals/hashCode ignore volatile cache fields)
+        // Verify PredicateCacheSlot value semantics
         PredicateCacheSlot s1 = new PredicateCacheSlot("{\"condition\":\"mod:custom_leaf\"}");
         PredicateCacheSlot s2 = new PredicateCacheSlot("{\"condition\":\"mod:custom_leaf\"}");
-        s1.runtimeCache = new Object();
-        s1.runtimeCacheEpoch = 42L;
         assertEquals(s1, s2);
         assertEquals(s1.hashCode(), s2.hashCode());
         assertEquals("{\"condition\":\"mod:custom_leaf\"}", s1.predicateKey());

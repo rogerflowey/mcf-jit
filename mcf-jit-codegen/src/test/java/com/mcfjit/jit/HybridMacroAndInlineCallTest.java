@@ -185,10 +185,12 @@ class HybridMacroAndInlineCallTest {
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
 
-        // Each bone's merge resolves entity once, emits WriteState(EntityField), and only 1 ENTITY_LOCAL_SYNC inside its non-null guard!
-        int syncCount = countOpsRecursive(jit.currentPack().function(fnId).body(),
-                op -> op instanceof IrOp.Intrinsic ins
-                        && (ins.desc() == OpRegistry.ENTITY_SYNC || ins.desc() == OpRegistry.ENTITY_LOCAL_SYNC));
+        // Each bone's merge resolves entity once, emits WriteState(EntityField), and Layer-2 CfgFenceElimPass leaves only 1 ENTITY_LOCAL_SYNC per bone!
+        long syncCount = jit.compiledArtifact(fnId).lowered().blocks().stream()
+                .flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof com.mcfjit.ir.lower.LoweredInst.IntrinsicInst ins
+                        && (ins.desc() == OpRegistry.ENTITY_SYNC || ins.desc() == OpRegistry.ENTITY_LOCAL_SYNC))
+                .count();
         assertEquals(2, syncCount, "Expected exactly 1 sync fence per bone (2 total)");
 
         w2.resetPerfCounters();

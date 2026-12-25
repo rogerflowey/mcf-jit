@@ -891,22 +891,6 @@ public final class ServerJitManager implements AutoCloseable {
         long objSnapStamp = runtime.currentObjectiveChangeStamp();
         return new IrPhase2Compiler() {
             @Override
-            public MethodHandle compile(IrFunction irFn) {
-                return compileTier4Phase2(gen, snappedObjKinds, t4Gen, objSnapStamp, irFn);
-            }
-
-            @Override
-            public <S> FusedMacroInvoker<S> compileFused(
-                    List<FusedMacroGuardCompiler.LineSpec> lines,
-                    IrFunction irFn,
-                    McArgUnpacker unpacker,
-                    int maxRedirectDepth
-            ) {
-                return compileTier4SingleClass(
-                        gen, snappedObjKinds, t4Gen, objSnapStamp, lines, irFn, unpacker, maxRedirectDepth, false);
-            }
-
-            @Override
             public <S> FusedMacroInvoker<S> compileFused(
                     List<FusedMacroGuardCompiler.LineSpec> lines,
                     IrFunction irFn,
@@ -1036,21 +1020,6 @@ public final class ServerJitManager implements AutoCloseable {
      * {@link TieredCallSiteRuntime} call-site resolver, and {@code constPoolLinker}.
      */
     private final IrPhase2Compiler tier4FusedCompiler = new IrPhase2Compiler() {
-        @Override
-        public MethodHandle compile(IrFunction irFn) {
-            return compileTier4Phase2(irFn);
-        }
-
-        @Override
-        public <S> FusedMacroInvoker<S> compileFused(
-                List<FusedMacroGuardCompiler.LineSpec> lines,
-                IrFunction irFn,
-                McArgUnpacker unpacker,
-                int maxRedirectDepth
-        ) {
-            return compileTier4SingleClass(lines, irFn, unpacker, maxRedirectDepth, false);
-        }
-
         @Override
         public <S> FusedMacroInvoker<S> compileFused(
                 List<FusedMacroGuardCompiler.LineSpec> lines,
@@ -1308,80 +1277,6 @@ public final class ServerJitManager implements AutoCloseable {
             return null;
         }
         return mapped;
-    }
-
-    /**
-     * Standalone Phase-2 compilation bridge (retained for test parity &amp; non-fused callers).
-     */
-    @Nullable
-    MethodHandle compileTier4Phase2(IrFunction irFn) {
-        return compileTier4Phase2(this.activeGeneration, snapshotObjectiveKinds(), this.tier4Generation.get(),
-                runtime.currentObjectiveChangeStamp(), irFn);
-    }
-
-    @Nullable
-    private MethodHandle compileTier4Phase2(
-            ServerGeneration gen,
-            Map<String, ObjectiveKind> objKinds,
-            long t4Gen,
-            long objSnapStamp,
-            IrFunction irFn
-    ) {
-        if (isClosed() || gen == null || this.activeGeneration != gen || this.tier4Generation.get() != t4Gen
-                || irFn == null) {
-            return null;
-        }
-        try {
-            IrPack rawPack = buildTier4ClosurePack(gen, irFn, objKinds);
-            Set<String> assumedDummies = IrTraversal.collectAssumedDummyObjectives(rawPack, irFn.id());
-            if (!assumedDummies.isEmpty()) {
-                tier4AssumedDummyObjectives.addAll(assumedDummies);
-                if (runtime.hasObjectiveChangedSince(assumedDummies, objSnapStamp)) {
-                    return null;
-                }
-            }
-            boolean verify = isVerifyEnabled();
-            IrPack optPack = verify
-                    ? IrPassPipeline.structuralOnly().runWithStats(rawPack, irFn.id(), new AnalysisManager(), true).pack()
-                    : IrPassPipeline.structuralOnly().run(rawPack);
-            IrFunction optFn = optPack.function(irFn.id());
-            if (optFn == null) {
-                return null;
-            }
-
-            EffectAnalyzer effects = new EffectAnalyzer(optPack);
-            ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(optPack, effects);
-            SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true)
-                    .withCfgInlining(!runtime.config().strictQuota());
-            McfBytecodeCompiler compiler = new McfBytecodeCompiler(ABI, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES);
-            McfBytecodeCompiler.CompiledArtifact art = compiler.compileFunction(
-                    optFn, optPack, lowerer, effects, liveness, runtime);
-            if (verify) {
-                if (art.lowered() != null) {
-                    IrVerifier.assertValid(art.lowered());
-                }
-                HiddenClassLoader.verifyBytecode(art.bytecode(), ServerJitManager.class.getClassLoader());
-            }
-            if (isClosed() || this.activeGeneration != gen || this.tier4Generation.get() != t4Gen) {
-                return null;
-            }
-            ConstPool linkedPool = linkTier4ConstPool(art.constPool(), gen, t4Gen);
-            if (linkedPool == null) {
-                return null;
-            }
-            HiddenClassLoader.LoadedClass loaded = HiddenClassLoader.defineHidden(
-                    art.bytecode(), linkedPool, art.entryMethodName(), ABI.macroMethodType());
-            return loaded.entryHandle();
-        } catch (VirtualMachineError vme) {
-            throw vme;
-        } catch (IrVerifier.IrVerificationException | AssertionError ve) {
-            recordVerifyFailure("tier4-p2:" + irFn.id(), ve);
-            if (HiddenClassLoader.isGlobalVerifyFailFast()) throw ve;
-            return null;
-        } catch (Throwable t) {
-            LOGGER.debug("Tier-4 Phase-2 compilation declined for {}: {}", irFn.id(), t.toString());
-            return null;
-        }
     }
 
     IrPack buildClosurePackForExternalIr(IrFunction rootFn, Map<String, ObjectiveKind> objKinds) {

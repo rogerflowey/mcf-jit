@@ -12,23 +12,12 @@ import java.util.function.Function;
  */
 public final class MacroTemplateSlot {
 
-    public enum TemplateKind {
-        FUNCTION_CALL,
-        DATA_STORAGE,
-        DATA_GET_ENTITY,
-        SCOREBOARD_PLAYERS,
-        GENERAL_COMMAND,
-        DYNAMIC_HEAD
-    }
-
     private final String rawTemplate;
     private final String trimmedTemplate;
     private final String[] literalParts;
     private final int[] paramSlotIndices;
     private final String[] unresolvedTokens;
     private final int baseLength;
-    private final TemplateKind kind;
-    private final boolean allParamsResolved;
 
     public MacroTemplateSlot(String rawTemplate, List<String> fnParamNames) {
         this.rawTemplate = Objects.requireNonNull(rawTemplate, "rawTemplate");
@@ -41,7 +30,6 @@ public final class MacroTemplateSlot {
 
         int len = trimmedTemplate.length();
         int segStart = 0;
-        boolean allResolved = true;
         for (int i = 0; i < len - 2; i++) {
             if (trimmedTemplate.charAt(i) == '$' && trimmedTemplate.charAt(i + 1) == '(') {
                 int close = trimmedTemplate.indexOf(')', i + 2);
@@ -49,7 +37,6 @@ public final class MacroTemplateSlot {
                     lits.add(trimmedTemplate.substring(segStart, i));
                     String varName = trimmedTemplate.substring(i + 2, close);
                     int idx = fnParamNames != null ? fnParamNames.indexOf(varName) : -1;
-                    if (idx < 0) allResolved = false;
                     slots.add(idx);
                     tokens.add(trimmedTemplate.substring(i, close + 1));
                     segStart = close + 1;
@@ -70,8 +57,6 @@ public final class MacroTemplateSlot {
             base += lp.length();
         }
         this.baseLength = base;
-        this.allParamsResolved = allResolved;
-        this.kind = classifyKind(this.literalParts[0], this.trimmedTemplate);
     }
 
     private static boolean isValidMacroVarName(String s, int start, int end) {
@@ -84,53 +69,6 @@ public final class MacroTemplateSlot {
         return true;
     }
 
-    private static TemplateKind classifyKind(String headLiteral, String fullTemplate) {
-        if (headLiteral.startsWith("function ")) {
-            return TemplateKind.FUNCTION_CALL;
-        }
-        if (headLiteral.startsWith("execute store ") && fullTemplate.contains(" run function ")) {
-            return TemplateKind.FUNCTION_CALL;
-        }
-        if (headLiteral.startsWith("data modify storage ")
-                || headLiteral.startsWith("data get storage ")
-                || headLiteral.startsWith("data remove storage ")
-                || headLiteral.startsWith("data merge storage ")) {
-            return TemplateKind.DATA_STORAGE;
-        }
-        if (headLiteral.startsWith("data get entity ")) {
-            return TemplateKind.DATA_GET_ENTITY;
-        }
-        if (headLiteral.startsWith("scoreboard players ")) {
-            return TemplateKind.SCOREBOARD_PLAYERS;
-        }
-        // If head literal hasn't fixed the command prefix yet (e.g. "$(cmd)" or "data $(op) ..."), keep dynamic dispatch
-        int sp = headLiteral.indexOf(' ');
-        if (sp < 0) {
-            return TemplateKind.DYNAMIC_HEAD;
-        }
-        String root = headLiteral.substring(0, sp);
-        if (root.equals("data") || root.equals("execute") || root.equals("scoreboard")) {
-            // Subcommand itself may be parameterized (e.g. "data $(action) ...", "execute store ... run $(fn)")
-            if (root.equals("data") && !headLiteral.startsWith("data modify ")
-                    && !headLiteral.startsWith("data get ")
-                    && !headLiteral.startsWith("data remove ")
-                    && !headLiteral.startsWith("data merge ")) {
-                return TemplateKind.DYNAMIC_HEAD;
-            }
-            if (root.equals("data") && (headLiteral.equals("data modify ") || headLiteral.equals("data get ")
-                    || headLiteral.equals("data remove ") || headLiteral.equals("data merge "))) {
-                return TemplateKind.DYNAMIC_HEAD;
-            }
-            if (root.equals("execute") && headLiteral.startsWith("execute store ")) {
-                return TemplateKind.DYNAMIC_HEAD;
-            }
-            if (root.equals("scoreboard") && headLiteral.equals("scoreboard ")) {
-                return TemplateKind.DYNAMIC_HEAD;
-            }
-        }
-        return TemplateKind.GENERAL_COMMAND;
-    }
-
     public String rawTemplate() {
         return rawTemplate;
     }
@@ -139,20 +77,8 @@ public final class MacroTemplateSlot {
         return trimmedTemplate;
     }
 
-    public TemplateKind kind() {
-        return kind;
-    }
-
     public int paramCount() {
         return paramSlotIndices.length;
-    }
-
-    public int paramSlot(int i) {
-        return paramSlotIndices[i];
-    }
-
-    public boolean allParamsResolved() {
-        return allParamsResolved;
     }
 
     /**

@@ -629,7 +629,7 @@ public final class Tier4FusedMacroFunction<S>
                 // Only on promotion if this line hit EXACT_CACHE_HIT on the promoting call: perform 1 trace parse
                 TemplateEditBuilder eb = new TemplateEditBuilder(dSlot.line.template());
                 TemplateEditBuilder.ExpansionResult exp = FusedMacroRuntimeHelper.expandTemplate(
-                        eb, rawMacroArgs, dSlot.varToCallerSlot, unpacker);
+                        eb, rawMacroArgs, dSlot.varToCallerSlot, null, unpacker);
                 if (exp == null || !exp.expandedText().equals(expandedTexts[d])) {
                     declineFnShape(scope, fnFp);
                     return false;

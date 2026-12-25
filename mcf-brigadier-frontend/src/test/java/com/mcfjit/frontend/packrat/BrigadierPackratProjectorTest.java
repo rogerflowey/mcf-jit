@@ -342,7 +342,7 @@ class BrigadierPackratProjectorTest {
         assertFullParity(disp, projected, "demo_greedy other extra", true, () -> new PermSource(2, new ArrayList<>()));
 
         // Incremental edit flipping `demo_greedy list extra` -> `demo_greedy other extra`
-        IncrementalSession<CommandTrackedInput<PermSource>, ParsedChainResult<PermSource>> session = projected.newSession();
+        IncrementalSession<CommandTrackedInput<PermSource>, ParsedChainResult<PermSource>> session = new IncrementalSession<>(projected.grammar(), false);
         PermSource src2 = new PermSource(2, new ArrayList<>());
         String s0 = "demo_greedy list extra";
         ParseResult<ParsedChainResult<PermSource>> r0 = session.parseInitial(new CommandTrackedInput<>(s0, src2, 2));
@@ -423,7 +423,7 @@ class BrigadierPackratProjectorTest {
 
         // Even if level 0 and level 2 mistakenly share ONE IncrementalSession:
         // a denied parse for level 0 MUST be tainted (pure == false) and NEVER poison level 2!
-        IncrementalSession<CommandTrackedInput<PermSource>, ParsedChainResult<PermSource>> shared = projected.newSession();
+        IncrementalSession<CommandTrackedInput<PermSource>, ParsedChainResult<PermSource>> shared = new IncrementalSession<>(projected.grammar(), false);
         ParseResult<ParsedChainResult<PermSource>> deniedFirst =
                 shared.parseInitial(new CommandTrackedInput<>("secret 7", player, 0));
         assertFalse(deniedFirst.succeeded());
@@ -479,7 +479,7 @@ class BrigadierPackratProjectorTest {
         // 1) Parse `execute as @s run say hi` (2 hops) -> SUCCEEDS, caches `run say hi` (1 hop).
         // 2) Insert `as @a ` -> `execute as @a as @s run say hi` (3 hops) -> MUST FAIL even though `run say hi` is cached!
         // 3) Delete `as @a ` -> `execute as @s run say hi` (2 hops) -> MUST SUCCEED again (no tainted poison)!
-        IncrementalSession<CommandTrackedInput<TestSource>, ParsedChainResult<TestSource>> session = projected.newSession();
+        IncrementalSession<CommandTrackedInput<TestSource>, ParsedChainResult<TestSource>> session = new IncrementalSession<>(projected.grammar(), false);
         ParseResult<ParsedChainResult<TestSource>> r0 =
                 session.parseInitial(new CommandTrackedInput<>(twoHops, src, null, 2));
         assertTrue(r0.succeeded());
@@ -516,7 +516,7 @@ class BrigadierPackratProjectorTest {
         assertNotNull(execRule);
 
         IncrementalSession<CommandTrackedInput<TestSource>, ParsedChainResult<TestSource>> session =
-                projected.newSession(true);
+                new IncrementalSession<>(projected.grammar(), true);
 
         String initial = "execute if score @s a matches 1 run scoreboard players set @s obj 42";
         int idx1 = initial.indexOf(" 1 ") + 1; // pos 30
@@ -587,7 +587,7 @@ class BrigadierPackratProjectorTest {
 
         ProjectedCommandGrammar<TestSource> projected = new BrigadierGrammarProjector<TestSource>().project(disp);
         IncrementalSession<CommandTrackedInput<TestSource>, ParsedChainResult<TestSource>> session =
-                projected.newSession(true);
+                new IncrementalSession<>(projected.grammar(), true);
 
         String s0 = "modcmd custom_val 42";
         TestSource src0 = new TestSource("runner", new ArrayList<>());
@@ -616,7 +616,7 @@ class BrigadierPackratProjectorTest {
         ProjectedCommandGrammar<TestSource> fxProjected =
                 new BrigadierGrammarProjector<TestSource>().project(fx.dispatcher, ArgumentGrammarRegistry.createDefault(), fx.unpacker);
         IncrementalSession<CommandTrackedInput<TestSource>, ParsedChainResult<TestSource>> fxSession =
-                fxProjected.newSession(true);
+                new IncrementalSession<>(fxProjected.grammar(), true);
 
         ParseResult<ParsedChainResult<TestSource>> fm0 =
                 fxSession.parseInitial(new CommandTrackedInput<>("modcmd custom_val 42", src0));
@@ -633,7 +633,7 @@ class BrigadierPackratProjectorTest {
 
         // Verify fx.coordsArg is ALSO reused with 0 additional parse calls when editing rotation after coords!
         IncrementalSession<CommandTrackedInput<TestSource>, ParsedChainResult<TestSource>> tpSession =
-                fxProjected.newSession(true);
+                new IncrementalSession<>(fxProjected.grammar(), true);
         fx.coordsArg.parseCalls.set(0);
         String tp0 = "teleport @s 1 2 3 90 0";
         ParseResult<ParsedChainResult<TestSource>> tr0 = tpSession.parseInitial(new CommandTrackedInput<>(tp0, src0));
@@ -849,7 +849,7 @@ class BrigadierPackratProjectorTest {
                 new BrigadierGrammarProjector<TestSource>().project(fx.dispatcher, ArgumentGrammarRegistry.createDefault(), fx.unpacker);
 
         IncrementalSession<CommandTrackedInput<TestSource>, ParsedChainResult<TestSource>> session =
-                projected.newSession(true);
+                new IncrementalSession<>(projected.grammar(), true);
 
         String s0 = "execute as @e positioned 1 2 3 if entity @s run scoreboard players set @s obj 42";
         ParseResult<ParsedChainResult<TestSource>> r0 =
@@ -896,7 +896,7 @@ class BrigadierPackratProjectorTest {
 
         // Edit 4: flip `ambig 42` -> `ambig hello` -> `ambig 100`
         IncrementalSession<CommandTrackedInput<TestSource>, ParsedChainResult<TestSource>> ambigSession =
-                projected.newSession();
+                new IncrementalSession<>(projected.grammar(), false);
         String a0 = "ambig 42";
         ParseResult<ParsedChainResult<TestSource>> ar0 =
                 ambigSession.parseInitial(new CommandTrackedInput<>(a0, new TestSource("runner", new ArrayList<>())));
@@ -988,7 +988,7 @@ class BrigadierPackratProjectorTest {
         java.util.Random rng = new java.util.Random(0x5EED_C0DE_2026L);
         for (String seed : seeds) {
             IncrementalSession<CommandTrackedInput<TestSource>, ParsedChainResult<TestSource>> session =
-                    projected.newSession();
+                    new IncrementalSession<>(projected.grammar(), false);
             String current = seed;
             TestSource initSrc = new TestSource("fuzz", new ArrayList<>());
             ParseResult<ParsedChainResult<TestSource>> initRes =

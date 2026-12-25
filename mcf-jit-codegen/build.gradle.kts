@@ -32,5 +32,6 @@ dependencies {
     testImplementation("com.google.code.gson:gson:2.11.0")
 
     testFixturesApi(testFixtures(project(":mcf-ir")))
+    testFixturesApi("com.mojang:brigadier:1.3.10")
     testFixturesImplementation("org.ow2.asm:asm:9.7.1")
 }

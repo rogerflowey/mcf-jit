@@ -114,14 +114,6 @@ public final class FusedMacroRuntimeHelper {
     public static boolean matchesAnySiblingLiteralArg(
             Object raw,
             Map<String, ?> literalBranches,
-            McArgUnpacker unpacker
-    ) {
-        return matchesAnySiblingLiteralArg(raw, literalBranches, true, unpacker);
-    }
-
-    public static boolean matchesAnySiblingLiteralArg(
-            Object raw,
-            Map<String, ?> literalBranches,
             boolean anyLiteralStartsWithDigitOrMinus,
             McArgUnpacker unpacker
     ) {
@@ -141,14 +133,6 @@ public final class FusedMacroRuntimeHelper {
         int sp = s.indexOf(' ');
         String firstWord = sp < 0 ? s : s.substring(0, sp);
         return literalBranches.containsKey(firstWord);
-    }
-
-    public static boolean matchesSingleSiblingLiteralArg(
-            Object raw,
-            String singleLiteral,
-            McArgUnpacker unpacker
-    ) {
-        return matchesSingleSiblingLiteralArg(raw, singleLiteral, true, unpacker);
     }
 
     public static boolean matchesSingleSiblingLiteralArg(
@@ -1007,7 +991,7 @@ public final class FusedMacroRuntimeHelper {
     }
 
     /** Returns {@code true} iff {@code s} is a strict canonical 36-char hex UUID ({@code 8-4-4-4-12}). */
-    public static boolean isStrictUuidString(String s) {
+    private static boolean isStrictUuidString(String s) {
         if (s == null || s.length() != 36) {
             return false;
         }
@@ -1025,7 +1009,7 @@ public final class FusedMacroRuntimeHelper {
     }
 
     /** Returns {@code true} iff {@code s} is a plain 1..16-char {@code [A-Za-z0-9_]} Minecraft username. */
-    public static boolean isPlainPlayerName(String s) {
+    private static boolean isPlainPlayerName(String s) {
         if (s == null) return false;
         int len = s.length();
         if (len < 1 || len > 16) return false;
@@ -1593,7 +1577,7 @@ public final class FusedMacroRuntimeHelper {
             return null;
         }
 
-        Object outVal = convertParsedHoleValue(hole, rawParsed, spanText, unpacker);
+        Object outVal = convertParsedHoleValue(hole, rawParsed, spanText, unpacker, false);
         if (outVal != null && cacheArr != null) {
             // Store pristine outVal untouched in cache and hand caller safeCacheCopy(outVal, unpacker)
             // so downstream mutations to mutable MC Tags / NbtValues NEVER corrupt cached entries!
@@ -1636,7 +1620,8 @@ public final class FusedMacroRuntimeHelper {
             SpineHoleSpec hole,
             Object rawParsed,
             String spanText,
-            McArgUnpacker unpacker
+            McArgUnpacker unpacker,
+            boolean defensiveCopy
     ) {
         return switch (hole.kind()) {
             case INT -> (rawParsed instanceof Integer i) ? i : null;
@@ -1667,7 +1652,7 @@ public final class FusedMacroRuntimeHelper {
                     if (hole.kind() == SpineHoleSpec.HoleKind.NBT_COMPOUND && !(nv instanceof NbtValue.NbtCompound)) {
                         yield null;
                     }
-                    yield nv;
+                    yield defensiveCopy ? nv.deepCopy() : nv;
                 }
                 // Localized SNBT_QUOTED_STRING interpolation hole returns String -> wrap as NbtString so
                 // evalMcNbtExpr NEVER re-parses the already-unescaped string contents as SNBT!
@@ -1681,10 +1666,10 @@ public final class FusedMacroRuntimeHelper {
                                 && !(unpacked instanceof NbtValue.NbtCompound)) {
                             yield null;
                         }
-                        yield unpacked;
+                        yield defensiveCopy ? unpacked.deepCopy() : unpacked;
                     }
                 }
-                yield rawParsed;
+                yield defensiveCopy ? defensiveCloneMutableValue(rawParsed, unpacker) : rawParsed;
             }
             case SNBT_QUOTED_STRING -> {
                 if (rawParsed instanceof String s) yield new NbtValue.NbtString(s);
@@ -1692,7 +1677,7 @@ public final class FusedMacroRuntimeHelper {
                 yield null;
             }
             case ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT -> spanText;
-            case PARSED_VALUE -> rawParsed;
+            case PARSED_VALUE -> defensiveCopy ? defensiveCloneMutableValue(rawParsed, unpacker) : rawParsed;
         };
     }
 
@@ -1702,20 +1687,8 @@ public final class FusedMacroRuntimeHelper {
 
     /**
      * Expands a macro template from caller's {@code rawMacroArgs[]} mapped via
-     * {@code varToCallerSlot}, returning {@code null} if any required variable is missing.
-     */
-    public static TemplateEditBuilder.ExpansionResult expandTemplate(
-            TemplateEditBuilder editBuilder,
-            Object[] rawMacroArgs,
-            int[] varToCallerSlot,
-            McArgUnpacker unpacker
-    ) {
-        return expandTemplate(editBuilder, rawMacroArgs, varToCallerSlot, null, unpacker);
-    }
-
-    /**
-     * Same as {@link #expandTemplate(TemplateEditBuilder, Object[], int[], McArgUnpacker)},
-     * additionally reusing {@code state.scratchStringBuilder(...)} to avoid per-call buffer allocation.
+     * {@code varToCallerSlot}, reusing {@code state.scratchStringBuilder(...)} when non-null.
+     * Returns {@code null} if any required variable is missing.
      */
     public static TemplateEditBuilder.ExpansionResult expandTemplate(
             TemplateEditBuilder editBuilder,
@@ -1820,71 +1793,18 @@ public final class FusedMacroRuntimeHelper {
         if (rawParsed == null) {
             return null;
         }
-
-        return switch (hole.kind()) {
-            case INT -> (rawParsed instanceof Integer i) ? i : null;
-            case LONG -> (rawParsed instanceof Long l) ? l : null;
-            case DOUBLE -> (rawParsed instanceof Double d) ? d : null;
-            case FLOAT -> (rawParsed instanceof Float f) ? f : null;
-            case BOOL -> (rawParsed instanceof Boolean b) ? b : null;
-            case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
-                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY, QUOTED_NBT_PATH_KEY ->
-                    (rawParsed instanceof String s) ? s : null;
-            case COORD_AXIS -> {
-                if (!(rawParsed instanceof CoordsPackratGrammar.SingleCoord sc)) yield null;
-                if (sc.relative() != hole.expectedRelative() || sc.local() != hole.expectedLocal()) yield null;
-                if (hole.intCoords() && !sc.relative() && !sc.local() && !sc.isIntegerCoord()) yield null;
-                double val = (!sc.relative() && !sc.local() && hole.centerCorrect() && !hole.intCoords() && !sc.hasDecimal())
-                        ? (sc.value() + 0.5)
-                        : sc.value();
-                yield Double.valueOf(val);
-            }
-            case ROT_AXIS -> {
-                if (!(rawParsed instanceof CoordsPackratGrammar.SingleCoord sc)) yield null;
-                if (sc.local() || sc.relative() != hole.expectedRelative()) yield null;
-                float f = (float) sc.value();
-                yield Float.isFinite(f) ? Float.valueOf(f) : null;
-            }
-            case NBT_NUMBER, NBT_VALUE, NBT_COMPOUND -> {
-                if (rawParsed instanceof NbtValue nv) {
-                    if (hole.kind() == SpineHoleSpec.HoleKind.NBT_COMPOUND && !(nv instanceof NbtValue.NbtCompound)) {
-                        yield null;
-                    }
-                    yield nv.deepCopy();
-                }
-                // Localized SNBT_QUOTED_STRING interpolation hole returns String -> wrap as NbtString so
-                // evalMcNbtExpr NEVER re-parses the already-unescaped string contents as SNBT!
-                if (hole.kind() == SpineHoleSpec.HoleKind.NBT_VALUE && rawParsed instanceof String s) {
-                    yield new NbtValue.NbtString(s);
-                }
-                if (unpacker != null) {
-                    NbtValue unpacked = unpacker.unpackNbtTag(rawParsed);
-                    if (unpacked != null) {
-                        if (hole.kind() == SpineHoleSpec.HoleKind.NBT_COMPOUND
-                                && !(unpacked instanceof NbtValue.NbtCompound)) {
-                            yield null;
-                        }
-                        yield unpacked.deepCopy();
-                    }
-                }
-                yield defensiveCloneMutableValue(rawParsed, unpacker);
-            }
-            case SNBT_QUOTED_STRING -> {
-                if (rawParsed instanceof String s) yield new NbtValue.NbtString(s);
-                if (rawParsed instanceof NbtValue.NbtString ns) yield ns;
-                yield null;
-            }
-            case ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT -> {
-                PosAnchor sa = hole.startAnchor();
-                PosAnchor ea = hole.endAnchor();
-                if (sa == null || ea == null) yield null;
-                int s = sa.resolve(segStarts, rawLen);
-                int e = ea.resolve(segStarts, rawLen);
-                if (s < 0 || e > rawLen || e < s) yield null;
-                yield input.rawText().substring(s, e);
-            }
-            case PARSED_VALUE -> defensiveCloneMutableValue(rawParsed, unpacker);
-        };
+        String spanText = null;
+        if (hole.kind() == SpineHoleSpec.HoleKind.ENTITY_TARGET_TEXT
+                || hole.kind() == SpineHoleSpec.HoleKind.SCORE_HOLDER_TEXT) {
+            PosAnchor sa = hole.startAnchor();
+            PosAnchor ea = hole.endAnchor();
+            if (sa == null || ea == null) return null;
+            int s = sa.resolve(segStarts, rawLen);
+            int e = ea.resolve(segStarts, rawLen);
+            if (s < 0 || e > rawLen || e < s) return null;
+            spanText = input.rawText().substring(s, e);
+        }
+        return convertParsedHoleValue(hole, rawParsed, spanText, unpacker, true);
     }
 
     /** Evaluates an arbitrary anchored {@link SpineIr.SpineNode} (for Mode-2 holes &amp; ignored children). */

@@ -7,7 +7,6 @@ import com.mcfjit.frontend.TestBrigadierFixture.TestCompoundTag;
 import com.mcfjit.frontend.TestBrigadierFixture.TestNumTag;
 import com.mcfjit.frontend.TestBrigadierFixture.TestSource;
 import com.mcfjit.frontend.TestBrigadierFixture.TestStrTag;
-import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine.CompiledMacroFunction;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine.CompiledMacroLine;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine.LineEvalResult;
 import com.mcfjit.frontend.packrat.brigadier.ArgumentGrammarRegistry;
@@ -685,104 +684,11 @@ class EndToEndIncrementalMacroTest {
     }
 
     // =========================================================================
-    // 6. Atomic Multi-Line CompiledMacroFunction (All-or-Nothing Semantics)
+    // 6. Redirect Depth Cap & Coarse Permission-Gated Macro Lines
     // =========================================================================
 
     @Test
-    void compiledMacroFunctionEnforcesExactVanillaAtomicAllOrNothingSemantics() throws CommandSyntaxException {
-        TestBrigadierFixture fx = new TestBrigadierFixture();
-        BrigadierIncrementalMacroEngine<TestSource> engine = createBoundEngine(fx);
-
-        List<String> rawLines = List.of(
-                "# Realistic multi-line macro function with comments, blanks & continuations",
-                "",
-                "scoreboard players set @s step 0",
-                "tag @s add started",
-                "$data merge storage ns:db {k0:0,k1:1,\\",
-                "  hp:$(hp)f,k2:2}",
-                "$execute as @e[type=armor_stand,tag=$(t)] run say found",
-                "$execute $(cond) run scoreboard players add @s score $(delta)",
-                "$modcmd $(custom) $(delta)",
-                "$setblock ~ ~ ~ minecraft:oak_stairs[half=bottom,facing=$(dir)]",
-                "tag @s add done"
-        );
-
-        CompiledMacroFunction<TestSource> fn = engine.compileFunction(rawLines);
-        assertEquals(8, fn.totalLineCount());
-        assertEquals(3, fn.staticLineCount());
-        assertEquals(5, fn.dynamicLineCount());
-
-        // 6a. All 8 lines valid -> execute all and compare bit-for-bit against Vanilla
-        Map<String, Object> validArgs1 = Map.of(
-                "hp", 100.5f,
-                "t", "boss",
-                "cond", "if entity @s",
-                "delta", 5,
-                "custom", "mod_alpha",
-                "dir", "north"
-        );
-        TestSource execSrc1 = new TestSource("runner", new ArrayList<>());
-        Optional<List<ContextChain<TestSource>>> chains1 = fn.instantiateAll(execSrc1, validArgs1);
-        assertTrue(chains1.isPresent());
-        assertEquals(8, chains1.get().size());
-        for (ContextChain<TestSource> chain : chains1.get()) {
-            chain.executeAll(execSrc1, (c, ok, res) -> {});
-        }
-        List<String> vanillaLog1 = executeFunctionVanilla(fx, rawLines, validArgs1);
-        assertEquals(vanillaLog1, execSrc1.log);
-
-        // 6b. Second valid invocation with different args -> static lines parsed 0 times, exact Vanilla parity
-        Map<String, Object> validArgs2 = Map.of(
-                "hp", 250.0f,
-                "t", "minion",
-                "cond", "as @e[tag=guard] at @s",
-                "delta", 12,
-                "custom", "mod_alpha",
-                "dir", "west"
-        );
-        TestSource execSrc2 = new TestSource("runner", new ArrayList<>());
-        CompiledMacroFunction.FunctionEvalOutcome<TestSource> detailed2 =
-                fn.instantiateAllDetailed(execSrc2, validArgs2);
-        assertTrue(detailed2.succeeded());
-        assertTrue(detailed2.totalCrossEditReuseHits() > 0);
-        for (ContextChain<TestSource> chain : detailed2.chains().orElseThrow()) {
-            chain.executeAll(execSrc2, (c, ok, res) -> {});
-        }
-        assertEquals(executeFunctionVanilla(fx, rawLines, validArgs2), execSrc2.log);
-
-        // 6c. Syntax error on line 7 (the $setblock line, line 10 in 1-based rawLines!) -> Optional.empty(), 0 executed!
-        Map<String, Object> badLine7Args = Map.of(
-                "hp", 50.0f,
-                "t", "boss",
-                "cond", "if entity @s",
-                "delta", 5,
-                "custom", "mod_alpha",
-                "dir", "north] extra_invalid"
-        );
-        TestSource failSrc = new TestSource("runner", new ArrayList<>());
-        CompiledMacroFunction.FunctionEvalOutcome<TestSource> failSyntax =
-                fn.instantiateAllDetailed(failSrc, badLine7Args);
-        assertFalse(failSyntax.succeeded());
-        assertTrue(failSyntax.chains().isEmpty());
-        assertEquals(10, failSyntax.failedLineNumber(), "Must report the exact failing 1-based line number");
-        assertTrue(failSrc.log.isEmpty(), "ZERO lines may execute when atomic instantiation fails");
-
-        // 6d. Missing variable required by line 7 -> Optional.empty(), 0 executed!
-        Map<String, Object> missingVarArgs = Map.of(
-                "hp", 50.0f,
-                "t", "boss",
-                "cond", "if entity @s",
-                "delta", 5,
-                "custom", "mod_alpha"
-                // "dir" omitted!
-        );
-        Optional<List<ContextChain<TestSource>>> failMissing = fn.instantiateAll(failSrc, missingVarArgs);
-        assertTrue(failMissing.isEmpty(), "Missing variable on line 7 must fail atomically with Optional.empty()");
-        assertTrue(failSrc.log.isEmpty());
-    }
-
-    @Test
-    void engineFactoriesRedirectCapAndPermissionGatedAtomicMacroFunction() throws CommandSyntaxException {
+    void engineFactoriesRedirectCapAndPermissionGatedMacroLine() throws CommandSyntaxException {
         // Test create(RootCommandNode, ArgumentGrammarRegistry, McArgUnpacker, maxRedirectDepth)
         TestBrigadierFixture fx = new TestBrigadierFixture();
         BrigadierIncrementalMacroEngine<TestSource> cappedEngine = BrigadierIncrementalMacroEngine.create(
@@ -800,7 +706,7 @@ class EndToEndIncrementalMacroTest {
         CompiledMacroLine<TestSource> oneHop = cappedEngine.compileRawMacroLine("$return run say $(msg)");
         assertTrue(oneHop.instantiate(s, Map.of("msg", "ok")).succeeded());
 
-        // Test permission-gated atomic CompiledMacroFunction under coarse permissionCacheKey == null
+        // Test permission-gated CompiledMacroLine under coarse permissionCacheKey == null
         final class PermSource {
             final int level;
             final List<String> log;
@@ -810,13 +716,6 @@ class EndToEndIncrementalMacroTest {
             }
         }
         CommandDispatcher<PermSource> disp = new CommandDispatcher<>();
-        disp.register(LiteralArgumentBuilder.<PermSource>literal("ping")
-                .then(RequiredArgumentBuilder.<PermSource, Integer>argument("n", IntegerArgumentType.integer())
-                        .executes(c -> {
-                            int n = IntegerArgumentType.getInteger(c, "n");
-                            c.getSource().log.add("ping:" + n);
-                            return n;
-                        })));
         disp.register(LiteralArgumentBuilder.<PermSource>literal("secret")
                 .requires(src -> src.level >= 2)
                 .then(RequiredArgumentBuilder.<PermSource, Integer>argument("v", IntegerArgumentType.integer())
@@ -829,65 +728,26 @@ class EndToEndIncrementalMacroTest {
         // Using null unpacker (coarse permissionKey == null!)
         BrigadierIncrementalMacroEngine<PermSource> permEngine =
                 BrigadierIncrementalMacroEngine.create(disp, null);
-        CompiledMacroFunction<PermSource> fn = permEngine.compileFunction(List.of(
-                "ping 1",
-                "secret 10",
-                "$secret $(v)"
-        ));
+        CompiledMacroLine<PermSource> secretLine = permEngine.compileRawMacroLine("$secret $(v)");
 
-        // Op succeeds -> all 3 lines execute!
+        // Op succeeds
         PermSource op = new PermSource(2, new ArrayList<>());
-        Optional<List<ContextChain<PermSource>>> opChains = fn.instantiateAll(op, Map.of("v", 42));
-        assertTrue(opChains.isPresent());
-        assertEquals(3, opChains.get().size());
-        for (ContextChain<PermSource> c : opChains.get()) {
-            c.executeAll(op, (ctx, ok, res) -> {});
-        }
-        assertEquals(List.of("ping:1", "secret:10", "secret:42"), op.log);
+        LineEvalResult<PermSource> opRes = secretLine.instantiate(op, Map.of("v", 42));
+        assertTrue(opRes.succeeded());
+        opRes.chain().executeAll(op, (ctx, ok, res) -> {});
+        assertEquals(List.of("secret:42"), op.log);
 
-        // Guest MUST get Optional.empty() (static line `secret 10` cached by op must still reject guest!)
+        // Guest MUST fail even under coarse permissionKey == null
         PermSource guest = new PermSource(0, new ArrayList<>());
-        assertTrue(fn.instantiateAll(guest, Map.of("v", 42)).isEmpty());
+        assertFalse(secretLine.instantiate(guest, Map.of("v", 42)).succeeded());
         assertTrue(guest.log.isEmpty());
 
         // Op again after guest denial -> still succeeds!
         PermSource op2 = new PermSource(2, new ArrayList<>());
-        Optional<List<ContextChain<PermSource>>> opChains2 = fn.instantiateAll(op2, Map.of("v", 42));
-        assertTrue(opChains2.isPresent());
-        for (ContextChain<PermSource> c : opChains2.get()) {
-            c.executeAll(op2, (ctx, ok, res) -> {});
-        }
-        assertEquals(List.of("ping:1", "secret:10", "secret:42"), op2.log);
-    }
-
-    private static List<String> executeFunctionVanilla(
-            TestBrigadierFixture fx,
-            List<String> rawLines,
-            Map<String, Object> args
-    ) throws CommandSyntaxException {
-        List<StringTemplateParser.LogicalLine> logical = StringTemplateParser.preprocessLines(rawLines);
-        TestSource src = new TestSource("runner", new ArrayList<>());
-        List<ContextChain<TestSource>> chains = new ArrayList<>();
-        for (var line : logical) {
-            String expanded;
-            if (line.text().startsWith("$")) {
-                var tpl = StringTemplateParser.parseMacroLine(line.text());
-                Map<String, String> strArgs = new LinkedHashMap<>();
-                for (var e : args.entrySet()) {
-                    strArgs.put(e.getKey(), fx.unpacker.stringifyVanillaTag(e.getValue()));
-                }
-                expanded = tpl.substitute(strArgs);
-            } else {
-                expanded = line.text();
-            }
-            ContextChain<TestSource> chain = vanillaParse(fx.dispatcher, expanded, src);
-            assertNotNull(chain, "Vanilla failed to parse expected-valid line: " + expanded);
-            chains.add(chain);
-        }
-        for (ContextChain<TestSource> c : chains) {
-            c.executeAll(src, (ctx, ok, res) -> {});
-        }
-        return src.log;
+        LineEvalResult<PermSource> opRes2 = secretLine.instantiate(op2, Map.of("v", 42));
+        assertTrue(opRes2.succeeded());
+        opRes2.chain().executeAll(op2, (ctx, ok, res) -> {});
+        assertEquals(List.of("secret:42"), op2.log);
     }
 
     // =========================================================================

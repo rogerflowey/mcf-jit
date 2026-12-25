@@ -197,20 +197,41 @@ class Wave2AMc26FabricFix3Test {
         ResourceId fnId = ResourceId.parse("w2a:lead_e_mc26");
         Identifier mcId = Identifier.fromNamespaceAndPath(fnId.namespace(), fnId.path());
 
-        FunctionSourceCapture.record(mcId, List.of(
+        List<String> fnLines = List.of(
                 "scoreboard players set #a foo 1",
                 "scoreboard players set #a foo 2"
-        ));
+        );
+        FunctionSourceCapture.record(mcId, fnLines);
+        CommandDispatcher<CommandSourceStack> fnDisp = new CommandDispatcher<>();
+        //? if >=26.4 {
+        net.minecraft.server.commands.ScoreboardCommand.register(fnDisp);
+        net.minecraft.commands.ParseBox fnBox = net.minecraft.commands.ParseBox.fromFullTree(fnDisp);
+        var parseCtx = new net.minecraft.commands.ParseContext.Simple(
+                LevelBasedPermissionSet.GAMEMASTER,
+                net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(net.minecraft.core.registries.BuiltInRegistries.REGISTRY),
+                net.minecraft.world.flag.FeatureFlags.VANILLA_SET,
+                net.minecraft.commands.arguments.ValidationWrapper.Provider.IMMEDIATE);
+        CommandFunction<CommandSourceStack> realFn = CommandFunction.fromLines(
+                mcId, id -> reader -> fnBox.parse(reader, parseCtx).unpack(), fnLines);
+        //? } else if >=26.3 {
+        //var sbBuildCtx = Commands.createValidationContext(
+        //        net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(net.minecraft.core.registries.BuiltInRegistries.REGISTRY));
+        //net.minecraft.server.commands.ScoreboardCommand.register(fnDisp, sbBuildCtx);
+        //CommandSourceStack gls = new CommandSourceStack(
+        //        CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, null,
+        //        LevelBasedPermissionSet.GAMEMASTER, Component.literal("test"), srv);
+        //CommandFunction<CommandSourceStack> realFn = CommandFunction.fromLines(mcId, fnDisp, gls, fnLines);
+        //? } else {
+        //var sbBuildCtx = Commands.createValidationContext(
+        //        net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(net.minecraft.core.registries.BuiltInRegistries.REGISTRY));
+        //net.minecraft.server.commands.ScoreboardCommand.register(fnDisp, sbBuildCtx);
+        //CommandSourceStack gls = new CommandSourceStack(
+        //        CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, null,
+        //        LevelBasedPermissionSet.GAMEMASTER, "test", Component.literal("test"), srv, null);
+        //CommandFunction<CommandSourceStack> realFn = CommandFunction.fromLines(mcId, fnDisp, gls, fnLines);
+        //? }
         ServerFunctionLibrary lib = alloc(ServerFunctionLibrary.class);
-        CommandFunction<CommandSourceStack> stubFn = new CommandFunction<>() {
-            @Override public Identifier id() { return mcId; }
-            //? if >=26.4 {
-            @Override public InstantiatedFunction<CommandSourceStack> instantiate(CompoundTag args) { return null; }
-            //? } else {
-            //@Override public InstantiatedFunction<CommandSourceStack> instantiate(CompoundTag args, CommandDispatcher<CommandSourceStack> disp) { return null; }
-            //? }
-        };
-        setField(lib, ServerFunctionLibrary.class, "functions", Map.of(mcId, stubFn));
+        setField(lib, ServerFunctionLibrary.class, "functions", Map.of(mcId, realFn));
         setField(lib, ServerFunctionLibrary.class, "tags", Map.of());
         mgr.onReload(lib);
 

@@ -33,7 +33,6 @@ public final class DatapackTurboMod implements ModInitializer {
         ServerLifecycleEvents.SERVER_STARTING.register(server -> {
             TurboServerContext ctx = TurboServerAccess.of(server);
             TurboServerContext.bindActive(ctx);
-            TurboConfig.syncFieldsFromActive();
         });
         ServerLifecycleEvents.END_DATA_PACK_RELOAD.register((server, resourceManager, success) -> {
             PredicateDeterminism.clearCaches();
@@ -51,7 +50,6 @@ public final class DatapackTurboMod implements ModInitializer {
             if (ctx != null) {
                 ctx.close();
             }
-            TurboConfig.syncFieldsFromActive();
         });
         LOGGER.info("[datapack-turbo] Initialized (entityIndex={}, advancementIndex={}, nbtFilter={}, zero-JIT mode)",
                 TurboConfig.isEntityIndexEnabled(),

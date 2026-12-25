@@ -52,7 +52,6 @@ final class Wave3IrP1RegressionTest {
         assertFalse(exprContainsQuery(skyRes.expr(), OpRegistry.POS_LOADED_IN_BOUNDS));
         assertFalse(exprContainsQuery(skyRes.expr(), OpRegistry.CHUNK_LOADED));
         assertTrue(exprContainsQuery(skyRes.expr(), OpRegistry.PRED_CAN_SEE_SKY));
-        assertEquals("isPosLoaded", OpRegistry.LEVEL_CHUNK_LOADED.abiMethodName());
     }
 
     // ---- P1-04: PredicateLowerer LOOT_CONTEXT preserves ORIGIN dependency ----
@@ -405,9 +404,13 @@ final class Wave3IrP1RegressionTest {
                 ), ConstPool.EMPTY);
 
         IrPack pRebind = IrPack.builder().addFunction(fnRebind).build();
-        var resRebind = new RedundantFenceElimPass().runWithStats(pRebind, null);
-        assertEquals(0, resRebind.eliminatedSyncs(),
-                "RedundantFenceElimPass MUST NOT eliminate ENTITY_SYNC(@s) across CTX_EXECUTOR rebinding to another local!");
+        LoweredFunction lowRebind = new SemanticToCfgLowerer(false, false, false).lower(fnRebind, pRebind);
+        var cfgRebind = com.mcfjit.ir.lower.opt.CfgGraph.build(lowRebind);
+        var resRebind = com.mcfjit.ir.lower.opt.CfgFenceElimPass.run(
+                lowRebind, pRebind, new EffectAnalyzer(pRebind), cfgRebind,
+                com.mcfjit.ir.lower.opt.DominatorTree.computePostDominators(cfgRebind));
+        assertEquals(0, resRebind.eliminatedFences(),
+                "CfgFenceElimPass MUST NOT eliminate ENTITY_SYNC(@s) across CTX_EXECUTOR rebinding to another local!");
 
         // Case B: Intervening write to another entity (Local 2) must NOT erase SELF's pending POS_X dirty mask!
         IrFunction fnDirty = new IrFunction(ResourceId.parse("test:dirty"), FunctionKind.PLAIN, List.of(),
@@ -421,9 +424,13 @@ final class Wave3IrP1RegressionTest {
                 ), ConstPool.EMPTY);
 
         IrPack pDirty = IrPack.builder().addFunction(fnDirty).build();
-        var resDirty = new RedundantFenceElimPass().runWithStats(pDirty, null);
-        assertEquals(0, resDirty.eliminatedSyncs(),
-                "RedundantFenceElimPass MUST preserve SELF's POS_X dirty mask across writes to other entities!");
+        LoweredFunction lowDirty = new SemanticToCfgLowerer(false, false, false).lower(fnDirty, pDirty);
+        var cfgDirty = com.mcfjit.ir.lower.opt.CfgGraph.build(lowDirty);
+        var resDirty = com.mcfjit.ir.lower.opt.CfgFenceElimPass.run(
+                lowDirty, pDirty, new EffectAnalyzer(pDirty), cfgDirty,
+                com.mcfjit.ir.lower.opt.DominatorTree.computePostDominators(cfgDirty));
+        assertEquals(0, resDirty.eliminatedFences(),
+                "CfgFenceElimPass MUST preserve SELF's POS_X dirty mask across writes to other entities!");
     }
 
     // ---- P1-13: CfgDsePass respects eff.mayReturn() & opaque-returning intrinsics ----

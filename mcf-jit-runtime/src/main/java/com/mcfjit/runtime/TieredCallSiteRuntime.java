@@ -34,10 +34,7 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.invoke.MutableCallSite;
-import java.lang.invoke.SwitchPoint;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -227,26 +224,10 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
 
     private record InstallResult(CompiledSlotState state, boolean objectiveChanged, boolean superseded) {}
 
-    private record PendingBatchInstall(
-            ResourceId fnId,
-            HiddenClassLoader.LoadedClass loaded,
-            CompiledSlotState state,
-            boolean hasNonInlinedStaticCalls,
-            int methodCount,
-            long elapsedNanos
-    ) {}
-
     /** System property configuring the invocation threshold for async Tier-2 Call-Cluster promotion ({@code <= 0} disables). */
     public static final String TIER2_CLUSTER_THRESHOLD_SYS_PROP = "mcfjit.tier2ClusterThreshold";
     /** Default Tier-2 Call-Cluster promotion threshold (16 calls ~= 0.8s on a 20 Hz tick tree). */
     public static final int DEFAULT_TIER2_CLUSTER_THRESHOLD = 16;
-
-    /** Maximum non-inlined plain callees speculatively compiled alongside an async root for single-syncAll install. */
-    private static final int MAX_BATCH_CLOSURE_CALLEES = 8;
-    /** Soft wall-clock budget for async closure batching so one giant tree never starves the compiler queue. */
-    private static final long BATCH_CLOSURE_BUDGET_NANOS = 35_000_000L;
-    /** Skip speculative batching for very large callees (let them promote independently if hot). */
-    private static final int MAX_BATCH_CALLEE_OPS = 160;
 
     /**
      * Internal exception wrapper marking that a compiled callee already invalidated its own
@@ -286,11 +267,10 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     public static final class FunctionSlot {
         public final ResourceId id;
         public final boolean isMacro;
-        public final MutableCallSite callSite;
+        volatile MutableCallSite callSite;
         public final PlainCallSlot plainCallSlot;
         public final AtomicLong invocations = new AtomicLong(0);
         public final AtomicReference<Tier> tier = new AtomicReference<>(Tier.TIER_0_FALLBACK);
-        volatile boolean callSiteLinked;
         volatile long failedGeneration = -1L;
         volatile long compilingGeneration = -1L;
         volatile long activeCompileToken = 0L;
@@ -309,8 +289,8 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         ) {
             this.id = id;
             this.isMacro = isMacro;
-            this.callSite = new MutableCallSite(type);
-            this.callSiteLinked = isMacro;
+            // Plain slots dispatch through PlainCallSlot; allocate MutableCallSite lazily only on resolveDirectCallSite()!
+            this.callSite = isMacro ? new MutableCallSite(type) : null;
             this.plainCallSlot = (!isMacro && plainSlowFactory != null)
                     ? new PlainCallSlot(plainSlowFactory.apply(this))
                     : null;
@@ -330,13 +310,29 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         public PlainCallSlot plainCallSlot() { return plainCallSlot; }
     }
 
-    /** Immutable per-reload/deopt generation snapshot shared lock-free with the background compiler thread. */
-    private record CompilationGeneration<L, E>(
-            long generationId,
-            SwitchPoint switchPoint,
-            LazyFunctionProvider provider,
-            Tier0FallbackInvoker<L, E> fallbackInvoker
-    ) {}
+    /** Per-reload/deopt generation snapshot shared lock-free with the background compiler thread. */
+    private static final class CompilationGeneration<L, E> {
+        private final long generationId;
+        private final LazyFunctionProvider provider;
+        private final Tier0FallbackInvoker<L, E> fallbackInvoker;
+        private volatile boolean invalidated;
+
+        CompilationGeneration(
+                long generationId,
+                LazyFunctionProvider provider,
+                Tier0FallbackInvoker<L, E> fallbackInvoker
+        ) {
+            this.generationId = generationId;
+            this.provider = provider;
+            this.fallbackInvoker = fallbackInvoker;
+        }
+
+        long generationId() { return generationId; }
+        LazyFunctionProvider provider() { return provider; }
+        Tier0FallbackInvoker<L, E> fallbackInvoker() { return fallbackInvoker; }
+        boolean isInvalidated() { return invalidated; }
+        void invalidate() { this.invalidated = true; }
+    }
 
     private static final class CompileTask implements Runnable {
         final long generationId;
@@ -490,7 +486,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             this.macroCallInterceptor = interceptor;
             if (closed) return;
             CompilationGeneration<L, E> gen = this.activeGeneration;
-            SwitchPoint sp = gen.switchPoint();
             List<MutableCallSite> toSync = null;
             for (FunctionSlot slot : macroSlots.values()) {
                 slot.macroInterceptorState = null;
@@ -500,7 +495,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                         && cs != null
                         && cs.generationId() == gen.generationId()
                         && (tier == Tier.TIER_1_COMPILED || tier == Tier.TIER_2_SPECIALIZED)
-                        && !sp.hasBeenInvalidated()) {
+                        && !gen.isInvalidated()) {
                     MethodHandle target = buildMacroCallSiteTarget(slot, gen, cs.loadedClass(), cs.macroParams());
                     slot.callSite.setTarget(target);
                     if (toSync == null) toSync = new ArrayList<>();
@@ -569,8 +564,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         synchronized (installLock) {
             if (closed || !enabled) return false;
             CompilationGeneration<L, E> gen = this.activeGeneration;
-            SwitchPoint sp = gen.switchPoint();
-            if (gen.generationId() != expectedGenId || sp.hasBeenInvalidated()) {
+            if (gen.generationId() != expectedGenId || gen.isInvalidated()) {
                 return false;
             }
             FunctionSlot slot = getOrCreateSlotForGeneration(fnId, true, gen);
@@ -656,7 +650,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     }
 
     private void restoreMacroSlotCallSiteLocked(FunctionSlot slot, CompilationGeneration<L, E> gen) {
-        SwitchPoint sp = gen.switchPoint();
         MethodHandle fallback = boundMacroTrampoline(slot);
         CompiledSlotState cs = slot.compiledState;
         Tier tier = slot.tier.get();
@@ -664,7 +657,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 && cs != null
                 && cs.generationId() == gen.generationId()
                 && (tier == Tier.TIER_1_COMPILED || tier == Tier.TIER_2_SPECIALIZED)
-                && !sp.hasBeenInvalidated()) {
+                && !gen.isInvalidated()) {
             MethodHandle target = buildMacroCallSiteTarget(slot, gen, cs.loadedClass(), cs.macroParams());
             slot.callSite.setTarget(target);
         } else {
@@ -712,7 +705,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 if (cs != null
                         && (cur == Tier.TIER_1_COMPILED || cur == Tier.TIER_2_SPECIALIZED)
                         && cs.generationId() == gen.generationId()
-                        && !gen.switchPoint().hasBeenInvalidated()
+                        && !gen.isInvalidated()
                         && !hasObjectiveChangedSince(cs)) {
                     if (cur == Tier.TIER_1_COMPILED && slot.plainCallSlot.activeEntry == null) {
                         recordCompiledPlainWarmupHit(slot, gen, cs, state);
@@ -722,8 +715,9 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                     return;
                 }
             }
-            if (slot.callSiteLinked) {
-                slot.callSite.getTarget().asType(ERASED_PLAIN_MT).invokeExact(
+            MutableCallSite mcs = slot.callSite;
+            if (mcs != null) {
+                mcs.getTarget().asType(ERASED_PLAIN_MT).invokeExact(
                         state, (Object) level, (Object) executor, x, y, z, yaw, pitch, ctxFlags);
                 return;
             }
@@ -734,7 +728,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     private void cacheMacroInterceptorHandle(FunctionSlot slot, long genId, Object handle) {
         synchronized (installLock) {
             if (!closed && activeGeneration.generationId() == genId
-                    && !activeGeneration.switchPoint().hasBeenInvalidated()) {
+                    && !activeGeneration.isInvalidated()) {
                 slot.macroInterceptorState = new MacroInterceptorSlotState(genId, handle);
             }
         }
@@ -767,7 +761,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     private final AtomicInteger pendingAsyncCompiles = new AtomicInteger(0);
     private final AtomicLong asyncCompilesCompleted = new AtomicLong(0);
     private final AtomicLong asyncCompilesDiscarded = new AtomicLong(0);
-    private final AtomicLong batchCompiledCallees = new AtomicLong(0);
     private final AtomicLong totalCompileNanos = new AtomicLong(0);
 
     public TieredCallSiteRuntime(
@@ -817,7 +810,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 float.class, float.class, int.class);
         this.activeGeneration = new CompilationGeneration<>(
                 generationSeq.incrementAndGet(),
-                new SwitchPoint(),
                 Objects.requireNonNull(initialProvider, "initialProvider"),
                 Objects.requireNonNull(fallbackInvoker, "fallbackInvoker"));
     }
@@ -845,17 +837,18 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             if (closed) return;
             CompilationGeneration<L, E> gen = this.activeGeneration;
             long genId = gen.generationId();
-            boolean spValid = !gen.switchPoint().hasBeenInvalidated();
+            boolean genValid = !gen.isInvalidated();
             List<MutableCallSite> toSync = null;
             for (FunctionSlot slot : plainSlots.values()) {
+                MutableCallSite mcs = slot.callSite;
                 if (!enabled) {
                     slot.plainCallSlot.activeEntry = null;
-                    if (slot.callSiteLinked) {
-                        slot.callSite.setTarget(boundPlainTrampoline(slot.id));
+                    if (mcs != null) {
+                        mcs.setTarget(boundPlainTrampoline(slot.id));
                         if (toSync == null) toSync = new ArrayList<>();
-                        toSync.add(slot.callSite);
+                        toSync.add(mcs);
                     }
-                } else if (spValid) {
+                } else if (genValid) {
                     CompiledSlotState cs = slot.compiledState;
                     Tier cur = slot.tier.get();
                     if (cs != null
@@ -864,10 +857,10 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                             && !hasObjectiveChangedSince(cs.assumedDummyObjectives(), cs.objSnapStamp())) {
                         slot.plainCallSlot.activeEntry = shouldDeferArmingPlainSlot(slot, genId, cs, cur)
                                 ? null : cs.plainEntry();
-                        if (slot.callSiteLinked) {
-                            slot.callSite.setTarget(buildPlainCallSiteTarget(slot, genId, cs.loadedClass()));
+                        if (mcs != null) {
+                            mcs.setTarget(buildPlainCallSiteTarget(slot, genId, cs.loadedClass()));
                             if (toSync == null) toSync = new ArrayList<>();
-                            toSync.add(slot.callSite);
+                            toSync.add(mcs);
                         }
                     }
                 }
@@ -879,7 +872,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                     slot.callSite.setTarget(boundMacroTrampoline(slot));
                     if (toSync == null) toSync = new ArrayList<>();
                     toSync.add(slot.callSite);
-                } else if (spValid) {
+                } else if (genValid) {
                     restoreMacroSlotCallSiteLocked(slot, gen);
                     if (toSync == null) toSync = new ArrayList<>();
                     toSync.add(slot.callSite);
@@ -897,7 +890,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     public void setTier2ClusterThreshold(int threshold) { this.tier2ClusterThreshold = threshold; }
 
     public long reloadGeneration() { return activeGeneration.generationId(); }
-    public SwitchPoint currentSwitchPoint() { return activeGeneration.switchPoint(); }
+    public boolean isGenerationInvalidated() { return activeGeneration.isInvalidated(); }
     public int reloadCount() { return reloadCount.get(); }
     public int assumptionInvalidationCount() { return assumptionInvalidationCount.get(); }
     public int compiledCount() { return compiledCount.get(); }
@@ -912,13 +905,12 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         if (slot == null) return false;
         CompiledSlotState cs = slot.compiledState;
         return cs != null && cs.isCluster() && cs.generationId() == activeGeneration.generationId()
-                && !activeGeneration.switchPoint().hasBeenInvalidated();
+                && !activeGeneration.isInvalidated();
     }
     public int pendingAsyncCompiles() { return pendingAsyncCompiles.get(); }
     public int queuedAsyncCompiles() { return compileQueue.size(); }
     public long asyncCompilesCompleted() { return asyncCompilesCompleted.get(); }
     public long asyncCompilesDiscarded() { return asyncCompilesDiscarded.get(); }
-    public long batchCompiledCallees() { return batchCompiledCallees.get(); }
     public long totalCompileNanos() { return totalCompileNanos.get(); }
     public int plainSlotCount() { return plainSlots.size(); }
     public int macroSlotCount() { return macroSlots.size(); }
@@ -947,7 +939,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         CompiledSlotState cs = slot.compiledState;
         CompilationGeneration<L, E> gen = this.activeGeneration;
         return (cs != null && cs.generationId() == gen.generationId()
-                && !gen.switchPoint().hasBeenInvalidated()
+                && !gen.isInvalidated()
                 && !hasObjectiveChangedSince(cs))
                 ? cs.loadedClass() : null;
     }
@@ -965,7 +957,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     public List<MacroParamSchema> compiledMacroParams(ResourceId fnId) {
         if (fnId == null || closed) return null;
         CompilationGeneration<L, E> gen = this.activeGeneration;
-        if (gen.switchPoint().hasBeenInvalidated()) return null;
+        if (gen.isInvalidated()) return null;
         FunctionSlot slot = macroSlots.get(fnId);
         if (slot == null) return null;
         CompiledSlotState cs = slot.compiledState;
@@ -984,7 +976,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     public FunctionSlot getCompiledSlot(ResourceId fnId, boolean isMacro) {
         if (fnId == null || closed) return null;
         CompilationGeneration<L, E> gen = this.activeGeneration;
-        if (gen.switchPoint().hasBeenInvalidated()) return null;
+        if (gen.isInvalidated()) return null;
         FunctionSlot slot = (isMacro ? macroSlots : plainSlots).get(fnId);
         if (slot == null) return null;
         Tier cur = slot.tier.get();
@@ -1029,7 +1021,8 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         List<MacroParamSchema> paramsSnapshot = macroParams != null ? List.copyOf(macroParams) : List.of();
         MethodHandle erased = loaded.entryHandle()
                 .asType(isMacro ? ERASED_MACRO_MT : ERASED_PLAIN_MT);
-        MethodHandle adapted = loaded.entryHandle().asType(slot.callSite.type());
+        MethodType slotType = isMacro ? abi.macroMethodType() : abi.plainMethodType();
+        MethodHandle adapted = loaded.entryHandle().asType(slotType);
         synchronized (installLock) {
             if (closed) {
                 throw new IllegalStateException("TieredCallSiteRuntime is closed");
@@ -1041,24 +1034,26 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                     gen.generationId(), objectiveChangeSeq.get(), loaded, paramsSnapshot, erased, Set.of());
             slot.compiledState = cs;
             slot.tier.set(Tier.TIER_1_COMPILED);
-            slot.callSiteLinked = true;
             if (!isMacro) {
                 slot.plainCallSlot.activeEntry = enabled ? loaded.plainEntry() : null;
             }
-            MethodHandle fallback = isMacro ? boundMacroTrampoline(slot) : boundPlainTrampoline(fnId);
-            MethodHandle checked = loaded.checkedEntryHandle();
-            MethodHandle guardedEntry = (checked != null)
-                    ? checked.asType(slot.callSite.type())
-                    : MethodHandles.catchException(
-                            adapted, Throwable.class,
-                            MethodHandles.insertArguments(MH_ON_CALLEE_EX, 0, this, slot, gen.generationId()));
-            MethodHandle targetHandle = isMacro
-                    ? MethodHandles.guardWithTest(
-                            MethodHandles.insertArguments(adaptedCheckMacroArgsBase, 0, gen.provider(), paramsSnapshot),
-                            guardedEntry, fallback)
-                    : guardedEntry;
-            slot.callSite.setTarget(enabled ? targetHandle : fallback);
-            MutableCallSite.syncAll(new MutableCallSite[]{slot.callSite});
+            MutableCallSite mcs = slot.callSite;
+            if (mcs != null) {
+                MethodHandle fallback = isMacro ? boundMacroTrampoline(slot) : boundPlainTrampoline(fnId);
+                MethodHandle checked = loaded.checkedEntryHandle();
+                MethodHandle guardedEntry = (checked != null)
+                        ? checked.asType(slotType)
+                        : MethodHandles.catchException(
+                                adapted, Throwable.class,
+                                MethodHandles.insertArguments(MH_ON_CALLEE_EX, 0, this, slot, gen.generationId()));
+                MethodHandle targetHandle = isMacro
+                        ? MethodHandles.guardWithTest(
+                                MethodHandles.insertArguments(adaptedCheckMacroArgsBase, 0, gen.provider(), paramsSnapshot),
+                                guardedEntry, fallback)
+                        : guardedEntry;
+                mcs.setTarget(enabled ? targetHandle : fallback);
+                MutableCallSite.syncAll(new MutableCallSite[]{mcs});
+            }
             installLock.notifyAll();
         }
         return slot;
@@ -1117,8 +1112,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     @Override
     public MutableCallSite resolveDirectCallSite(ResourceId target) {
         FunctionSlot slot = getOrCreateSlot(target, false);
-        ensurePlainCallSiteLinked(slot);
-        return slot.callSite;
+        return ensurePlainCallSiteLinked(slot);
     }
 
     @Override
@@ -1165,8 +1159,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 if (slot == null) {
                     return ephemeralSlotCallSite(target, false);
                 }
-                ensurePlainCallSiteLinked(slot);
-                return slot.callSite;
+                return ensurePlainCallSiteLinked(slot);
             }
 
             @Override
@@ -1182,37 +1175,46 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         };
     }
 
-    private void ensurePlainCallSiteLinked(FunctionSlot slot) {
-        if (slot == null || slot.isMacro || slot.callSiteLinked) {
-            return;
+    private MutableCallSite ensurePlainCallSiteLinked(FunctionSlot slot) {
+        MutableCallSite existing = slot.callSite;
+        if (existing != null) {
+            return existing;
         }
         synchronized (installLock) {
-            if (slot.callSiteLinked) return;
-            slot.callSiteLinked = true;
-            if (closed || !enabled) return;
-            CompilationGeneration<L, E> gen = this.activeGeneration;
-            CompiledSlotState cs = slot.compiledState;
-            Tier cur = slot.tier.get();
-            if (cs != null
-                    && cs.generationId() == gen.generationId()
-                    && (cur == Tier.TIER_1_COMPILED || cur == Tier.TIER_2_SPECIALIZED)
-                    && !gen.switchPoint().hasBeenInvalidated()
-                    && !hasObjectiveChangedSince(cs.assumedDummyObjectives(), cs.objSnapStamp())) {
-                slot.callSite.setTarget(buildPlainCallSiteTarget(slot, gen.generationId(), cs.loadedClass()));
-                MutableCallSite.syncAll(new MutableCallSite[]{slot.callSite});
+            existing = slot.callSite;
+            if (existing != null) {
+                return existing;
             }
+            MutableCallSite mcs = new MutableCallSite(abi.plainMethodType());
+            MethodHandle target = boundPlainTrampoline(slot.id);
+            if (!closed && enabled) {
+                CompilationGeneration<L, E> gen = this.activeGeneration;
+                CompiledSlotState cs = slot.compiledState;
+                Tier cur = slot.tier.get();
+                if (cs != null
+                        && cs.generationId() == gen.generationId()
+                        && (cur == Tier.TIER_1_COMPILED || cur == Tier.TIER_2_SPECIALIZED)
+                        && !gen.isInvalidated()
+                        && !hasObjectiveChangedSince(cs.assumedDummyObjectives(), cs.objSnapStamp())) {
+                    target = buildPlainCallSiteTarget(slot, gen.generationId(), cs.loadedClass());
+                }
+            }
+            mcs.setTarget(target);
+            slot.callSite = mcs;
+            return mcs;
         }
     }
 
     private MethodHandle buildPlainCallSiteTarget(
             FunctionSlot slot, long genId, HiddenClassLoader.LoadedClass loaded
     ) {
+        MethodType mt = abi.plainMethodType();
         MethodHandle checked = loaded.checkedEntryHandle();
         if (checked != null) {
-            return checked.asType(slot.callSite.type());
+            return checked.asType(mt);
         }
         return MethodHandles.catchException(
-                loaded.entryHandle().asType(slot.callSite.type()),
+                loaded.entryHandle().asType(mt),
                 Throwable.class,
                 MethodHandles.insertArguments(MH_ON_CALLEE_EX, 0, this, slot, genId));
     }
@@ -1224,14 +1226,14 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
 
     private MutableCallSite resolveTagCallSiteForGeneration(ResourceId tagId, CompilationGeneration<L, E> gen) {
         if (closed || activeGeneration.generationId() != gen.generationId()
-                || gen.switchPoint().hasBeenInvalidated()) {
+                || gen.isInvalidated()) {
             return ephemeralTagCallSite(tagId);
         }
         MutableCallSite existing = tagCallSites.get(tagId);
         if (existing != null) return existing;
         synchronized (installLock) {
             if (closed || this.activeGeneration.generationId() != gen.generationId()
-                    || gen.switchPoint().hasBeenInvalidated()) {
+                    || gen.isInvalidated()) {
                 return ephemeralTagCallSite(tagId);
             }
             existing = tagCallSites.get(tagId);
@@ -1271,7 +1273,9 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         if (closed) {
             MethodType mt = isMacro ? abi.macroMethodType() : abi.plainMethodType();
             FunctionSlot detached = newFunctionSlot(id, isMacro, mt);
-            detached.callSite.setTarget(isMacro ? boundMacroTrampoline(detached) : boundPlainTrampoline(id));
+            if (isMacro) {
+                detached.callSite.setTarget(boundMacroTrampoline(detached));
+            }
             return detached;
         }
         Map<ResourceId, FunctionSlot> map = isMacro ? macroSlots : plainSlots;
@@ -1281,15 +1285,18 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             if (closed) {
                 MethodType mt = isMacro ? abi.macroMethodType() : abi.plainMethodType();
                 FunctionSlot detached = newFunctionSlot(id, isMacro, mt);
-                detached.callSite.setTarget(isMacro ? boundMacroTrampoline(detached) : boundPlainTrampoline(id));
+                if (isMacro) {
+                    detached.callSite.setTarget(boundMacroTrampoline(detached));
+                }
                 return detached;
             }
             existing = map.get(id);
             if (existing != null) return existing;
             MethodType mt = isMacro ? abi.macroMethodType() : abi.plainMethodType();
             FunctionSlot slot = newFunctionSlot(id, isMacro, mt);
-            MethodHandle tramp = isMacro ? boundMacroTrampoline(slot) : boundPlainTrampoline(id);
-            slot.callSite.setTarget(tramp);
+            if (isMacro) {
+                slot.callSite.setTarget(boundMacroTrampoline(slot));
+            }
             map.put(id, slot);
             return slot;
         }
@@ -1301,7 +1308,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             CompilationGeneration<L, E> gen
     ) {
         if (closed || this.activeGeneration.generationId() != gen.generationId()
-                || gen.switchPoint().hasBeenInvalidated()) {
+                || gen.isInvalidated()) {
             return null;
         }
         Map<ResourceId, FunctionSlot> map = isMacro ? macroSlots : plainSlots;
@@ -1309,15 +1316,16 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         if (existing != null) return existing;
         synchronized (installLock) {
             if (closed || this.activeGeneration.generationId() != gen.generationId()
-                    || gen.switchPoint().hasBeenInvalidated()) {
+                    || gen.isInvalidated()) {
                 return null;
             }
             existing = map.get(id);
             if (existing != null) return existing;
             MethodType mt = isMacro ? abi.macroMethodType() : abi.plainMethodType();
             FunctionSlot slot = newFunctionSlot(id, isMacro, mt);
-            MethodHandle tramp = isMacro ? boundMacroTrampoline(slot) : boundPlainTrampoline(id);
-            slot.callSite.setTarget(tramp);
+            if (isMacro) {
+                slot.callSite.setTarget(boundMacroTrampoline(slot));
+            }
             map.put(id, slot);
             return slot;
         }
@@ -1337,10 +1345,8 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
 
     public MethodHandle dynamicInvoker(ResourceId fnId, boolean isMacro) {
         FunctionSlot slot = getOrCreateSlot(fnId, isMacro);
-        if (!isMacro) {
-            ensurePlainCallSiteLinked(slot);
-        }
-        return slot.callSite.dynamicInvoker();
+        MutableCallSite mcs = isMacro ? slot.callSite : ensurePlainCallSiteLinked(slot);
+        return mcs.dynamicInvoker();
     }
 
     public MethodHandle dynamicInvoker(ResourceId fnId) {
@@ -1362,25 +1368,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     }
 
     public ExecOutcome tryExecuteMacro(
-            ResourceId fnId,
-            JitExecState state,
-            L level,
-            E executor,
-            double x, double y, double z,
-            float yaw, float pitch,
-            int ctxFlags,
-            Object[] macroArgs
-    ) {
-        return tryExecuteInternal(fnId, true, state, level, executor, x, y, z, yaw, pitch, ctxFlags, macroArgs, null, -1L);
-    }
-
-    /**
-     * Backward-compatible overload: without an expected {@link MacroParamSchema} snapshot, this
-     * delegates to full {@code validateMacroArgs} so `/reload` schema changes with matching arity
-     * can never cause {@code ClassCastException} or swapped arguments. Prefer
-     * {@link #tryExecuteMacroPrevalidated(ResourceId, JitExecState, Object, Object, double, double, double, float, float, int, Object[], List)}.
-     */
-    public ExecOutcome tryExecuteMacroPrevalidated(
             ResourceId fnId,
             JitExecState state,
             L level,
@@ -1447,21 +1434,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             float yaw, float pitch,
             int ctxFlags,
             Object[] macroArgs,
-            boolean argsPrevalidated
-    ) {
-        return tryExecuteCompiledSlot(slot, state, level, executor, x, y, z, yaw, pitch, ctxFlags,
-                macroArgs, null, -1L);
-    }
-
-    public ExecOutcome tryExecuteCompiledSlot(
-            FunctionSlot slot,
-            JitExecState state,
-            L level,
-            E executor,
-            double x, double y, double z,
-            float yaw, float pitch,
-            int ctxFlags,
-            Object[] macroArgs,
             List<MacroParamSchema> expectedMacroParams
     ) {
         return tryExecuteCompiledSlot(slot, state, level, executor, x, y, z, yaw, pitch, ctxFlags,
@@ -1484,7 +1456,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             return ExecOutcome.PRE_EXEC_FALLBACK;
         }
         CompilationGeneration<L, E> gen = this.activeGeneration;
-        if (gen.switchPoint().hasBeenInvalidated()) {
+        if (gen.isInvalidated()) {
             return ExecOutcome.PRE_EXEC_FALLBACK;
         }
         Tier cur = slot.tier.get();
@@ -1645,7 +1617,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             if (expectedGenerationId >= 0L && gen.generationId() != expectedGenerationId) {
                 return ExecOutcome.PRE_EXEC_FALLBACK;
             }
-            if (gen.switchPoint().hasBeenInvalidated()) {
+            if (gen.isInvalidated()) {
                 synchronized (installLock) {
                     // Wait for in-flight reload/deopt to finish publishing the next generation.
                 }
@@ -1659,7 +1631,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
 
             if (cur == Tier.FAILED_FALLBACK || cur == Tier.TIER_1_COMPILING) {
                 if (this.activeGeneration.generationId() != gen.generationId()
-                        || gen.switchPoint().hasBeenInvalidated()) {
+                        || gen.isInvalidated()) {
                     continue;
                 }
                 return ExecOutcome.PRE_EXEC_FALLBACK;
@@ -1683,7 +1655,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 if (compiled == null || compiled.generationId() != gen.generationId()
                         || hasObjectiveChangedSince(compiled)) {
                     if (this.activeGeneration.generationId() != gen.generationId()
-                            || gen.switchPoint().hasBeenInvalidated()) {
+                            || gen.isInvalidated()) {
                         continue;
                     }
                     return ExecOutcome.PRE_EXEC_FALLBACK;
@@ -1692,7 +1664,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
 
             if (compiled.generationId() != gen.generationId()
                     || (expectedGenerationId >= 0L && compiled.generationId() != expectedGenerationId)
-                    || gen.switchPoint().hasBeenInvalidated()
+                    || gen.isInvalidated()
                     || this.activeGeneration.generationId() != gen.generationId()
                     || hasObjectiveChangedSince(compiled)) {
                 continue;
@@ -1790,7 +1762,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                     throw new IllegalStateException("TieredCallSiteRuntime is closed");
                 }
                 if (this.activeGeneration.generationId() != gen.generationId()
-                        || gen.switchPoint().hasBeenInvalidated()) {
+                        || gen.isInvalidated()) {
                     continue;
                 }
                 Tier cur = slot.tier.get();
@@ -1814,7 +1786,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                     throw new IllegalStateException("TieredCallSiteRuntime is closed");
                 }
                 if (this.activeGeneration.generationId() != gen.generationId()
-                        || gen.switchPoint().hasBeenInvalidated()) {
+                        || gen.isInvalidated()) {
                     continue;
                 }
                 Tier cur = slot.tier.get();
@@ -1854,7 +1826,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                     long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
                     while (!closed
                             && this.activeGeneration.generationId() == gen.generationId()
-                            && !gen.switchPoint().hasBeenInvalidated()
+                            && !gen.isInvalidated()
                             && slot.compiledState == null
                             && slot.tier.get() == Tier.TIER_1_COMPILING) {
                         long remainingNanos = deadlineNanos - System.nanoTime();
@@ -1897,60 +1869,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         throw new IllegalStateException("Concurrent reload prevented compilation of " + fnId);
     }
 
-    /**
-     * Atomically hot-swaps a Tier-2 specialized {@link IrFunction} onto the existing {@link MutableCallSite}
-     * via {@link MutableCallSite#setTarget} + {@link MutableCallSite#syncAll} without recompiling callers.
-     */
-    public HiddenClassLoader.LoadedClass hotSwapTier2(ResourceId fnId, IrFunction specializedFn) {
-        Objects.requireNonNull(fnId, "fnId");
-        Objects.requireNonNull(specializedFn, "specializedFn");
-        if (closed) {
-            throw new IllegalStateException("TieredCallSiteRuntime is closed");
-        }
-        boolean isMacro = specializedFn.kind() == FunctionKind.STRUCTURED_MACRO;
-        CompilationGeneration<L, E> gen = this.activeGeneration;
-        FunctionSlot slot = getOrCreateSlotForGeneration(fnId, isMacro, gen);
-        if (slot == null) {
-            return null;
-        }
-        long objSnapStamp = objectiveChangeSeq.get();
-        Map<String, ObjectiveKind> objKinds = gen.provider().snapshotObjectiveKinds();
-        IrPack basePack = gen.provider().loadClosurePack(fnId, isMacro, objKinds)
-                .orElseGet(() -> {
-                    IrPack.Builder b = IrPack.builder();
-                    if (objKinds != null) {
-                        for (Map.Entry<String, ObjectiveKind> e : objKinds.entrySet()) {
-                            b.objectiveKind(e.getKey(), e.getValue());
-                        }
-                    }
-                    return b.build();
-                });
-        IrPack.Builder mergedBuilder = basePack.toBuilder().addFunction(specializedFn);
-        if (objKinds != null && basePack.objectiveKinds().isEmpty() && !objKinds.isEmpty()) {
-            for (Map.Entry<String, ObjectiveKind> e : objKinds.entrySet()) {
-                mergedBuilder.objectiveKind(e.getKey(), e.getValue());
-            }
-        }
-        IrPack merged = mergedBuilder.build();
-
-        long compileToken;
-        synchronized (installLock) {
-            if (closed || activeGeneration.generationId() != gen.generationId()
-                    || gen.switchPoint().hasBeenInvalidated()) {
-                return null;
-            }
-            compileToken = compileTokenSeq.incrementAndGet();
-            slot.activeCompileToken = compileToken;
-        }
-        InstallResult res = compilePackAndInstall(
-                slot, gen, merged, objSnapStamp, compileToken, Tier.TIER_2_SPECIALIZED, false);
-        if (res.state() != null) {
-            tier2HotSwapCount.incrementAndGet();
-            return res.state().loadedClass();
-        }
-        return null;
-    }
-
     // ---- Lazy Promotion (Sync vs Non-Blocking Async on Drainable Queue) ----
 
     /**
@@ -1966,7 +1884,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             return false;
         }
         CompilationGeneration<L, E> gen = this.activeGeneration;
-        if (gen.switchPoint().hasBeenInvalidated()) {
+        if (gen.isInvalidated()) {
             return false;
         }
         FunctionSlot slot = getOrCreateSlotForGeneration(fnId, isMacro, gen);
@@ -2236,10 +2154,10 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             }
 
             if (closed || activeGeneration.generationId() != gen.generationId()
-                    || gen.switchPoint().hasBeenInvalidated()
+                    || gen.isInvalidated()
                     || slot.activeCompileToken != compileToken) {
                 boolean superseded = !closed && activeGeneration.generationId() == gen.generationId()
-                        && !gen.switchPoint().hasBeenInvalidated()
+                        && !gen.isInvalidated()
                         && slot.activeCompileToken != compileToken;
                 if (isAsync) {
                     asyncCompilesDiscarded.incrementAndGet();
@@ -2258,17 +2176,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             CompiledSlotState newState = new CompiledSlotState(
                     gen.generationId(), objSnapStamp, loaded, paramsSnapshot, erasedHandle, assumedDummies);
 
-            // Async closure batching: speculatively compile remaining non-inlined plain callees already
-            // present in rawPack so root + callees install together under ONE MutableCallSite.syncAll!
-            List<PendingBatchInstall> batchInstalls = null;
-            if (isAsync
-                    && targetTier == Tier.TIER_1_COMPILED
-                    && rawPack.functions().size() > 1) {
-                batchInstalls = compileClosureCalleesBatch(
-                        slot, gen, rawPack, analyses, optFn, artifact.lowered(), objSnapStamp, compileToken,
-                        verifyIr, System.nanoTime());
-            }
-
             if (isAsync) {
                 Runnable hook = this.asyncCompileTestHook;
                 if (hook != null) hook.run();
@@ -2280,7 +2187,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             Map<ResourceId, FunctionSlot> map = slot.isMacro ? macroSlots : plainSlots;
             synchronized (installLock) {
                 if (closed || activeGeneration.generationId() != gen.generationId()
-                        || gen.switchPoint().hasBeenInvalidated()
+                        || gen.isInvalidated()
                         || map.get(slot.id) != slot) {
                     if (isAsync) {
                         asyncCompilesDiscarded.incrementAndGet();
@@ -2347,46 +2254,14 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                     slot.plainCallSlot.activeEntry =
                             (enabled && !shouldDeferArmingPlainSlot(slot, gen.generationId(), newState, targetTier))
                                     ? newState.plainEntry() : null;
-                    if (slot.callSiteLinked) {
+                    MutableCallSite mcs = slot.callSite;
+                    if (mcs != null) {
                         MethodHandle targetHandle = enabled
                                 ? buildPlainCallSiteTarget(slot, gen.generationId(), loaded)
                                 : boundPlainTrampoline(slot.id);
-                        slot.callSite.setTarget(targetHandle);
+                        mcs.setTarget(targetHandle);
                         toSync = new ArrayList<>();
-                        toSync.add(slot.callSite);
-                    }
-                }
-
-                List<PendingBatchInstall> installedBatch = null;
-                if (batchInstalls != null && !batchInstalls.isEmpty()) {
-                    installedBatch = new ArrayList<>(batchInstalls.size());
-                    for (PendingBatchInstall item : batchInstalls) {
-                        if (hasObjectiveChangedSince(item.state().assumedDummyObjectives(), objSnapStamp)) {
-                            continue;
-                        }
-                        FunctionSlot depSlot = getOrCreateSlotForGeneration(item.fnId(), false, gen);
-                        if (depSlot == null
-                                || depSlot.failedGeneration == gen.generationId()
-                                || depSlot.tier.get() != Tier.TIER_0_FALLBACK) {
-                            continue;
-                        }
-                        item.loaded().bindFaultToken(new FaultToken(depSlot, gen.generationId(), false));
-                        depSlot.activeCompileToken = compileTokenSeq.incrementAndGet();
-                        depSlot.hasNonInlinedStaticCalls = item.hasNonInlinedStaticCalls();
-                        depSlot.compiledState = item.state();
-                        depSlot.tier.set(Tier.TIER_1_COMPILED);
-                        depSlot.plainCallSlot.activeEntry =
-                                (enabled && !shouldDeferArmingPlainSlot(depSlot, gen.generationId(), item.state(), Tier.TIER_1_COMPILED))
-                                        ? item.state().plainEntry() : null;
-                        if (depSlot.callSiteLinked) {
-                            MethodHandle depTarget = enabled
-                                    ? buildPlainCallSiteTarget(depSlot, gen.generationId(), item.loaded())
-                                    : boundPlainTrampoline(depSlot.id);
-                            depSlot.callSite.setTarget(depTarget);
-                            if (toSync == null) toSync = new ArrayList<>();
-                            toSync.add(depSlot.callSite);
-                        }
-                        installedBatch.add(item);
+                        toSync.add(mcs);
                     }
                 }
 
@@ -2403,15 +2278,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 if (isAsync) asyncCompilesCompleted.incrementAndGet();
                 listener.onCompileSucceeded(slot.id, gen.generationId(), isAsync, elapsed,
                         loaded.bytecodeSize(), artifact.methodCount());
-
-                if (installedBatch != null && !installedBatch.isEmpty()) {
-                    compiledCount.addAndGet(installedBatch.size());
-                    batchCompiledCallees.addAndGet(installedBatch.size());
-                    for (PendingBatchInstall item : installedBatch) {
-                        listener.onCompileSucceeded(item.fnId(), gen.generationId(), isAsync,
-                                item.elapsedNanos(), item.loaded().bytecodeSize(), item.methodCount());
-                    }
-                }
                 return new InstallResult(newState, false, false);
             }
         } catch (VirtualMachineError vme) {
@@ -2425,144 +2291,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 if (t instanceof Error err) throw err;
             }
             return new InstallResult(null, false, superseded);
-        }
-    }
-
-    private List<PendingBatchInstall> compileClosureCalleesBatch(
-            FunctionSlot rootSlot,
-            CompilationGeneration<L, E> gen,
-            IrPack rawPack,
-            AnalysisManager sharedAnalyses,
-            IrFunction rootOptFn,
-            LoweredFunction rootLowered,
-            long objSnapStamp,
-            long rootCompileToken,
-            boolean verifyIr,
-            long batchStartNanos
-    ) {
-        Deque<ResourceId> queue = new ArrayDeque<>();
-        Set<ResourceId> seen = new LinkedHashSet<>();
-        seen.add(rootSlot.id);
-        collectRemainingPlainCallees(rootOptFn, rootLowered, rawPack, seen, queue);
-        if (queue.isEmpty()) {
-            return null;
-        }
-
-        List<PendingBatchInstall> compiled = null;
-        CallSiteResolver resolver = resolverForGeneration(gen);
-        boolean verifyBytecode = config.verifyBytecodeOnCompile() || HiddenClassLoader.isGlobalVerifyEnabled();
-        long genId = gen.generationId();
-
-        while (!queue.isEmpty()) {
-            if (compiled != null && compiled.size() >= MAX_BATCH_CLOSURE_CALLEES) {
-                break;
-            }
-            if (System.nanoTime() - batchStartNanos >= BATCH_CLOSURE_BUDGET_NANOS) {
-                break;
-            }
-            if (closed || activeGeneration.generationId() != genId
-                    || gen.switchPoint().hasBeenInvalidated()
-                    || rootSlot.activeCompileToken != rootCompileToken) {
-                return null;
-            }
-            ResourceId depId = queue.poll();
-            IrFunction depRaw = rawPack.function(depId);
-            if (depRaw == null || depRaw.kind() != FunctionKind.PLAIN
-                    || depRaw.totalOpCount() > MAX_BATCH_CALLEE_OPS) {
-                continue;
-            }
-            FunctionSlot existingSlot = plainSlots.get(depId);
-            if (existingSlot != null
-                    && (existingSlot.failedGeneration == genId || existingSlot.tier.get() != Tier.TIER_0_FALLBACK)) {
-                continue;
-            }
-
-            long depT0 = System.nanoTime();
-            try {
-                IrPack depRawPack = packHasCompleteDirectNeighborhood(rawPack, depId)
-                        ? rawPack
-                        : gen.provider().loadClosurePack(depId, false, rawPack.objectiveKinds()).orElse(rawPack);
-                Set<String> depAssumed = IrTraversal.collectAssumedDummyObjectives(depRawPack, depId);
-                if (hasObjectiveChangedSince(depAssumed, objSnapStamp)) {
-                    continue;
-                }
-                IrPack depOptPack = verifyIr
-                        ? pipeline.runWithStats(depRawPack, depId, sharedAnalyses, true).pack()
-                        : pipeline.runForFunction(depRawPack, depId, sharedAnalyses);
-                IrFunction depOptFn = depOptPack.function(depId);
-                if (depOptFn == null || depOptFn.kind() != FunctionKind.PLAIN) {
-                    continue;
-                }
-                EffectAnalyzer depEffects = sharedAnalyses.effects(depOptPack);
-                ContextLivenessAnalysis depLiveness = sharedAnalyses.contextLiveness(depOptPack);
-                SelectorAliasAnalysis.SnapshotAnalysis depSnapshots =
-                        SelectorAliasAnalysis.analyzeFunctionSnapshots(depOptFn, depEffects);
-                McfBytecodeCompiler.CompiledArtifact depArtifact = compiler.compileFunction(
-                        depOptFn, depOptPack, lowerer, depEffects, depLiveness, depSnapshots, resolver);
-
-                if (verifyIr && depArtifact.lowered() != null) {
-                    IrVerifier.assertValid(depArtifact.lowered());
-                }
-                if (verifyBytecode) {
-                    HiddenClassLoader.verifyBytecode(depArtifact.bytecode(), abi.levelClass().getClassLoader());
-                }
-                if (closed || activeGeneration.generationId() != genId
-                        || gen.switchPoint().hasBeenInvalidated()
-                        || rootSlot.activeCompileToken != rootCompileToken) {
-                    return null;
-                }
-
-                ConstPool linkedCp = depArtifact.constPool().map(config.constPoolLinker());
-                HiddenClassLoader.LoadedClass depLoaded = HiddenClassLoader.defineHidden(
-                        depArtifact.bytecode(), linkedCp, depArtifact.entryMethodName(), abi.plainMethodType());
-                MethodHandle depErased = depLoaded.entryHandle().asType(ERASED_PLAIN_MT);
-                CompiledSlotState depState = new CompiledSlotState(
-                        genId, objSnapStamp, depLoaded, List.of(), depErased, depAssumed);
-
-                if (compiled == null) {
-                    compiled = new ArrayList<>();
-                }
-                compiled.add(new PendingBatchInstall(
-                        depId, depLoaded, depState,
-                        ClusterPlanner.hasNonInlinedStaticDirectCalls(depArtifact.lowered()),
-                        depArtifact.methodCount(), System.nanoTime() - depT0));
-                collectRemainingPlainCallees(depOptFn, depArtifact.lowered(), rawPack, seen, queue);
-            } catch (VirtualMachineError vme) {
-                throw vme;
-            } catch (Throwable t) {
-                if (isVerifyFailFastError(t)) {
-                    if (t instanceof RuntimeException re) throw re;
-                    if (t instanceof Error err) throw err;
-                }
-                // Speculative batch callee compile failed: skip cleanly without affecting root compilation.
-            }
-        }
-        return compiled;
-    }
-
-    private static void collectRemainingPlainCallees(
-            IrFunction optFn,
-            LoweredFunction lowered,
-            IrPack rawPack,
-            Set<ResourceId> seen,
-            Deque<ResourceId> queue
-    ) {
-        if (lowered != null) {
-            for (BasicBlock block : lowered.blocks()) {
-                for (LoweredInst inst : block.instructions()) {
-                    if (inst instanceof LoweredInst.CallInst ci) {
-                        enqueuePlainCallee(ci.target(), rawPack, seen, queue);
-                    }
-                }
-            }
-            return;
-        }
-        if (optFn != null) {
-            IrTraversal.forEachOp(optFn.body(), op -> {
-                if (op instanceof com.mcfjit.ir.model.IrOp.Call call) {
-                    enqueuePlainCallee(call.target(), rawPack, seen, queue);
-                }
-            });
         }
     }
 
@@ -2624,25 +2352,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             }
         });
         return complete[0];
-    }
-
-    private static void enqueuePlainCallee(
-            Callee target,
-            IrPack rawPack,
-            Set<ResourceId> seen,
-            Deque<ResourceId> queue
-    ) {
-        if (target instanceof Callee.Direct d) {
-            if (seen.add(d.target())) {
-                queue.addLast(d.target());
-            }
-        } else if (target instanceof Callee.Tag t && rawPack.isTagKnown(t.tagId())) {
-            for (ResourceId tid : rawPack.tagTargets(t.tagId())) {
-                if (seen.add(tid)) {
-                    queue.addLast(tid);
-                }
-            }
-        }
     }
 
     private boolean recordCompileFailure(
@@ -2713,7 +2422,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         synchronized (installLock) {
             if (!closed && enabled
                     && activeGeneration.generationId() == gen.generationId()
-                    && !gen.switchPoint().hasBeenInvalidated()
+                    && !gen.isInvalidated()
                     && plainSlots.get(slot.id) == slot
                     && slot.compiledState == expectedState
                     && !hasObjectiveChangedSince(expectedState.assumedDummyObjectives(), expectedState.objSnapStamp())) {
@@ -2796,7 +2505,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             return false;
         }
         CompilationGeneration<L, E> gen = this.activeGeneration;
-        if (gen.switchPoint().hasBeenInvalidated()) {
+        if (gen.isInvalidated()) {
             return false;
         }
         FunctionSlot slot = getOrCreateSlotForGeneration(fnId, false, gen);
@@ -2821,7 +2530,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
 
         synchronized (installLock) {
             if (closed || activeGeneration.generationId() != genId
-                    || submittedGen.switchPoint().hasBeenInvalidated()
+                    || submittedGen.isInvalidated()
                     || plainSlots.get(slot.id) != slot
                     || slot.failedGeneration == genId
                     || slot.clusterRequestedGen == genId
@@ -2852,7 +2561,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             exec.execute(new CompileTask(genId, slot.id, () -> {
                 try {
                     if (closed || activeGeneration.generationId() != genId
-                            || submittedGen.switchPoint().hasBeenInvalidated()
+                            || submittedGen.isInvalidated()
                             || slot.clusterBlockedGen == genId) {
                         asyncCompilesDiscarded.incrementAndGet();
                         listener.onCompileDiscarded(slot.id, genId, "cluster_superseded_before_start");
@@ -2890,7 +2599,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             return null;
         }
         CompilationGeneration<L, E> gen = this.activeGeneration;
-        if (gen.switchPoint().hasBeenInvalidated()) {
+        if (gen.isInvalidated()) {
             return null;
         }
         FunctionSlot slot = getOrCreateSlotForGeneration(fnId, false, gen);
@@ -2900,7 +2609,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         long genId = gen.generationId();
         synchronized (installLock) {
             if (closed || activeGeneration.generationId() != genId
-                    || gen.switchPoint().hasBeenInvalidated()
+                    || gen.isInvalidated()
                     || slot.failedGeneration == genId
                     || slot.clusterBlockedGen == genId
                     || slot.tier.get() == Tier.FAILED_FALLBACK) {
@@ -2930,7 +2639,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         long t0 = System.nanoTime();
         try {
             if (closed || config.strictQuota() || activeGeneration.generationId() != genId
-                    || gen.switchPoint().hasBeenInvalidated()
+                    || gen.isInvalidated()
                     || slot.failedGeneration == genId || slot.clusterBlockedGen == genId) {
                 return null;
             }
@@ -2967,7 +2676,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
 
             ClusterPlanner.ClusterPlan plan = clusterPlanner.plan(slot.id, rawPack, memberId -> {
                 if (closed || activeGeneration.generationId() != genId
-                        || gen.switchPoint().hasBeenInvalidated()) {
+                        || gen.isInvalidated()) {
                     return null;
                 }
                 try {
@@ -3037,7 +2746,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             }
 
             if (closed || activeGeneration.generationId() != genId
-                    || gen.switchPoint().hasBeenInvalidated()
+                    || gen.isInvalidated()
                     || slot.clusterBlockedGen == genId) {
                 if (isAsync) {
                     asyncCompilesDiscarded.incrementAndGet();
@@ -3053,7 +2762,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
 
             synchronized (installLock) {
                 if (closed || activeGeneration.generationId() != genId
-                        || gen.switchPoint().hasBeenInvalidated()
+                        || gen.isInvalidated()
                         || plainSlots.get(slot.id) != slot
                         || slot.failedGeneration == genId
                         || slot.clusterBlockedGen == genId
@@ -3088,12 +2797,13 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 slot.compiledState = clusterState;
                 slot.tier.set(Tier.TIER_2_SPECIALIZED);
                 slot.plainCallSlot.activeEntry = enabled ? clusterState.plainEntry() : null;
-                if (slot.callSiteLinked) {
+                MutableCallSite mcs = slot.callSite;
+                if (mcs != null) {
                     MethodHandle targetHandle = enabled
                             ? buildPlainCallSiteTarget(slot, genId, loaded)
                             : boundPlainTrampoline(slot.id);
-                    slot.callSite.setTarget(targetHandle);
-                    MutableCallSite.syncAll(new MutableCallSite[]{slot.callSite});
+                    mcs.setTarget(targetHandle);
+                    MutableCallSite.syncAll(new MutableCallSite[]{mcs});
                 }
                 installLock.notifyAll();
 
@@ -3143,22 +2853,22 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 return;
             }
             slot.activeCompileToken = compileTokenSeq.incrementAndGet();
-            SwitchPoint sp = activeGeneration.switchPoint();
             CompiledSlotState backup = curState.tier1Backup();
+            MutableCallSite mcs = slot.callSite;
             if (backup != null
                     && backup.generationId() == expectedGenId
-                    && !sp.hasBeenInvalidated()
+                    && !activeGeneration.isInvalidated()
                     && !hasObjectiveChangedSince(backup.assumedDummyObjectives(), backup.objSnapStamp())) {
                 backup.loadedClass().bindFaultToken(new FaultToken(slot, expectedGenId, false));
                 slot.compiledState = backup;
                 slot.tier.set(Tier.TIER_1_COMPILED);
                 slot.plainCallSlot.activeEntry = enabled ? backup.plainEntry() : null;
-                if (slot.callSiteLinked) {
+                if (mcs != null) {
                     MethodHandle tier1Target = enabled
                             ? buildPlainCallSiteTarget(slot, expectedGenId, backup.loadedClass())
                             : boundPlainTrampoline(slot.id);
-                    slot.callSite.setTarget(tier1Target);
-                    MutableCallSite.syncAll(new MutableCallSite[]{slot.callSite});
+                    mcs.setTarget(tier1Target);
+                    MutableCallSite.syncAll(new MutableCallSite[]{mcs});
                 }
             } else {
                 slot.compiledState = null;
@@ -3167,9 +2877,9 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 slot.compilingGeneration = -1L;
                 slot.tier.set(Tier.TIER_0_FALLBACK);
                 slot.invocations.set(0);
-                if (slot.callSiteLinked) {
-                    slot.callSite.setTarget(boundPlainTrampoline(slot.id));
-                    MutableCallSite.syncAll(new MutableCallSite[]{slot.callSite});
+                if (mcs != null) {
+                    mcs.setTarget(boundPlainTrampoline(slot.id));
+                    MutableCallSite.syncAll(new MutableCallSite[]{mcs});
                 }
                 compiledCount.updateAndGet(c -> Math.max(0, c - 1));
             }
@@ -3208,10 +2918,11 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             if (wasCompiled) {
                 compiledCount.updateAndGet(c -> Math.max(0, c - 1));
             }
-            if (slot.callSiteLinked) {
+            MutableCallSite mcs = slot.callSite;
+            if (mcs != null) {
                 MethodHandle tramp = slot.isMacro ? boundMacroTrampoline(slot) : boundPlainTrampoline(slot.id);
-                slot.callSite.setTarget(tramp);
-                MutableCallSite.syncAll(new MutableCallSite[]{slot.callSite});
+                mcs.setTarget(tramp);
+                MutableCallSite.syncAll(new MutableCallSite[]{mcs});
             }
             installLock.notifyAll();
         }
@@ -3241,20 +2952,18 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         long newGenId;
         synchronized (installLock) {
             if (closed) return;
-            SwitchPoint newSp = new SwitchPoint();
             newGenId = generationSeq.incrementAndGet();
             CompilationGeneration<L, E> newGen =
-                    new CompilationGeneration<>(newGenId, newSp, newProvider, newFallbackInvoker);
+                    new CompilationGeneration<>(newGenId, newProvider, newFallbackInvoker);
             oldGenId = activeGeneration.generationId();
-            SwitchPoint oldSp = activeGeneration.switchPoint();
-            // Invalidate oldSp BEFORE resetting slots, and publish newGen AFTER resetSlotsUnderLock,
+            // Invalidate old generation BEFORE resetting slots, and publish newGen AFTER resetSlotsUnderLock,
             // so concurrent readers NEVER see newGen paired with a retired CompiledSlotState.
-            SwitchPoint.invalidateAll(new SwitchPoint[]{oldSp});
+            activeGeneration.invalidate();
             reloadCount.incrementAndGet();
             compiledCount.set(0);
             compileFailures.set(0);
 
-            resetSlotsUnderLock(newProvider, newSp, true);
+            resetSlotsUnderLock(newProvider, true);
             objectiveChangeStamp.clear();
             this.activeGeneration = newGen;
             drainStaleQueuedTasks(newGenId, "reload");
@@ -3293,7 +3002,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             genId = activeGeneration.generationId();
             long changeStamp = objectiveChangeSeq.incrementAndGet();
             objectiveChangeStamp.put(objectiveName, changeStamp);
-            SwitchPoint sp = activeGeneration.switchPoint();
 
             for (FunctionSlot slot : plainSlots.values()) {
                 CompiledSlotState cs = slot.compiledState;
@@ -3308,10 +3016,11 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                     slot.clusterBlockedGen = -1L;
                     slot.tier.set(Tier.TIER_0_FALLBACK);
                     slot.invocations.set(0);
-                    if (slot.callSiteLinked) {
-                        slot.callSite.setTarget(boundPlainTrampoline(slot.id));
+                    MutableCallSite mcs = slot.callSite;
+                    if (mcs != null) {
+                        mcs.setTarget(boundPlainTrampoline(slot.id));
                         if (toSync == null) toSync = new ArrayList<>();
-                        toSync.add(slot.callSite);
+                        toSync.add(mcs);
                     }
                     invalidated++;
                 }
@@ -3424,26 +3133,24 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             if (closed) return;
             CompilationGeneration<L, E> oldGen = this.activeGeneration;
             oldGenId = oldGen.generationId();
-            SwitchPoint oldSp = oldGen.switchPoint();
-            SwitchPoint newSp = new SwitchPoint();
             newGenId = generationSeq.incrementAndGet();
-            SwitchPoint.invalidateAll(new SwitchPoint[]{oldSp});
+            oldGen.invalidate();
             int prevCompiled = compiledCount.getAndSet(0);
 
-            int invalidatedCompiledSlots = resetSlotsUnderLock(oldGen.provider(), newSp, false);
+            int invalidatedCompiledSlots = resetSlotsUnderLock(oldGen.provider(), false);
             if (prevCompiled > 0 || invalidatedCompiledSlots > 0) {
                 assumptionInvalidationCount.incrementAndGet();
             }
             objectiveChangeStamp.clear();
             this.activeGeneration = new CompilationGeneration<>(
-                    newGenId, newSp, oldGen.provider(), oldGen.fallbackInvoker());
+                    newGenId, oldGen.provider(), oldGen.fallbackInvoker());
             drainStaleQueuedTasks(newGenId, "assumption:" + effectiveReason);
             installLock.notifyAll();
         }
         listener.onAssumptionInvalidated(oldGenId, newGenId, effectiveReason);
     }
 
-    private int resetSlotsUnderLock(LazyFunctionProvider provider, SwitchPoint newSp, boolean pruneMissing) {
+    private int resetSlotsUnderLock(LazyFunctionProvider provider, boolean pruneMissing) {
         List<MutableCallSite> toSync = new ArrayList<>();
         int invalidatedCompiled = 0;
 
@@ -3464,9 +3171,10 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             slot.clusterBlockedGen = -1L;
             slot.tier.set(Tier.TIER_0_FALLBACK);
             slot.invocations.set(0);
-            if (slot.callSiteLinked) {
-                slot.callSite.setTarget(boundPlainTrampoline(slot.id));
-                toSync.add(slot.callSite);
+            MutableCallSite mcs = slot.callSite;
+            if (mcs != null) {
+                mcs.setTarget(boundPlainTrampoline(slot.id));
+                toSync.add(mcs);
             }
             if (pruneMissing && !provider.functionExists(slot.id)) {
                 plainIt.remove();
@@ -3619,18 +3327,17 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             }
         }
         synchronized (installLock) {
-            SwitchPoint oldSp = activeGeneration.switchPoint();
-            SwitchPoint closedSp = new SwitchPoint();
-            SwitchPoint.invalidateAll(new SwitchPoint[]{oldSp, closedSp});
+            activeGeneration.invalidate();
             List<MutableCallSite> toSync = new ArrayList<>(macroSlots.size() + tagCallSites.size());
             for (FunctionSlot slot : plainSlots.values()) {
                 slot.activeCompileToken = compileTokenSeq.incrementAndGet();
                 slot.compiledState = null;
                 slot.plainCallSlot.activeEntry = null;
                 slot.tier.set(Tier.TIER_0_FALLBACK);
-                if (slot.callSiteLinked) {
-                    slot.callSite.setTarget(boundPlainTrampoline(slot.id));
-                    toSync.add(slot.callSite);
+                MutableCallSite mcs = slot.callSite;
+                if (mcs != null) {
+                    mcs.setTarget(boundPlainTrampoline(slot.id));
+                    toSync.add(mcs);
                 }
             }
             for (FunctionSlot slot : macroSlots.values()) {
@@ -3654,11 +3361,12 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             tagDispatchCaches.clear();
             objectiveChangeStamp.clear();
             // Release all strong references to LazyFunctionProvider & Tier0FallbackInvoker (MinecraftServer)!
-            this.activeGeneration = new CompilationGeneration<>(
+            CompilationGeneration<L, E> closedGen = new CompilationGeneration<>(
                     generationSeq.incrementAndGet(),
-                    closedSp,
                     CLOSED_PROVIDER,
                     (Tier0FallbackInvoker<L, E>) CLOSED_FALLBACK);
+            closedGen.invalidate();
+            this.activeGeneration = closedGen;
             installLock.notifyAll();
         }
         drainStatePool();
@@ -3678,7 +3386,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         // Lock-free fast path for already-compiled plain slots in their brief profile-sampling window
         // (before arming slot.plainCallSlot.activeEntry for 100% monomorphic direct INVOKEINTERFACE).
         CompilationGeneration<L, E> gen = this.activeGeneration;
-        if (enabled && !closed && !gen.switchPoint().hasBeenInvalidated()) {
+        if (enabled && !closed && !gen.isInvalidated()) {
             CompiledSlotState cs = slot.compiledState;
             Tier cur = slot.tier.get();
             if (cs != null
@@ -3712,7 +3420,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                         x, y, z, yaw, pitch, ctxFlags, null);
                 return;
             }
-            if (gen.switchPoint().hasBeenInvalidated()) {
+            if (gen.isInvalidated()) {
                 synchronized (installLock) {
                     // Wait for in-flight reload/deopt transition to complete.
                 }
@@ -3731,7 +3439,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             boolean staleObserved = false;
             synchronized (installLock) {
                 if (this.activeGeneration.generationId() != gen.generationId()
-                        || gen.switchPoint().hasBeenInvalidated()) {
+                        || gen.isInvalidated()) {
                     continue;
                 }
                 Tier cur = slot.tier.get();
@@ -3768,7 +3476,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 }
             }
             if (this.activeGeneration.generationId() != gen.generationId()
-                    || gen.switchPoint().hasBeenInvalidated()) {
+                    || gen.isInvalidated()) {
                 continue;
             }
             gen.fallbackInvoker().invoke(fnId, false, state, (L) levelObj, (E) execObj,
@@ -3793,7 +3501,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     ) throws Throwable {
         // Ultra-compact C2-inlinable fast path for hot Tier-4 macro-to-macro recursion (zero loop overhead!).
         CompilationGeneration<L, E> gen = this.activeGeneration;
-        if (enabled && !closed && macroArgs != null && !gen.switchPoint().hasBeenInvalidated()) {
+        if (enabled && !closed && macroArgs != null && !gen.isInvalidated()) {
             MacroCallInterceptor<L, E> ic = this.macroCallInterceptor;
             if (ic != null) {
                 MacroInterceptorSlotState ms = slot.macroInterceptorState;
@@ -3838,7 +3546,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                         x, y, z, yaw, pitch, ctxFlags, macroArgs);
                 return;
             }
-            if (gen.switchPoint().hasBeenInvalidated()) {
+            if (gen.isInvalidated()) {
                 synchronized (installLock) {
                     // Wait for in-flight reload/deopt transition to complete.
                 }
@@ -3900,7 +3608,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             boolean staleObserved = false;
             synchronized (installLock) {
                 if (this.activeGeneration.generationId() != gen.generationId()
-                        || gen.switchPoint().hasBeenInvalidated()) {
+                        || gen.isInvalidated()) {
                     continue;
                 }
                 Tier cur = activeSlot.tier.get();
@@ -3941,7 +3649,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 }
             }
             if (this.activeGeneration.generationId() != gen.generationId()
-                    || gen.switchPoint().hasBeenInvalidated()) {
+                    || gen.isInvalidated()) {
                 continue;
             }
             gen.fallbackInvoker().invoke(fnId, true, state, (L) levelObj, (E) execObj,
@@ -4124,7 +3832,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 if (cs != null
                         && (cur == Tier.TIER_1_COMPILED || cur == Tier.TIER_2_SPECIALIZED)
                         && cs.generationId() == curGen.generationId()
-                        && !curGen.switchPoint().hasBeenInvalidated()
+                        && !curGen.isInvalidated()
                         && !hasObjectiveChangedSince(cs)) {
                     if (cur == Tier.TIER_1_COMPILED) {
                         maybeScheduleTier2Cluster(targetSlot, curGen, cs, state);

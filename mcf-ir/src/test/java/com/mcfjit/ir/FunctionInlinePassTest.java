@@ -678,13 +678,12 @@ class FunctionInlinePassTest {
                 "Caller >= 512 ops MUST NOT bloat via inlining");
     }
 
-    // ---- Test 12: Backwards-compatible 10-arg IrPassPipeline.Options constructor ----
+    // ---- Test 12: IrPassPipeline.Options presets & pass ordering ----
 
     @Test
-    void backwardsCompatibleTenArgOptionsConstructorWorks() {
-        IrPassPipeline.Options legacy10 = new IrPassPipeline.Options(
-                true, true, true, true, true, true, true, true, true, true);
-        assertFalse(legacy10.functionInline(), "Legacy 10-arg Options constructor defaults functionInline = false");
+    void pipelineOptionsPresetsAndPassOrderingWork() {
+        IrPassPipeline.Options noInline = IrPassPipeline.Options.allEnabled().withFunctionInline(false);
+        assertFalse(noInline.functionInline());
         assertTrue(IrPassPipeline.Options.allEnabled().functionInline());
         assertTrue(IrPassPipeline.Options.structuralOnly().functionInline());
         assertFalse(IrPassPipeline.Options.none().functionInline());

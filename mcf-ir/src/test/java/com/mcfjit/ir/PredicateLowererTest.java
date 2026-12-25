@@ -5,7 +5,10 @@ import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.ir.pass.ConditionCostReorderPass;
 import com.mcfjit.ir.pass.IrPassPipeline;
-import com.mcfjit.ir.pass.LicmPass;
+import com.mcfjit.ir.analysis.EffectAnalyzer;
+import com.mcfjit.ir.lower.LoweredFunction;
+import com.mcfjit.ir.lower.SemanticToCfgLowerer;
+import com.mcfjit.ir.lower.opt.CfgLicmPass;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -251,24 +254,19 @@ class PredicateLowererTest {
         assertTrue(OpRegistry.PRED_DAY_TIME.isPure());
         assertTrue(OpRegistry.PRED_WEATHER_RAINING.isPure());
 
-        // 1. Run LicmPass on pure world checks inside ForEachEntity: BOTH PRED_DAY_TIME and PRED_WEATHER_RAINING must hoist!
-        LicmPass licm = new LicmPass();
-        IrPack afterLicm = licm.run(pack);
-        IrFunction pureFn = afterLicm.function(ResourceId.parse("demo:loop_pure_world"));
-        List<IrOp> topOpsPure = pureFn.body().ops();
-        assertTrue(topOpsPure.size() >= 3, "Expected preheader WriteState locals hoisted before ForEachEntity: " + topOpsPure);
-        assertInstanceOf(IrOp.ForEachEntity.class, topOpsPure.get(topOpsPure.size() - 1));
-        boolean hoistedDayTime = topOpsPure.subList(0, topOpsPure.size() - 1).stream()
-                .anyMatch(op -> op instanceof IrOp.WriteState ws && containsQuery(ws.value(), OpRegistry.PRED_DAY_TIME));
-        boolean hoistedRain = topOpsPure.subList(0, topOpsPure.size() - 1).stream()
-                .anyMatch(op -> op instanceof IrOp.WriteState ws && containsQuery(ws.value(), OpRegistry.PRED_WEATHER_RAINING));
-        assertTrue(hoistedDayTime, "LicmPass MUST hoist pure PRED_DAY_TIME out of ForEachEntity loop!");
-        assertTrue(hoistedRain, "LicmPass MUST hoist pure PRED_WEATHER_RAINING out of ForEachEntity loop!");
+        // 1. Run Layer-2 CfgLicmPass on pure world checks inside ForEachEntity: BOTH PRED_DAY_TIME and PRED_WEATHER_RAINING must hoist!
+        EffectAnalyzer ea = new EffectAnalyzer(pack);
+        LoweredFunction pureLow = new SemanticToCfgLowerer(false, false, false).lower(
+                pack.function(ResourceId.parse("demo:loop_pure_world")), pack);
+        CfgLicmPass.LicmResult pureLicm = CfgLicmPass.run(pureLow, pack, ea);
+        assertTrue(pureLicm.hoistedCount() >= 2,
+                "CfgLicmPass MUST hoist pure PRED_DAY_TIME and PRED_WEATHER_RAINING out of ForEachEntity loop! Got: " + pureLicm.hoistedCount());
 
         // 2. IMPURE_RNG must NEVER be hoisted out of ForEachEntity loop!
-        IrFunction rngFn = afterLicm.function(ResourceId.parse("demo:loop_impure_rng"));
-        assertEquals(1, rngFn.body().ops().size(), "LicmPass MUST NOT hoist IMPURE_RNG out of loop!");
-        assertInstanceOf(IrOp.ForEachEntity.class, rngFn.body().ops().get(0));
+        LoweredFunction rngLow = new SemanticToCfgLowerer(false, false, false).lower(
+                pack.function(ResourceId.parse("demo:loop_impure_rng")), pack);
+        CfgLicmPass.LicmResult rngLicm = CfgLicmPass.run(rngLow, pack, ea);
+        assertEquals(0, rngLicm.hoistedCount(), "CfgLicmPass MUST NOT hoist IMPURE_RNG out of loop!");
 
         // 3. ConditionCostReorderPass must NEVER reorder an IMPURE_RNG guard past a cheaper score check!
         IrPack afterReorder = new ConditionCostReorderPass().run(pack);

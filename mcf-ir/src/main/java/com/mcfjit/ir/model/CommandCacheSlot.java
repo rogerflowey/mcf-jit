@@ -3,16 +3,11 @@ package com.mcfjit.ir.model;
 import java.util.Objects;
 
 /**
- * Immutable callsite command carrier with an inline epoch-validated runtime cache slot
- * for zero-allocation, zero-trim, lock-free Brigadier leaf command dispatch.
+ * Immutable callsite command carrier for zero-trim Brigadier leaf command dispatch.
  */
 public final class CommandCacheSlot {
     private final String rawCommand;
     private final String trimmedCommand;
-
-    /** Epoch-validated runtime parsed/compiled command entry (excluded from equals/hashCode). */
-    public transient volatile Object runtimeCache;
-    public transient volatile long runtimeCacheEpoch;
 
     public CommandCacheSlot(String rawCommand) {
         this.rawCommand = Objects.requireNonNull(rawCommand, "rawCommand");

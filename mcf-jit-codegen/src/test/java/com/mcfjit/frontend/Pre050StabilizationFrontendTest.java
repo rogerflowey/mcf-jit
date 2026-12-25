@@ -25,8 +25,10 @@ import com.mcfjit.frontend.packrat.core.IncrementalParseState;
 import com.mcfjit.frontend.packrat.core.TrackedInput;
 import com.mcfjit.frontend.packrat.core.TrackingStringReader;
 import com.mcfjit.jit.macro.FusedMacroGuardCompiler;
-import com.mcfjit.jit.macro.FusedMacroGuardCompiler.CompiledGuardArtifact;
 import com.mcfjit.jit.macro.FusedMacroGuardCompiler.LineSpec;
+import com.mcfjit.jit.macro.FusedMacroTestCompiler;
+import com.mcfjit.jit.macro.FusedMacroTestCompiler.CompiledGuardArtifact;
+import com.mcfjit.frontend.packrat.grammar.StandaloneSnbtHostOps;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroRuntimeHelper;
 import com.mcfjit.jit.macro.IrPhase2Compiler;
 import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
@@ -148,7 +150,7 @@ final class Pre050StabilizationFrontendTest {
     }
 
     private static IrPhase2Compiler capturingCompiler() {
-        return irFn -> CAPTURE_PHASE2_MH.bindTo(irFn);
+        return com.mcfjit.jit.macro.FusedMacroTestCompiler.phase2Stub(irFn -> CAPTURE_PHASE2_MH.bindTo(irFn));
     }
 
     private enum SampleAxis { X, Y, Z }
@@ -247,7 +249,7 @@ final class Pre050StabilizationFrontendTest {
                 // fallbackLine.instantiateWithOptionalTrace(...) and async fallbackLine.releaseScope(source).
                 for (int round = 0; round < 20; round++) {
                     CountDownLatch compileStarted = new CountDownLatch(1);
-                    IrPhase2Compiler slowCompiler = irFn -> {
+                    IrPhase2Compiler slowCompiler = com.mcfjit.jit.macro.FusedMacroTestCompiler.phase2Stub(irFn -> {
                         compileStarted.countDown();
                         try {
                             Thread.sleep(2);
@@ -255,7 +257,7 @@ final class Pre050StabilizationFrontendTest {
                             Thread.currentThread().interrupt();
                         }
                         return CAPTURE_PHASE2_MH.bindTo(irFn);
-                    };
+                    });
                     Tier4FusedMacroLine<TestSource> line = new Tier4FusedMacroLine<>(
                             engine,
                             StringTemplateParser.parse("scoreboard players set @s obj $(v)"),
@@ -322,7 +324,7 @@ final class Pre050StabilizationFrontendTest {
         ExtractedSpine<TestSource> afterSpaceEx = TestPackratArgumentBindings.extractSampleSpine(
                 fxEngine, "execute $(e)run say hi", Map.of("e", ""), source, 0);
         assertNotNull(afterSpaceEx);
-        CompiledGuardArtifact<TestSource> afterSpaceGuard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> afterSpaceGuard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.identity(afterSpaceEx.template(), afterSpaceEx.guardPlan()),
                 fx.unpacker, fxEngine.maxRedirectDepth());
         IncrementalParseState<CommandTrackedInput<TestSource>> st = IncrementalParseState.createReusable();
@@ -337,7 +339,7 @@ final class Pre050StabilizationFrontendTest {
         ExtractedSpine<TestSource> beforeSpaceEx = TestPackratArgumentBindings.extractSampleSpine(
                 fxEngine, "execute$(e) run say hi", Map.of("e", ""), source, 0);
         assertNotNull(beforeSpaceEx);
-        CompiledGuardArtifact<TestSource> beforeSpaceGuard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> beforeSpaceGuard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.identity(beforeSpaceEx.template(), beforeSpaceEx.guardPlan()),
                 fx.unpacker, fxEngine.maxRedirectDepth());
         assertTrue(beforeSpaceGuard.guard().validateAndExtract(source, null, new Object[]{""}, emptyHoles, st));
@@ -349,7 +351,7 @@ final class Pre050StabilizationFrontendTest {
         ExtractedSpine<TestSource> safeArgEx = TestPackratArgumentBindings.extractSampleSpine(
                 customEngine, "cmd $(a) bar", Map.of("a", "\"hello\""), source, 0);
         assertNotNull(safeArgEx);
-        CompiledGuardArtifact<TestSource> safeArgGuard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> safeArgGuard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.identity(safeArgEx.template(), safeArgEx.guardPlan()),
                 fx.unpacker, customEngine.maxRedirectDepth());
         Object[] aHoles = new Object[safeArgEx.guardPlan().holes().size()];
@@ -363,7 +365,7 @@ final class Pre050StabilizationFrontendTest {
         ExtractedSpine<TestSource> sayEx = TestPackratArgumentBindings.extractSampleSpine(
                 customEngine, "say $(msg)", Map.of("msg", "hi"), source, 0);
         assertNotNull(sayEx);
-        CompiledGuardArtifact<TestSource> sayGuard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> sayGuard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.identity(sayEx.template(), sayEx.guardPlan()),
                 fx.unpacker, customEngine.maxRedirectDepth());
         Object[] msgHoles = new Object[1];
@@ -377,8 +379,8 @@ final class Pre050StabilizationFrontendTest {
 
     @Test
     void a_p0_3_emptyQuotedNbtPathKeysRejectedWhileSnbtEmptyStringsStayValid() {
-        Grammar<TrackedInput, NbtPathPackratGrammar.ParsedNbtPath> pathG = NbtPathPackratGrammar.createGrammar();
-        Grammar<TrackedInput, NbtValue> snbtG = SnbtPackratGrammar.createValueGrammar();
+        Grammar<TrackedInput, NbtPathPackratGrammar.ParsedNbtPath> pathG = StandaloneSnbtHostOps.createNbtPathGrammar();
+        Grammar<TrackedInput, NbtValue> snbtG = StandaloneSnbtHostOps.createValueGrammar();
 
         // NBT path object node keys MUST reject empty quoted strings
         for (String badPath : List.of("\"\"", "''", "a.\"\"", "a.''", "a.\"\".b", "\"\".a")) {
@@ -528,7 +530,7 @@ final class Pre050StabilizationFrontendTest {
         assertTrue(holes.get(1).intCoords(), "Absolute Y axis MUST enforce intCoords");
         assertFalse(holes.get(2).intCoords(), "Relative Z axis must NOT enforce intCoords");
 
-        CompiledGuardArtifact<TestSource> guard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> guard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.identity(ex.template(), ex.guardPlan()), intUnpacker, engine.maxRedirectDepth());
         Object[] out = new Object[3];
         IncrementalParseState<CommandTrackedInput<TestSource>> st = IncrementalParseState.createReusable();
@@ -720,7 +722,7 @@ final class Pre050StabilizationFrontendTest {
         ParameterizedChainBlueprint<TestSource> bp = ParameterizedChainBlueprint.tryCreate(modSpine.stages());
         assertNotNull(bp);
 
-        CompiledGuardArtifact<TestSource> modGuard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> modGuard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.identity(modSpine.template(), modSpine.guardPlan()), bpUnpacker, modEngine.maxRedirectDepth());
         IncrementalParseState<CommandTrackedInput<TestSource>> st = IncrementalParseState.createReusable();
         Object[] holes1 = new Object[modSpine.guardPlan().holes().size()];
@@ -753,7 +755,7 @@ final class Pre050StabilizationFrontendTest {
 
     @Test
     void p1_a4_nbtPathTrailingDotNonSpaceWhitespaceAndIsolatedSpanBoundaryChecks() {
-        Grammar<TrackedInput, NbtPathPackratGrammar.ParsedNbtPath> pathG = NbtPathPackratGrammar.createGrammar();
+        Grammar<TrackedInput, NbtPathPackratGrammar.ParsedNbtPath> pathG = StandaloneSnbtHostOps.createNbtPathGrammar();
 
         // Trailing dot at EOF
         var trailing = parseOnce(pathG, "a.");
@@ -774,7 +776,7 @@ final class Pre050StabilizationFrontendTest {
 
         // Trailing dot stops cleanly before ' ' delimiter in command context (non-EOF pathRule)
         var cmdDict = new com.mcfjit.frontend.packrat.core.Dictionary<TrackedInput>();
-        var cmdRules = NbtPathPackratGrammar.install(cmdDict);
+        var cmdRules = StandaloneSnbtHostOps.installNbtPath(cmdDict);
         var cmdPathG = new Grammar<>(cmdDict, cmdRules.pathRule());
         var cmdTrailState = new IncrementalParseState<TrackedInput>(new TrackingStringReader("a. next"), false);
         var cmdTrailRes = cmdPathG.parse(cmdTrailState);
@@ -831,7 +833,6 @@ final class Pre050StabilizationFrontendTest {
         assertTrue(skyCheck.fullyNative());
         assertTrue(exprContainsOp(skyCheck.expr(), OpRegistry.PRED_CAN_SEE_SKY));
         assertFalse(exprContainsOp(skyCheck.expr(), OpRegistry.POS_LOADED_IN_BOUNDS));
-        assertFalse(exprContainsOp(skyCheck.expr(), OpRegistry.LEVEL_CHUNK_LOADED));
 
         // (c) ScoreboardValue with scale == 1.0 (or omitted) MUST still emit PRED_ROUND_SCALED for float rounding parity!
         var scoreDefaultScale = JsonPredicateLowerer.DEFAULT.lower(JsonParser.parseString("""
@@ -1046,7 +1047,7 @@ final class Pre050StabilizationFrontendTest {
                 StringTemplateParser.parse("scoreboard players set @s obj $(v)"),
                 List.of("v"),
                 LiftOptions.DEFAULT,
-                irFn -> null
+                FusedMacroTestCompiler.phase2Stub(irFn -> null)
         );
         for (int i = 0; i < 4; i++) {
             nullLine.evaluateAndLearnFallback(source, new Object[]{String.valueOf(i)}, Map.of("v", String.valueOf(i)));
@@ -1061,10 +1062,10 @@ final class Pre050StabilizationFrontendTest {
                 StringTemplateParser.parse("scoreboard players set @s obj $(v)"),
                 List.of("v"),
                 LiftOptions.DEFAULT,
-                irFn -> {
+                FusedMacroTestCompiler.phase2Stub(irFn -> {
                     genAlive.set(false); // simulate /reload completing while compile was in flight!
                     return CAPTURE_PHASE2_MH.bindTo(irFn);
-                },
+                }),
                 Runnable::run,
                 genAlive::get
         );
@@ -1080,7 +1081,7 @@ final class Pre050StabilizationFrontendTest {
                 StringTemplateParser.parse("scoreboard players set @s obj $(v)"),
                 List.of("v"),
                 LiftOptions.DEFAULT,
-                irFn -> { throw new RuntimeException("boom"); },
+                FusedMacroTestCompiler.phase2Stub(irFn -> { throw new RuntimeException("boom"); }),
                 Runnable::run,
                 () -> true
         );
@@ -1095,7 +1096,7 @@ final class Pre050StabilizationFrontendTest {
                 StringTemplateParser.parse("scoreboard players set @s obj $(v)"),
                 List.of("v"),
                 LiftOptions.DEFAULT,
-                irFn -> { throw new RuntimeException("sync-boom"); }
+                FusedMacroTestCompiler.phase2Stub(irFn -> { throw new RuntimeException("sync-boom"); })
         );
         syncThrowingLine.evaluateAndLearnFallback(source, new Object[]{"1"}, Map.of("v", "1"));
         assertThrows(RuntimeException.class, () ->

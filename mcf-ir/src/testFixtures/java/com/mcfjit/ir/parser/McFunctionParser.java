@@ -242,7 +242,7 @@ public final class McFunctionParser {
     static List<String> parseOverlayDirectories(String packMcmetaJson) {
         List<String> dirs = new ArrayList<>();
         try {
-            Object parsed = MiniJson.parse(packMcmetaJson);
+            Object parsed = JsonSnbtCodec.parseJsonOrSnbt(packMcmetaJson);
             if (!(parsed instanceof Map<?, ?> root)) return dirs;
             Object overlaysObj = root.get("overlays");
             if (!(overlaysObj instanceof Map<?, ?> overlays)) return dirs;
@@ -303,7 +303,7 @@ public final class McFunctionParser {
 
         @SuppressWarnings("unchecked")
         public PackSourceBuilder functionTagJson(ResourceId tagId, String json) {
-            Object parsed = MiniJson.parse(json);
+            Object parsed = JsonSnbtCodec.parseJsonOrSnbt(json);
             if (parsed instanceof Map<?, ?> map) {
                 Object values = map.get("values");
                 if (values instanceof List<?> list) {
@@ -335,7 +335,7 @@ public final class McFunctionParser {
             // === PREDICATE IR V2 ===
             predicateJsons.put(predId, json);
             try {
-                Object parsed = MiniJson.parse(json);
+                Object parsed = JsonSnbtCodec.parseJsonOrSnbt(json);
                 predicates.put(predId, liftPredicateJson(predId, parsed));
             } catch (RuntimeException ignored) {
                 predicates.put(predId, new PredExpr.OpaquePredicate(predId, -1));

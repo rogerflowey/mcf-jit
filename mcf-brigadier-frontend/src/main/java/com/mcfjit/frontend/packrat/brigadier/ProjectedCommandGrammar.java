@@ -3,7 +3,6 @@ package com.mcfjit.frontend.packrat.brigadier;
 import com.mcfjit.frontend.packrat.core.Dictionary;
 import com.mcfjit.frontend.packrat.core.Grammar;
 import com.mcfjit.frontend.packrat.core.IncrementalParseState;
-import com.mcfjit.frontend.packrat.core.IncrementalSession;
 import com.mcfjit.frontend.packrat.core.NamedRule;
 import com.mcfjit.frontend.packrat.core.ParseResult;
 import com.mojang.brigadier.context.ContextChain;
@@ -65,14 +64,6 @@ public final class ProjectedCommandGrammar<S> {
 
     public int projectedNodeCount() {
         return nodeRules.size();
-    }
-
-    public IncrementalSession<CommandTrackedInput<S>, ParsedChainResult<S>> newSession() {
-        return new IncrementalSession<>(grammar, false);
-    }
-
-    public IncrementalSession<CommandTrackedInput<S>, ParsedChainResult<S>> newSession(boolean enableTracing) {
-        return new IncrementalSession<>(grammar, enableTracing);
     }
 
     /** Executes a one-shot Packrat parse of {@code command} with {@code source}. */

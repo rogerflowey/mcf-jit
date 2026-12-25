@@ -188,9 +188,9 @@ class CodexP1CodegenRegressionTest {
 
     @Test
     void aP1_08_selectedScoreHolderReadsNearestPlayerNotExecutorAndEnforcesSingleHolder() throws Throwable {
-        // 1. Contract verification for HAS_SELECTED_SCORE / GET_SELECTED_SCORE
-        assertEquals(BridgeDomain.SCORE, RuntimeBridgeContract.HAS_SELECTED_SCORE.domain());
-        assertEquals(BridgeDomain.SCORE, RuntimeBridgeContract.GET_SELECTED_SCORE.domain());
+        // 1. Contract verification for HAS_SELECTED_SCORE_SLOT / GET_SELECTED_SCORE_SLOT
+        assertEquals(BridgeDomain.SCORE, RuntimeBridgeContract.HAS_SELECTED_SCORE_SLOT.domain());
+        assertEquals(BridgeDomain.SCORE, RuntimeBridgeContract.GET_SELECTED_SCORE_SLOT.domain());
         assertDoesNotThrow(() -> MockRuntimeOps.abiSpec().verifyImplementation(MockRuntimeOps.class));
 
         IrPack pack = new McFunctionParser.PackSourceBuilder()

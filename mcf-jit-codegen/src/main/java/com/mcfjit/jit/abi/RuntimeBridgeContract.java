@@ -68,20 +68,6 @@ public final class RuntimeBridgeContract {
 
     // ---- 1. SCORE Domain ----
 
-    public static final MethodSpec HAS_NAMED_SCORE = register(BridgeDomain.SCORE, "hasNamedScore",
-            abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;)Z");
-    public static final MethodSpec GET_NAMED_SCORE = register(BridgeDomain.SCORE, "getNamedScore",
-            abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;)I");
-    public static final MethodSpec GET_NAMED_SCORE_PACKED = register(BridgeDomain.SCORE, "getNamedScorePacked",
-            abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;)J");
-    public static final MethodSpec SET_NAMED_SCORE = register(BridgeDomain.SCORE, "setNamedScore",
-            abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;I)V");
-    public static final MethodSpec SET_NAMED_SCORE_CHECKED = register(BridgeDomain.SCORE, "setNamedScoreChecked",
-            abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;I)Z");
-    public static final MethodSpec ENSURE_NAMED_SCORE_PRESENT = register(BridgeDomain.SCORE, "ensureNamedScorePresent",
-            abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;)V");
-    public static final MethodSpec RESET_NAMED_SCORE = register(BridgeDomain.SCORE, "resetNamedScore",
-            abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;)I");
     public static final MethodSpec ENABLE_NAMED_TRIGGER = register(BridgeDomain.SCORE, "enableNamedTrigger",
             abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;)I");
 
@@ -100,27 +86,6 @@ public final class RuntimeBridgeContract {
             abi -> "(" + abi.levelDesc() + "Ljava/lang/Object;)V");
     public static final MethodSpec RESET_NAMED_SCORE_SLOT = register(BridgeDomain.SCORE, "resetNamedScoreSlot",
             abi -> "(" + abi.levelDesc() + "Ljava/lang/Object;)I");
-
-    public static final MethodSpec HAS_ENTITY_SCORE = register(BridgeDomain.SCORE, "hasEntityScore",
-            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/String;)Z");
-    public static final MethodSpec GET_ENTITY_SCORE = register(BridgeDomain.SCORE, "getEntityScore",
-            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/String;)I");
-    public static final MethodSpec SET_ENTITY_SCORE = register(BridgeDomain.SCORE, "setEntityScore",
-            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/String;I)V");
-    public static final MethodSpec SET_ENTITY_SCORE_CHECKED = register(BridgeDomain.SCORE, "setEntityScoreChecked",
-            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/String;I)Z");
-    public static final MethodSpec ENSURE_ENTITY_SCORE_PRESENT = register(BridgeDomain.SCORE, "ensureEntityScorePresent",
-            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/String;)V");
-    public static final MethodSpec RESET_ENTITY_SCORE = register(BridgeDomain.SCORE, "resetEntityScore",
-            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/String;)I");
-    public static final MethodSpec ENABLE_ENTITY_TRIGGER = register(BridgeDomain.SCORE, "enableEntityTrigger",
-            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/String;)I");
-    public static final MethodSpec HAS_SELECTED_SCORE = register(BridgeDomain.SCORE, "hasSelectedScore",
-            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/String;)Z");
-    public static final MethodSpec GET_SELECTED_SCORE = register(BridgeDomain.SCORE, "getSelectedScore",
-            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/String;)I");
-    public static final MethodSpec IS_OBJECTIVE_WRITABLE = register(BridgeDomain.SCORE, "isObjectiveWritable",
-            abi -> "(" + abi.levelDesc() + "Ljava/lang/String;)Z");
 
     // Direct-linked static ObjectiveRef slot overloads (bypass ScoreSlotTable objective hash on hot path)
     public static final MethodSpec HAS_ENTITY_SCORE_SLOT = register(BridgeDomain.SCORE, "hasEntityScoreSlot",
@@ -304,21 +269,6 @@ public final class RuntimeBridgeContract {
             abi -> "(" + abi.execStateDesc() + "Ljava/lang/Object;" + abi.levelDesc() + abi.entityDesc()
                     + "DDDFFI[Ljava/lang/Object;)V");
 
-    /**
-     * ADR-2 pre-parsed Vanilla {@code UnboundEntryAction} / {@code ContextChain} execution hook:
-     * {@code (JitExecState state, Level level, Object actionObj, boolean invalidatesBlockCache) -> void}.
-     */
-    public static final MethodSpec INVOKE_VANILLA_ACTION = register(BridgeDomain.COMMAND, "invokeVanillaAction",
-            abi -> "(" + abi.execStateDesc() + abi.levelDesc() + "Ljava/lang/Object;Z)V");
-
-    /**
-     * ADR-2 pre-parsed parameterized Packrat {@code ParameterizedChainBlueprint} execution hook:
-     * {@code (JitExecState state, Level level, Object templateObj, boolean invalidatesBlockCache, Object[] macroArgs, Object fnParamNames) -> void}.
-     */
-    public static final MethodSpec INVOKE_TEMPLATE_ACTION = register(BridgeDomain.COMMAND, "invokeTemplateAction",
-            abi -> "(" + abi.execStateDesc() + abi.levelDesc()
-                    + "Ljava/lang/Object;Z[Ljava/lang/Object;Ljava/lang/Object;)V");
-
     // ---- 6. PREDICATE Domain ----
 
     public static final MethodSpec EVAL_PREDICATE_BY_ID_SLOT = register(BridgeDomain.PREDICATE, "evalPredicateById",
@@ -361,7 +311,6 @@ public final class RuntimeBridgeContract {
         m.put("query.score_matches_dyn", BridgeDomain.SCORE);
         m.put("query.score_compare_dyn", BridgeDomain.SCORE);
         m.put("range.make_int", BridgeDomain.SCORE);
-        m.put("range.make_double", BridgeDomain.SCORE);
         m.put("id.compose", BridgeDomain.SCORE);
 
         // SELECTOR
@@ -397,7 +346,6 @@ public final class RuntimeBridgeContract {
         m.put("query.block_predicate_eval", BridgeDomain.BLOCK);
         m.put("query.items_match_block", BridgeDomain.BLOCK);
         m.put("query.chunk_loaded", BridgeDomain.BLOCK);
-        m.put("query.level_chunk_loaded", BridgeDomain.BLOCK);
         m.put("query.pos_loaded", BridgeDomain.BLOCK);
         m.put("query.stopwatch_check", BridgeDomain.BLOCK);
         m.put("query.has_chunk", BridgeDomain.BLOCK);

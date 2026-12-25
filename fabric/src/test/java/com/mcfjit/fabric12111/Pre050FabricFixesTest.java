@@ -1047,11 +1047,6 @@ class Pre050FabricFixesTest {
                 disp, McPackratArgumentBindings.createRegistry(), new Mc121ArgUnpacker(), PackratEngineConfig.DEFAULT);
         IrPhase2Compiler throwingCompiler = new IrPhase2Compiler() {
             @Override
-            public MethodHandle compile(IrFunction irFunction) {
-                return null;
-            }
-
-            @Override
             public <S> FusedMacroInvoker<S> compileFused(
                     List<FusedMacroGuardCompiler.LineSpec> lines,
                     IrFunction irFunction,
@@ -1596,23 +1591,10 @@ class Pre050FabricFixesTest {
             assertFalse(unpacker.isPlayersOnlyEntityArgumentType(entitiesArg));
         }
 
-        // P2-3: reconstructSimpleSelector uses getEnclosingClass() == EntitySelector.class (ANY_TYPE)
+        // unpackEntitySelector parses via explicit rawSlice and fails closed when rawSlice is absent
         EntitySelector selfSel = EntityArgument.entity().parse(new StringReader("@s"));
-        assertEquals(SelectorPlan.SELF, unpacker.unpackEntitySelector(selfSel));
-        EntitySelector anyTypeSel = new EntitySelector(
-                //? if >=1.20.5 {
-                1, true, false, List.of(),
-                //? } else {
-                //1, true, false, (java.util.function.Predicate<Entity>) Mc121ArgUnpacker.DEFAULT_ES_PRED,
-                //? }
-                net.minecraft.advancements.criterion.MinMaxBounds.Doubles.ANY,
-                java.util.function.Function.identity(),
-                null, EntitySelector.ORDER_ARBITRARY,
-                false, null, null, null, true);
-        SelectorPlan rebuilt = unpacker.unpackEntitySelector(anyTypeSel);
-        assertNotNull(rebuilt);
-        assertEquals(SelectorPlan.SelectorBase.ALL_ENTITIES, rebuilt.base());
-        assertEquals(1, rebuilt.limit());
+        assertEquals(SelectorPlan.SELF, unpacker.unpackEntitySelector(selfSel, "@s"));
+        assertNull(unpacker.unpackEntitySelector(selfSel));
 
         // ObjectiveArgument unwrapping keeps dynamic objective holes in unboxed STRING mode
         assertInstanceOf(StringArgumentType.class, unpacker.unwrapBrigadierArgumentType(ObjectiveArgument.objective()));

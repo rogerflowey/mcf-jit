@@ -12,9 +12,11 @@ import java.util.WeakHashMap;
 /**
  * Facade over per-server {@link TurboConfigState} (ADR-7).
  * <p>
- * Runtime callers that have a {@link MinecraftServer} (or can derive one from {@code ServerLevel},
- * {@code Entity}, {@code ServerPlayer}, or {@code LootContext} via {@link TurboServerAccess})
- * MUST use the server-scoped overloads ({@link #isEnabled(MinecraftServer)},
+ * Holds ZERO mutable global toggle state of its own: all feature flags live on the
+ * {@link TurboServerContext} bound to each {@link MinecraftServer}. Runtime callers that have a
+ * {@link MinecraftServer} (or can derive one from {@code ServerLevel}, {@code Entity},
+ * {@code ServerPlayer}, or {@code LootContext} via {@link TurboServerAccess}) MUST use the
+ * server-scoped overloads ({@link #isEnabled(MinecraftServer)},
  * {@link #isEntityIndexEnabled(MinecraftServer)}, {@link #isAdvancementIndexEnabled(MinecraftServer)},
  * {@link #isAdvancementsEnabled(MinecraftServer)}, {@link #isNbtFilterEnabled(MinecraftServer)},
  * {@link #isPredicateFastPathEnabled(MinecraftServer)}), which resolve
@@ -22,24 +24,6 @@ import java.util.WeakHashMap;
  * interference when multiple servers coexist in the same JVM.
  */
 public final class TurboConfig {
-
-    /**
-     * @deprecated Use {@link #isEntityIndexEnabled(MinecraftServer)} and {@link #setEntityIndexEnabled(boolean)}.
-     */
-    @Deprecated
-    public static volatile boolean entityIndexEnabled = true;
-
-    /**
-     * @deprecated Use {@link #isAdvancementIndexEnabled(MinecraftServer)} and {@link #setAdvancementIndexEnabled(boolean)}.
-     */
-    @Deprecated
-    public static volatile boolean advancementIndexEnabled = true;
-
-    /**
-     * @deprecated Use {@link #isNbtFilterEnabled(MinecraftServer)} and {@link #setNbtFilterEnabled(boolean)}.
-     */
-    @Deprecated
-    public static volatile boolean nbtFilterEnabled = true;
 
     private static final Map<MinecraftServer, TurboServerContext> UNMIXED_SERVER_CONTEXTS =
             Collections.synchronizedMap(new WeakHashMap<>());
@@ -65,20 +49,6 @@ public final class TurboConfig {
         return TurboServerContext.configOf(TurboServerAccess.get(server));
     }
 
-    /**
-     * Refreshes the legacy compatibility fields from the currently active {@link TurboConfigState}.
-     * Called on server bind, server unbind, and command mutations.
-     */
-    public static void syncFieldsFromActive() {
-        refreshCompatFields(activeState());
-    }
-
-    private static void refreshCompatFields(TurboConfigState cfg) {
-        entityIndexEnabled = cfg.isEntityIndexEnabled();
-        advancementIndexEnabled = cfg.isAdvancementIndexEnabled();
-        nbtFilterEnabled = cfg.isNbtFilterEnabled();
-    }
-
     public static boolean isEnabled() {
         return activeState().isEnabled();
     }
@@ -88,9 +58,7 @@ public final class TurboConfig {
     }
 
     public static void setEnabled(boolean enabled) {
-        TurboConfigState cfg = activeState();
-        cfg.setEnabled(enabled);
-        refreshCompatFields(cfg);
+        activeState().setEnabled(enabled);
     }
 
     public static boolean isEntityIndexEnabled() {
@@ -107,7 +75,6 @@ public final class TurboConfig {
             cfg.setEnabled(true);
         }
         cfg.setEntityIndexEnabled(enabled);
-        refreshCompatFields(cfg);
     }
 
     public static boolean isAdvancementIndexEnabled() {
@@ -132,7 +99,6 @@ public final class TurboConfig {
             cfg.setEnabled(true);
         }
         cfg.setAdvancementIndexEnabled(enabled);
-        refreshCompatFields(cfg);
     }
 
     public static void setAdvancementIndexEnabled(@Nullable MinecraftServer server, boolean enabled) {
@@ -142,9 +108,6 @@ public final class TurboConfig {
             cfg.setEnabled(true);
         }
         cfg.setAdvancementIndexEnabled(enabled);
-        if (ctx.isActive()) {
-            refreshCompatFields(cfg);
-        }
     }
 
     public static boolean isNbtFilterEnabled() {
@@ -161,7 +124,6 @@ public final class TurboConfig {
             cfg.setEnabled(true);
         }
         cfg.setNbtFilterEnabled(enabled);
-        refreshCompatFields(cfg);
     }
 
     public static boolean isPredicateFastPathEnabled() {
@@ -181,8 +143,6 @@ public final class TurboConfig {
     }
 
     public static void setAllEnabled(boolean enabled) {
-        TurboConfigState cfg = activeState();
-        cfg.setAllEnabled(enabled);
-        refreshCompatFields(cfg);
+        activeState().setAllEnabled(enabled);
     }
 }

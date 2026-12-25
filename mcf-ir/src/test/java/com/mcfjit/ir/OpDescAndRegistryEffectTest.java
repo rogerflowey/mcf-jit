@@ -17,8 +17,6 @@ import com.mcfjit.ir.lower.opt.CfgLicmPass;
 import com.mcfjit.ir.lower.opt.DominatorTree;
 import com.mcfjit.ir.lower.opt.LocalSsaForm;
 import com.mcfjit.ir.model.*;
-import com.mcfjit.ir.pass.LicmPass;
-import com.mcfjit.ir.pass.Mem2RegAndDsePass;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -206,17 +204,7 @@ class OpDescAndRegistryEffectTest {
                 ConstPool.EMPTY);
         IrPack pack = new IrPack(Map.of(fnId, fn), Map.of(), Map.of(), Map.of("obj", ObjectiveKind.DUMMY));
 
-        // 1. Layer-1 LicmPass MUST hoist 0 expressions
-        LicmPass.LicmResult l1Licm = new LicmPass().runWithStats(pack, null);
-        assertEquals(0, l1Licm.hoistedExprs(),
-                "Layer-1 LicmPass MUST NOT hoist fail-closed unset QUERY/PURE_FUNC!");
-
-        // 2. Layer-1 Mem2RegAndDsePass MUST NOT drop the unset PURE_FUNC intrinsic
-        IrPack afterL1Dse = new Mem2RegAndDsePass(false).run(pack);
-        boolean keptL1 = countIntrinsicsNamed(afterL1Dse.function(fnId).body(), "test.licm_unset_pure") == 1;
-        assertTrue(keptL1, "Layer-1 Mem2RegAndDsePass MUST NOT drop fail-closed unset PURE_FUNC!");
-
-        // 3. Layer-2 CfgLicmPass & CfgDsePass MUST hoist 0 and keep the unset PURE_FUNC intrinsic
+        // Layer-2 CfgLicmPass & CfgDsePass MUST hoist 0 and keep the unset PURE_FUNC intrinsic
         EffectAnalyzer ea = new EffectAnalyzer(pack);
         ContextLivenessAnalysis live = new ContextLivenessAnalysis(pack, ea);
         LoweredFunction lowered = new SemanticToCfgLowerer(false, false, false).lower(fn, pack, ea, live);
@@ -297,7 +285,6 @@ class OpDescAndRegistryEffectTest {
         // 6. Explicitly pure micro-ops remain EffectSummary.PURE
         for (OpDesc pureOp : List.of(
                 OpRegistry.RANGE_MAKE_INT,
-                OpRegistry.RANGE_MAKE_DOUBLE,
                 OpRegistry.ID_COMPOSE,
                 OpRegistry.PRED_ROUND_SCALED,
                 OpRegistry.DIM_COORD_SCALE,

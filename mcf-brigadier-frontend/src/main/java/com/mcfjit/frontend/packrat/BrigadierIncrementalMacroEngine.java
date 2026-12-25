@@ -19,14 +19,10 @@ import com.mojang.brigadier.context.ContextChain;
 import com.mojang.brigadier.tree.CommandNode;
 import com.mojang.brigadier.tree.RootCommandNode;
 
-import java.util.ArrayList;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -46,8 +42,6 @@ import java.util.function.Function;
  *   <li>{@link ParsedChainResult#materialize(Object, String)} with automatic permission re-verification
  *       and clean fresh-parse fallback whenever a coarse {@code permissionCacheKey} shares state
  *       across distinct permission levels.</li>
- *   <li>{@link CompiledMacroFunction}: Vanilla all-or-nothing atomic multi-line macro function
- *       instantiation.</li>
  * </ol>
  *
  * @param <S> Brigadier command source type
@@ -196,32 +190,6 @@ public final class BrigadierIncrementalMacroEngine<S> {
         String trimmed = rawLine.trim();
         String body = trimmed.startsWith("$") ? trimmed.substring(1) : trimmed;
         return new CompiledMacroLine<>(this, StringTemplateParser.parse(body));
-    }
-
-    /**
-     * Preprocesses and compiles a multi-line {@code .mcfunction} (handling blank lines,
-     * {@code #} comments, {@code \} line continuations, and {@code $} macro lines) into a
-     * {@link CompiledMacroFunction} with Vanilla all-or-nothing atomic instantiation semantics.
-     */
-    public CompiledMacroFunction<S> compileFunction(List<String> rawLines) {
-        Objects.requireNonNull(rawLines, "rawLines");
-        List<StringTemplateParser.LogicalLine> logicalLines = StringTemplateParser.preprocessLines(rawLines);
-        List<CompiledMacroFunction.FunctionEntry<S>> entries = new ArrayList<>(logicalLines.size());
-
-        for (StringTemplateParser.LogicalLine logical : logicalLines) {
-            String text = logical.text();
-            if (text.startsWith("$")) {
-                StringTemplateParser.ParsedTemplate parsedTemplate = StringTemplateParser.parseMacroLine(text);
-                CompiledMacroLine<S> compiledLine = new CompiledMacroLine<>(this, parsedTemplate);
-                entries.add(new CompiledMacroFunction.DynamicEntry<>(logical.lineNumber(), compiledLine));
-            } else {
-                entries.add(new CompiledMacroFunction.StaticEntry<>(
-                        logical.lineNumber(),
-                        new StaticCachedLine<>(this, text)
-                ));
-            }
-        }
-        return new CompiledMacroFunction<>(entries);
     }
 
     Object permissionKeyOf(S source) {
@@ -497,203 +465,6 @@ public final class BrigadierIncrementalMacroEngine<S> {
             seenScopeKeys.clear();
             lastCreatedInput = null;
             nullScopeLastSawDenial = false;
-        }
-    }
-
-    /**
-     * Compiled multi-line macro function separating cached static plain lines from dynamic
-     * {@link CompiledMacroLine} instances and enforcing exact Vanilla all-or-nothing atomic
-     * instantiation semantics.
-     */
-    public static final class CompiledMacroFunction<S> {
-
-        sealed interface FunctionEntry<S> permits StaticEntry, DynamicEntry {
-            int lineNumber();
-        }
-
-        record StaticEntry<S>(int lineNumber, StaticCachedLine<S> staticLine) implements FunctionEntry<S> {}
-
-        record DynamicEntry<S>(int lineNumber, CompiledMacroLine<S> macroLine) implements FunctionEntry<S> {}
-
-        /** Detailed diagnostic outcome of an atomic function instantiation. */
-        public record FunctionEvalOutcome<S>(
-                Optional<List<ContextChain<S>>> chains,
-                int failedLineNumber,
-                int totalRuleExecutions,
-                int totalCrossEditReuseHits
-        ) {
-            public FunctionEvalOutcome {
-                Objects.requireNonNull(chains, "chains");
-            }
-
-            public boolean succeeded() {
-                return chains.isPresent();
-            }
-        }
-
-        private final List<FunctionEntry<S>> entries;
-        private final List<CompiledMacroLine<S>> dynamicLines;
-        private final List<String> requiredVariables;
-        private final int staticLineCount;
-
-        CompiledMacroFunction(List<FunctionEntry<S>> entries) {
-            this.entries = List.copyOf(Objects.requireNonNull(entries, "entries"));
-            List<CompiledMacroLine<S>> dyn = new ArrayList<>();
-            Set<String> vars = new LinkedHashSet<>();
-            int statics = 0;
-            for (FunctionEntry<S> entry : this.entries) {
-                if (entry instanceof StaticEntry<S>) {
-                    statics++;
-                } else if (entry instanceof DynamicEntry<S> d) {
-                    dyn.add(d.macroLine());
-                    vars.addAll(d.macroLine().template().variables());
-                }
-            }
-            this.dynamicLines = List.copyOf(dyn);
-            this.requiredVariables = List.copyOf(vars);
-            this.staticLineCount = statics;
-        }
-
-        /**
-         * Exact Vanilla all-or-nothing atomic instantiation: verifies and materializes EVERY
-         * static and dynamic line before returning; if ANY line fails syntax, misses a variable,
-         * or fails {@code canUse(source)}, returns {@link Optional#empty()} cleanly (ZERO partial
-         * execution).
-         */
-        public Optional<List<ContextChain<S>>> instantiateAll(S source, Map<String, Object> macroArgs) {
-            return instantiateAllDetailed(source, macroArgs).chains();
-        }
-
-        /** Atomic instantiation returning full diagnostics (failing line number &amp; rule stats). */
-        public FunctionEvalOutcome<S> instantiateAllDetailed(S source, Map<String, Object> macroArgs) {
-            List<ContextChain<S>> chains = new ArrayList<>(entries.size());
-            int totalExecs = 0;
-            int totalReuse = 0;
-
-            for (int i = 0, n = entries.size(); i < n; i++) {
-                FunctionEntry<S> entry = entries.get(i);
-                if (entry instanceof StaticEntry<S> se) {
-                    StaticParseResult<S> res = se.staticLine().instantiate(source);
-                    totalExecs += res.ruleExecutions();
-                    if (res.chain() == null) {
-                        return new FunctionEvalOutcome<>(Optional.empty(), se.lineNumber(), totalExecs, totalReuse);
-                    }
-                    chains.add(res.chain());
-                } else if (entry instanceof DynamicEntry<S> de) {
-                    LineEvalResult<S> res = de.macroLine().instantiate(source, macroArgs);
-                    totalExecs += res.stats().ruleExecutions();
-                    totalReuse += res.stats().crossEditReuseHits();
-                    if (!res.succeeded()) {
-                        return new FunctionEvalOutcome<>(Optional.empty(), de.lineNumber(), totalExecs, totalReuse);
-                    }
-                    chains.add(res.chain());
-                }
-            }
-
-            return new FunctionEvalOutcome<>(Optional.of(List.copyOf(chains)), -1, totalExecs, totalReuse);
-        }
-
-        public int staticLineCount() {
-            return staticLineCount;
-        }
-
-        public int dynamicLineCount() {
-            return dynamicLines.size();
-        }
-
-        public int totalLineCount() {
-            return entries.size();
-        }
-
-        public List<CompiledMacroLine<S>> dynamicLines() {
-            return dynamicLines;
-        }
-
-        public List<String> requiredVariables() {
-            return requiredVariables;
-        }
-
-        public void clearCaches() {
-            for (FunctionEntry<S> entry : entries) {
-                if (entry instanceof StaticEntry<S> se) {
-                    se.staticLine().clear();
-                } else if (entry instanceof DynamicEntry<S> de) {
-                    de.macroLine().clear();
-                }
-            }
-        }
-    }
-
-    private record StaticParseResult<S>(ContextChain<S> chain, int ruleExecutions) {}
-
-    private record CachedStaticEntry<S>(ParsedChainResult<S> parsed, boolean sawDenial) {}
-
-    /**
-     * Permission-scoped LRU cache for a single static (non-macro) command line inside a
-     * {@link CompiledMacroFunction}. Parsed at most once per permission scope, with full
-     * coarse-key soundness verification via {@link ParsedChainResult#materialize(Object, String)}.
-     */
-    private static final class StaticCachedLine<S> {
-
-        private static final int MAX_SCOPES = ContextScopedMacroLine.DEFAULT_MAX_SCOPES;
-
-        private final BrigadierIncrementalMacroEngine<S> engine;
-        private final String rawCommand;
-        private final LinkedHashMap<Object, CachedStaticEntry<S>> cache;
-
-        StaticCachedLine(BrigadierIncrementalMacroEngine<S> engine, String rawCommand) {
-            this.engine = engine;
-            this.rawCommand = rawCommand;
-            this.cache = new LinkedHashMap<>(Math.min(16, MAX_SCOPES * 2), 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<Object, CachedStaticEntry<S>> eldest) {
-                    return size() > MAX_SCOPES;
-                }
-            };
-        }
-
-        synchronized StaticParseResult<S> instantiate(S source) {
-            Object permKey = engine.permissionKeyOf(source);
-            Object cacheKey = permKey != null ? permKey : NULL_SCOPE_SENTINEL;
-            CachedStaticEntry<S> cached = cache.get(cacheKey);
-            if (cached != null) {
-                if (permKey == null && source != null && cached.sawDenial()) {
-                    return parseFresh(source, null);
-                }
-                if (cached.parsed() == null) {
-                    return new StaticParseResult<>(null, 0);
-                }
-                ContextChain<S> chain = cached.parsed().materialize(source, rawCommand, engine.unpacker);
-                if (chain != null) {
-                    return new StaticParseResult<>(chain, 0);
-                }
-                if (source != null) {
-                    return parseFresh(source, permKey);
-                }
-                return new StaticParseResult<>(null, 0);
-            }
-
-            PermissionTrackingInput<S> input =
-                    new PermissionTrackingInput<>(rawCommand, source, permKey, engine.maxRedirectDepth());
-            ParseResult<ParsedChainResult<S>> result = engine.projectedGrammar.parse(input);
-            ParsedChainResult<S> parsed = result.succeeded() ? result.value() : null;
-            cache.put(cacheKey, new CachedStaticEntry<>(parsed, input.sawPermissionDenial()));
-            ContextChain<S> chain = parsed != null ? parsed.materialize(source, rawCommand, engine.unpacker) : null;
-            return new StaticParseResult<>(chain, result.stats().ruleExecutions());
-        }
-
-        private StaticParseResult<S> parseFresh(S source, Object permKey) {
-            CommandTrackedInput<S> input =
-                    new CommandTrackedInput<>(rawCommand, source, permKey, engine.maxRedirectDepth());
-            ParseResult<ParsedChainResult<S>> result = engine.projectedGrammar.parse(input);
-            ContextChain<S> chain = result.succeeded()
-                    ? result.value().materialize(source, rawCommand, engine.unpacker)
-                    : null;
-            return new StaticParseResult<>(chain, result.stats().ruleExecutions());
-        }
-
-        synchronized void clear() {
-            cache.clear();
         }
     }
 

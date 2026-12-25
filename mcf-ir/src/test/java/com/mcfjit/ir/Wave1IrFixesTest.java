@@ -1,6 +1,8 @@
 package com.mcfjit.ir;
 
 import com.mcfjit.ir.analysis.AnalysisManager;
+import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
+import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.lower.BasicBlock;
 import com.mcfjit.ir.lower.LoweredFunction;
 import com.mcfjit.ir.lower.LoweredInst;
@@ -8,8 +10,11 @@ import com.mcfjit.ir.lower.opt.CfgGraph;
 import com.mcfjit.ir.lower.opt.CfgSccpPass;
 import com.mcfjit.ir.lower.opt.LocalSsaForm;
 import com.mcfjit.ir.model.*;
-import com.mcfjit.ir.pass.LicmPass;
-import com.mcfjit.ir.pass.Mem2RegAndDsePass;
+import com.mcfjit.ir.lower.LoweredFunction;
+import com.mcfjit.ir.lower.LoweredInst;
+import com.mcfjit.ir.lower.SemanticToCfgLowerer;
+import com.mcfjit.ir.lower.opt.CfgDsePass;
+import com.mcfjit.ir.lower.opt.CfgLicmPass;
 import com.mcfjit.ir.pass.SelectorCanonicalizePass;
 import com.mcfjit.ir.pass.SwitchFormationPass;
 import com.mcfjit.ir.verify.IrVerifier;
@@ -227,11 +232,11 @@ final class Wave1IrFixesTest {
     }
 
     // =========================================================================
-    // P1-7: LicmPass PURE_FUNC Intrinsic checks
+    // P1-7: Layer-2 CfgLicmPass PURE_FUNC Intrinsic checks
     // =========================================================================
 
     @Test
-    void licmPassDoesNotHoistPureFuncIntrinsicAcrossCtxWriteOrConditionalBranch() {
+    void cfgLicmPassDoesNotHoistPureFuncIntrinsicAcrossCtxWriteOrConditionalBranch() {
         // 1. PURE_FUNC ANCHOR_EYE_OFFSET reads CTX_EXECUTOR; loop mutates CTX_EXECUTOR -> MUST NOT hoist!
         IrOp.Intrinsic resolveEnt = new IrOp.Intrinsic(
                 OpRegistry.RESOLVE_ENTITY,
@@ -259,32 +264,33 @@ final class Wave1IrFixesTest {
         IrFunction fnCond = new IrFunction(ResourceId.of("wave1", "licm_cond_intr"), FunctionKind.PLAIN, List.of(),
                 Region.of(loopCond), ConstPool.EMPTY);
 
-        // 3. PURE_FUNC PRED_DAY_TIME at top of Loop with invariant world globals -> DOES hoist into fresh local!
+        // 3. PURE_FUNC PRED_DAY_TIME at top of a real natural Loop with invariant world globals -> DOES hoist!
         IrOp.Intrinsic dayTimeInv = new IrOp.Intrinsic(OpRegistry.PRED_DAY_TIME, List.of(Expr.Const.ofObj(24000L)), 12, 2);
+        StateLoc.Score idxLoc = new StateLoc.Score(ScoreSlot.dummyNamed("#i", "s"));
         IrOp.Loop loopInv = new IrOp.Loop(Region.of(
                 dayTimeInv,
                 new IrOp.WriteState(new StateLoc.Score(ScoreSlot.dummyNamed("#t", "s")),
                         new Expr.Load(new StateLoc.Local(12, ValueType.INT), ValueType.INT), false, 3),
-                new IrOp.LoopControl(IrOp.ControlKind.BREAK, 4)
+                new IrOp.WriteState(idxLoc, Expr.add(new Expr.Load(idxLoc, ValueType.INT), Expr.ONE_INT, ValueType.INT), false, 4),
+                new IrOp.If(new Expr.Binary(Expr.BinaryOp.LT, new Expr.Load(idxLoc, ValueType.INT), Expr.Const.ofInt(10), ValueType.BOOL),
+                        Region.of(new IrOp.LoopControl(IrOp.ControlKind.CONTINUE, 5)),
+                        Region.of(new IrOp.LoopControl(IrOp.ControlKind.BREAK, 5)),
+                        false, 5)
         ), 1, false, 1);
         IrFunction fnInv = new IrFunction(ResourceId.of("wave1", "licm_valid_intr"), FunctionKind.PLAIN, List.of(),
                 Region.of(loopInv), ConstPool.EMPTY);
 
         IrPack pack = IrPack.builder().dummyObjective("s")
                 .addFunction(fnCtxConflict).addFunction(fnCond).addFunction(fnInv).build();
-        IrPack opt = new LicmPass().run(pack);
-        IrVerifier.assertValid(opt);
+        EffectAnalyzer ea = new EffectAnalyzer(pack);
+        SemanticToCfgLowerer rawLowerer = new SemanticToCfgLowerer(false, false, false);
 
-        assertEquals(1, opt.function(fnCtxConflict.id()).body().ops().size(),
-                "LicmPass MUST NOT hoist ANCHOR_EYE_OFFSET out of loop that writes CTX_EXECUTOR");
-        assertEquals(1, opt.function(fnCond.id()).body().ops().size(),
-                "LicmPass MUST NOT hoist PURE_FUNC Intrinsic from inside conditional branch (guaranteedEntry=false)");
-
-        List<IrOp> invOps = opt.function(fnInv.id()).body().ops();
-        assertEquals(2, invOps.size(), "Invariant top-level PURE_FUNC Intrinsic MUST hoist into preheader");
-        IrOp.Intrinsic hoisted = assertInstanceOf(IrOp.Intrinsic.class, invOps.get(0));
-        assertEquals(OpRegistry.PRED_DAY_TIME, hoisted.desc());
-        assertNotEquals(12, hoisted.dstLocal(), "Hoisted Intrinsic MUST write to a fresh local so original dstLocal is never clobbered");
+        assertEquals(0, CfgLicmPass.run(rawLowerer.lower(fnCtxConflict, pack), pack, ea).hoistedCount(),
+                "CfgLicmPass MUST NOT hoist ANCHOR_EYE_OFFSET out of loop that writes CTX_EXECUTOR");
+        assertEquals(0, CfgLicmPass.run(rawLowerer.lower(fnCond, pack), pack, ea).hoistedCount(),
+                "CfgLicmPass MUST NOT hoist PURE_FUNC Intrinsic from inside conditional branch");
+        assertTrue(CfgLicmPass.run(rawLowerer.lower(fnInv, pack), pack, ea).hoistedCount() >= 1,
+                "Invariant top-level PURE_FUNC Intrinsic MUST hoist into preheader");
     }
 
     // =========================================================================
@@ -402,19 +408,23 @@ final class Wave1IrFixesTest {
         IrPack pack = IrPack.builder().dummyObjective("obj").dummyObjective("other")
                 .addFunction(fnWild).addFunction(fnTargetSel).addFunction(fnEntCount)
                 .addFunction(fnScoreCheck).addFunction(fnNbt).build();
-        IrPack opt = new Mem2RegAndDsePass(false).run(pack, new AnalysisManager());
-        IrVerifier.assertValid(opt);
+        EffectAnalyzer ea = new EffectAnalyzer(pack);
+        ContextLivenessAnalysis cl = new ContextLivenessAnalysis(pack, ea);
+        SemanticToCfgLowerer rawLowerer = new SemanticToCfgLowerer(false, false, false);
 
         for (IrFunction fn : List.of(fnWild, fnTargetSel, fnEntCount, fnScoreCheck, fnNbt)) {
-            long flagWrites = opt.function(fn.id()).body().ops().stream()
-                    .filter(op -> op instanceof IrOp.WriteState ws && ws.target().equals(new StateLoc.Score(flag)))
+            LoweredFunction dse = CfgDsePass.run(rawLowerer.lower(fn, pack), pack, ea, cl).function();
+            IrVerifier.assertValid(dse);
+            long flagWrites = dse.blocks().stream()
+                    .flatMap(b -> b.instructions().stream())
+                    .filter(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(new StateLoc.Score(flag)))
                     .count();
-            assertEquals(2, flagWrites, "DSE MUST preserve earlier #flag write in " + fn.id());
+            assertEquals(2, flagWrites, "CfgDsePass MUST preserve earlier #flag write in " + fn.id());
         }
     }
 
     @Test
-    void mem2RegDseStrictQuotaPreservesCountsQuotaScoreAndEntityWrites() {
+    void cfgDseStrictQuotaPreservesCountsQuotaScoreAndEntityWrites() {
         ScoreSlot phase = ScoreSlot.dummyNamed("#phase", "obj");
         ScoreSlot step = ScoreSlot.dummyNamed("#step", "obj");
         StateLoc.EntityField noGrav = new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.NO_GRAVITY);
@@ -428,7 +438,6 @@ final class Wave1IrFixesTest {
                         new IrOp.WriteState(noGrav, Expr.FALSE, true, 5)
                 ), ConstPool.EMPTY);
 
-        // Non-quota synthetic writes (countsQuota=false) CAN still be eliminated under strictQuota=true!
         IrFunction fnNonQuota = new IrFunction(ResourceId.of("wave1", "dse_non_quota"), FunctionKind.PLAIN, List.of(),
                 Region.of(
                         new IrOp.WriteState(new StateLoc.Score(phase), Expr.Const.ofInt(1), false, 1),
@@ -439,25 +448,26 @@ final class Wave1IrFixesTest {
                 .addFunction(fnQuota).addFunction(fnNonQuota).build();
 
         // strictQuota = true: preserves ALL countsQuota=true writes (no lost state or quota drift on bailout!)
-        IrPack optStrict = new Mem2RegAndDsePass(true).run(pack, new AnalysisManager());
-        IrVerifier.assertValid(optStrict);
-        assertEquals(2, optStrict.function(fnQuota.id()).body().ops().stream()
-                        .filter(op -> op instanceof IrOp.WriteState ws && ws.target().equals(new StateLoc.Score(phase))).count(),
+        LoweredFunction strictQuotaLf = new SemanticToCfgLowerer(true, true, true, true).lower(fnQuota, pack);
+        IrVerifier.assertValid(strictQuotaLf);
+        assertEquals(2, strictQuotaLf.blocks().stream().flatMap(b -> b.instructions().stream())
+                        .filter(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(new StateLoc.Score(phase))).count(),
                 "strictQuota=true MUST preserve overwritten countsQuota=true Score writes");
-        assertEquals(2, optStrict.function(fnQuota.id()).body().ops().stream()
-                        .filter(op -> op instanceof IrOp.WriteState ws && ws.target().equals(noGrav)).count(),
+        assertEquals(2, strictQuotaLf.blocks().stream().flatMap(b -> b.instructions().stream())
+                        .filter(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(noGrav)).count(),
                 "strictQuota=true MUST preserve overwritten countsQuota=true EntityField writes");
-        assertEquals(1, optStrict.function(fnNonQuota.id()).body().ops().stream()
-                        .filter(op -> op instanceof IrOp.WriteState ws && ws.target().equals(new StateLoc.Score(phase))).count(),
+        LoweredFunction strictNonQuotaLf = new SemanticToCfgLowerer(true, true, true, true).lower(fnNonQuota, pack);
+        assertEquals(1, strictNonQuotaLf.blocks().stream().flatMap(b -> b.instructions().stream())
+                        .filter(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(new StateLoc.Score(phase))).count(),
                 "strictQuota=true may still eliminate overwritten countsQuota=false writes");
 
         // strictQuota = false (default): eliminates overwritten Score and EntityField writes
-        IrPack optRelaxed = new Mem2RegAndDsePass().run(pack, new AnalysisManager());
-        assertEquals(1, optRelaxed.function(fnQuota.id()).body().ops().stream()
-                        .filter(op -> op instanceof IrOp.WriteState ws && ws.target().equals(new StateLoc.Score(phase))).count(),
+        LoweredFunction relaxedLf = new SemanticToCfgLowerer(true, true, true, false).lower(fnQuota, pack);
+        assertEquals(1, relaxedLf.blocks().stream().flatMap(b -> b.instructions().stream())
+                        .filter(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(new StateLoc.Score(phase))).count(),
                 "Default strictQuota=false eliminates overwritten dummy Score write");
-        assertEquals(1, optRelaxed.function(fnQuota.id()).body().ops().stream()
-                        .filter(op -> op instanceof IrOp.WriteState ws && ws.target().equals(noGrav)).count(),
+        assertEquals(1, relaxedLf.blocks().stream().flatMap(b -> b.instructions().stream())
+                        .filter(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(noGrav)).count(),
                 "Default strictQuota=false eliminates overwritten EntityField write");
     }
 }

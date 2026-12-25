@@ -1,11 +1,8 @@
 package com.mcfjit.frontend.packrat.macro;
 
 import com.mcfjit.frontend.packrat.core.DerivationNode;
-import com.mcfjit.frontend.packrat.core.Grammar;
-import com.mcfjit.frontend.packrat.core.IncrementalParseState;
 import com.mcfjit.frontend.packrat.core.MemoEntry;
 import com.mcfjit.frontend.packrat.core.MemoTable;
-import com.mcfjit.frontend.packrat.core.ParseResult;
 import com.mcfjit.frontend.packrat.core.ParseStats;
 import com.mcfjit.frontend.packrat.core.TrackedInput;
 
@@ -62,33 +59,6 @@ public final class CompiledSpine<S extends TrackedInput, T> {
         this.expectedRuleExecutions = expectedRuleExecutions;
         this.expectedFrontierHits = expectedFrontierHits;
         this.succeeded = succeeded;
-    }
-
-    /**
-     * Executes a Tier-2 frontier-seeded parse using this spine's {@link TemplateInvariantFrontier}
-     * in O({@code frontier.size()}) seeding time.
-     */
-    public ParseResult<T> parseWithFrontier(
-            Grammar<S, T> grammar,
-            S input,
-            int[] segStarts,
-            int generation,
-            boolean enableTracing
-    ) {
-        Objects.requireNonNull(grammar, "grammar");
-        Objects.requireNonNull(input, "input");
-        MemoTable seeded = frontier.seedTable(segStarts, input.rawLength(), generation);
-        IncrementalParseState<S> state = new IncrementalParseState<>(
-                input,
-                seeded,
-                seeded.size(),
-                0,
-                enableTracing
-        );
-        int startCursor = state.mark();
-        T value = grammar.parse(state);
-        int consumed = value != null ? (state.mark() - startCursor) : 0;
-        return new ParseResult<>(value, consumed, state.stats(), state.memoTable(), state.trace());
     }
 
     public long spineFingerprint() { return spineFingerprint; }

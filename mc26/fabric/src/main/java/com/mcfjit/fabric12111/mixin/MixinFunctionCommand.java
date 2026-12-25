@@ -108,35 +108,6 @@ public abstract class MixinFunctionCommand {
         ci.cancel();
     }
 
-    //? if >=26.4 {
-    @Unique
-    private static void fallbackVanillaCall(
-            CommandFunction<CommandSourceStack> mcFn,
-            CompoundTag arguments,
-            CommandSourceStack css,
-            ExecutionContext<CommandSourceStack> execCtx,
-            Frame frame,
-            CommandResultCallback returnValueConsumer,
-            boolean isReturn
-    ) {
-        mcfjit$fallbackVanillaCall(mcFn, arguments, css, null, execCtx, frame, returnValueConsumer, isReturn);
-    }
-    //? } else {
-    //@Unique
-    //private static void fallbackVanillaCall(
-    //        CommandFunction<CommandSourceStack> mcFn,
-    //        CompoundTag arguments,
-    //        CommandSourceStack css,
-    //        CommandDispatcher<CommandSourceStack> cssDispatcher,
-    //        ExecutionContext<CommandSourceStack> execCtx,
-    //        Frame frame,
-    //        CommandResultCallback returnValueConsumer,
-    //        boolean isReturn
-    //) {
-    //    mcfjit$fallbackVanillaCall(mcFn, arguments, css, cssDispatcher, execCtx, frame, returnValueConsumer, isReturn);
-    //}
-    //? }
-
     @Unique
     @SuppressWarnings("unchecked")
     private static void mcfjit$fallbackVanillaCall(

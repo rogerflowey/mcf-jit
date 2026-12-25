@@ -378,7 +378,7 @@ public final class Tier4FusedMacroLine<S>
             McArgUnpacker unpacker = engine.unpacker();
             TemplateEditBuilder editBuilder = new TemplateEditBuilder(template);
             TemplateEditBuilder.ExpansionResult exp = FusedMacroRuntimeHelper.expandTemplate(
-                    editBuilder, rawMacroArgs, templateVarToCallerSlot, unpacker);
+                    editBuilder, rawMacroArgs, templateVarToCallerSlot, null, unpacker);
             if (exp != null && exp.expandedText().equals(expandedText)) {
                 Grammar<CommandTrackedInput<S>, ParsedChainResult<S>> grammar = engine.projectedGrammar().grammar();
                 CommandTrackedInput<S> input = new CommandTrackedInput<>(

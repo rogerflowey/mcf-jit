@@ -65,6 +65,40 @@ public final class CfgFenceElimPass {
             }
         }
 
+        // Compute sound upper bound of entity fields that can ever be unsynced inside this function
+        // (functions always enter with 0 unsynced dirty fields; callers never leave pending dirty fields).
+        long fnWrittenEntityFields = 0L;
+        for (int b = 0; b < n && fnWrittenEntityFields != -1L; b++) {
+            if (!cfg.isReachable(b)) continue;
+            List<LoweredInst> insts = fn.blocks().get(b).instructions();
+            for (int i = 0; i < insts.size(); i++) {
+                LoweredInst inst = insts.get(i);
+                if (inst instanceof LoweredInst.WriteStateInst ws) {
+                    if (ws.target() instanceof StateLoc.EntityField ef) {
+                        fnWrittenEntityFields |= ef.field().bitMask();
+                    } else if (ws.target() instanceof StateLoc.EntityTag) {
+                        fnWrittenEntityFields |= EntityFieldId.TAGS.bitMask();
+                    } else if (ws.target() instanceof StateLoc.EntityPath) {
+                        fnWrittenEntityFields = -1L;
+                        break;
+                    }
+                } else {
+                    EffectSummary eff = instEffs[b][i];
+                    if (eff.opaqueWorldBarrier() || eff.entities().writeFieldMask() != 0L
+                            || eff.entities().writeAllTags() || !eff.entities().writtenTags().isEmpty()) {
+                        fnWrittenEntityFields |= eff.entities().writeFieldMask();
+                        if (eff.opaqueWorldBarrier()) {
+                            fnWrittenEntityFields = -1L;
+                            break;
+                        }
+                        if (eff.entities().writeAllTags() || !eff.entities().writtenTags().isEmpty()) {
+                            fnWrittenEntityFields |= EntityFieldId.TAGS.bitMask();
+                        }
+                    }
+                }
+            }
+        }
+
         int eliminated = 0;
         List<BasicBlock> rebuiltBlocks = new ArrayList<>(n);
 
@@ -78,7 +112,8 @@ public final class CfgFenceElimPass {
             boolean[] drop = new boolean[insts.size()];
             boolean blockHasPreds = cfg.normalPredecessors(b).length > 0;
             Map<Object, Long> dirtyMasks = new HashMap<>();
-            long wildcardDirtyMask = blockHasPreds ? -1L : 0L;
+            long wildcardDirtyMask = blockHasPreds ? fnWrittenEntityFields : 0L;
+            int curExecLocal = -1;
 
             for (int i = 0; i < insts.size(); i++) {
                 LoweredInst inst = insts.get(i);
@@ -113,25 +148,43 @@ public final class CfgFenceElimPass {
                         }
                         continue;
                     } else if (ws.target().equals(StateLoc.CTX_EXECUTOR)) {
-                        dirtyMasks.put(EntityRef.SELF, -1L);
+                        if (ws.value() instanceof Expr.Load ld && ld.loc().equals(StateLoc.CTX_EXECUTOR)) {
+                            continue;
+                        }
+                        if (ws.value() instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Local l) {
+                            if (l.id() == curExecLocal) {
+                                continue;
+                            }
+                            curExecLocal = l.id();
+                        } else {
+                            curExecLocal = -1;
+                        }
+                        dirtyMasks.put(EntityRef.SELF, fnWrittenEntityFields);
                         continue;
                     } else if (ws.target() instanceof StateLoc.Local l) {
-                        dirtyMasks.put(Integer.valueOf(l.id()), -1L);
+                        if (l.id() == curExecLocal) curExecLocal = -1;
+                        dirtyMasks.put(Integer.valueOf(l.id()), fnWrittenEntityFields);
                         continue;
                     }
                 } else if (inst instanceof LoweredInst.CtxRestore cr && (cr.mask() & StateLoc.CTX_EXECUTOR_MASK) != 0) {
-                    dirtyMasks.put(EntityRef.SELF, -1L);
+                    curExecLocal = -1;
+                    dirtyMasks.put(EntityRef.SELF, fnWrittenEntityFields);
                     continue;
                 } else if (inst instanceof LoweredInst.IntrinsicInst ii && ii.dstLocal() >= 0) {
-                    dirtyMasks.put(Integer.valueOf(ii.dstLocal()), -1L);
+                    if (ii.dstLocal() == curExecLocal) curExecLocal = -1;
+                    dirtyMasks.put(Integer.valueOf(ii.dstLocal()), fnWrittenEntityFields);
+                } else if (inst instanceof LoweredInst.ForkLoopBegin flb) {
+                    if (flb.elemLocal() == curExecLocal) curExecLocal = -1;
+                } else if (inst instanceof LoweredInst.ForkLoopNext fln) {
+                    if (fln.elemLocal() == curExecLocal) curExecLocal = -1;
                 }
                 Object syncTarget = extractSyncTarget(inst);
                 if (syncTarget != null) {
                     long dirtyMask = dirtyMasks.containsKey(syncTarget)
                             ? dirtyMasks.get(syncTarget)
-                            : -1L; // Conservative when preceding write wasn't directly observed in this block
+                            : fnWrittenEntityFields;
                     EntityEffect dirty = EntityEffect.writeFields(-1L, dirtyMask, !EntityRef.SELF.equals(syncTarget));
-                    if (isRedundantFence(b, i, syncTarget, dirty, fn, cfg, postDom, instEffs)) {
+                    if (isRedundantFence(b, i, syncTarget, dirty, curExecLocal, fn, cfg, postDom, instEffs)) {
                         drop[i] = true;
                         eliminated++;
                     } else {
@@ -169,6 +222,7 @@ public final class CfgFenceElimPass {
             int syncIdx,
             Object syncTarget,
             EntityEffect initialDirty,
+            int initialExecLocal,
             LoweredFunction fn,
             CfgGraph cfg,
             DominatorTree postDom,
@@ -176,6 +230,7 @@ public final class CfgFenceElimPass {
     ) {
         List<LoweredInst> insts = fn.blocks().get(blockId).instructions();
         EntityEffect[] dirtyRef = new EntityEffect[]{initialDirty};
+        int curExecLocal = initialExecLocal;
 
         // 1. Check remainder of the same block first (intra-block fast path)
         for (int j = syncIdx + 1; j < insts.size(); j++) {
@@ -184,6 +239,21 @@ public final class CfgFenceElimPass {
             if (nextSync != null) {
                 if (Objects.equals(nextSync, syncTarget)) return true;
                 continue;
+            }
+            if (next instanceof LoweredInst.WriteStateInst ws) {
+                if (ws.target() instanceof StateLoc.Local l && l.id() == curExecLocal) {
+                    curExecLocal = -1;
+                } else if (ws.target().equals(StateLoc.CTX_EXECUTOR)
+                        && EntityRef.SELF.equals(syncTarget)
+                        && curExecLocal >= 0
+                        && ws.value() instanceof Expr.Load ld
+                        && ld.loc() instanceof StateLoc.Local l
+                        && l.id() == curExecLocal) {
+                    // Redundant rebind of CTX_EXECUTOR to the exact same unmodified entity local!
+                    continue;
+                }
+            } else if (next instanceof LoweredInst.IntrinsicInst ii && ii.dstLocal() == curExecLocal) {
+                curExecLocal = -1;
             }
             if (instBlocksFenceOrRebindsTarget(next, instEffs[blockId][j], syncTarget, dirtyRef)) {
                 return false;

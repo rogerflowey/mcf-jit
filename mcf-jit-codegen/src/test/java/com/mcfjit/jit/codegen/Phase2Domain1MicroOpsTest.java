@@ -107,10 +107,6 @@ class Phase2Domain1MicroOpsTest {
             return MockRuntimeOps.makeIntRange(lo, hasLo, hi, hasHi);
         }
 
-        public static Object makeDoubleRange(double lo, boolean hasLo, double hi, boolean hasHi) {
-            return MockRuntimeOps.makeDoubleRange(lo, hasLo, hi, hasHi);
-        }
-
         public static Object composeResourceId(String ns, String path, boolean isTag) {
             return MockRuntimeOps.composeResourceId(ns, path, isTag);
         }
@@ -482,8 +478,6 @@ class Phase2Domain1MicroOpsTest {
         // Verify scalar constructors & div-by-zero behavior directly
         assertNull(MockRuntimeOps.makeIntRange(10, true, 5, true));
         assertEquals(new ScoreRange(5, 10), MockRuntimeOps.makeIntRange(5, true, 10, true));
-        assertNull(MockRuntimeOps.makeDoubleRange(Double.NaN, true, 5.0, true));
-        assertEquals(new DoubleRange(0.5, 2.5), MockRuntimeOps.makeDoubleRange(0.5, true, 2.5, true));
         assertNull(MockRuntimeOps.composeResourceId("BadNS", "ok", false));
         assertEquals(ResourceId.of("myns", "a/b"), MockRuntimeOps.composeResourceId("myns", "a/b", false));
         assertEquals("#myns:a/b", MockRuntimeOps.composeResourceId("myns", "a/b", true));

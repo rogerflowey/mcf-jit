@@ -3519,13 +3519,6 @@ public final class ScoreRuntimeOps {
         return new ScoreRange(hasLo ? lo : null, hasHi ? hi : null);
     }
 
-    public static Object makeDoubleRange(double lo, boolean hasLo, double hi, boolean hasHi) {
-        if (!hasLo && !hasHi) return null;
-        if ((hasLo && !Double.isFinite(lo)) || (hasHi && !Double.isFinite(hi))) return null;
-        if (hasLo && hasHi && lo > hi) return null;
-        return new DoubleRange(hasLo ? lo : null, hasHi ? hi : null);
-    }
-
     public static Object composeResourceId(String ns, String path, boolean isTag) {
         if (ns == null || ns.isEmpty() || path == null || path.isEmpty()) return null;
         for (int i = 0, n = ns.length(); i < n; i++) {

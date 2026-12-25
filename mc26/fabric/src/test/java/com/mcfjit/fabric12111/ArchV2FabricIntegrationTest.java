@@ -76,7 +76,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import sun.misc.Unsafe;
 
-import java.lang.invoke.SwitchPoint;
 import java.lang.reflect.Field;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -787,13 +786,12 @@ class ArchV2FabricIntegrationTest {
 
         ResourceId rid = ResourceId.parse("demo:deopt_fn");
         mgrA.runtime().compileNow(rid, false);
-        SwitchPoint spBefore = mgrA.runtime().currentSwitchPoint();
-        assertFalse(spBefore.hasBeenInvalidated());
+        long genBefore = mgrA.runtime().reloadGeneration();
         assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, mgrA.runtime().tierOf(rid, false));
 
         mgrA.invalidateScoreboardAssumptions("scoreboard_objective_changed");
-        assertTrue(spBefore.hasBeenInvalidated(),
-                "invalidateScoreboardAssumptions MUST invalidate active SwitchPoint via SwitchPoint.invalidateAll!");
+        assertTrue(mgrA.runtime().reloadGeneration() > genBefore,
+                "invalidateScoreboardAssumptions MUST advance active generation!");
         assertEquals(1, mgrA.assumptionInvalidationCount());
         assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, mgrA.runtime().tierOf(rid, false));
 
@@ -832,10 +830,12 @@ class ArchV2FabricIntegrationTest {
         Score sc = new Score();
         cache.ensureValid(sb1, 1L);
         cache.put("#h", "tmp", net.minecraft.world.scores.ScoreHolder.forNameOnly("#h"), obj, sc, false, false);
-        cache.putObjective("tmp", obj);
+        cache.putObjective("tmp", obj, false, false);
         int slotIdx = cache.findSlot("#h", "tmp");
         assertTrue(slotIdx >= 0);
-        assertSame(obj, cache.getCachedObjective("tmp"));
+        int objIdx = cache.findObjectiveSlotOrAbsent("tmp");
+        assertTrue(objIdx >= 0);
+        assertSame(obj, cache.objectiveCacheAt(objIdx));
 
         // Switching scoreboard scrubs EVERY ref slot cleanly!
         cache.ensureValid(sb2, 2L);
@@ -845,7 +845,7 @@ class ArchV2FabricIntegrationTest {
         assertNull(cache.holderAt(slotIdx));
         assertNull(cache.objectiveAt(slotIdx));
         assertNull(cache.scoreAt(slotIdx));
-        assertNull(cache.getCachedObjective("tmp"));
+        assertEquals(-1, cache.findObjectiveSlotOrAbsent("tmp"));
         cache.clearAll();
         assertFalse(cache.hasAnyRetainedRef());
     }

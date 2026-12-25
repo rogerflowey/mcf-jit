@@ -3544,12 +3544,12 @@ public final class NbtRuntimeOps {
         String expanded = path.expandRawPathForFallback(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
         if (expanded == null || expanded.isEmpty()) return null;
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
-        NbtPathArgument.NbtPath cached = caches.dynamicNbtPaths.get(expanded);
+        NbtPathArgument.NbtPath cached = caches.nbtPaths.get(expanded);
         if (cached != null) return cached;
         StringReader reader = new StringReader(expanded);
         NbtPathArgument.NbtPath parsed = new NbtPathArgument().parse(reader);
         if (reader.canRead()) return null;
-        caches.dynamicNbtPaths.put(expanded, parsed);
+        caches.nbtPaths.put(expanded, parsed);
         return parsed;
     }
 

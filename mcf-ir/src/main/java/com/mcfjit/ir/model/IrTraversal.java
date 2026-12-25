@@ -824,26 +824,6 @@ public final class IrTraversal {
         };
     }
 
-    /** Applies {@code fn} bottom-up to every nested {@link Region} within {@code region}. */
-    public static Region transformRegionsBottomUp(Region region, UnaryOperator<Region> fn) {
-        List<IrOp> ops = region.ops();
-        List<IrOp> mapped = null;
-        for (int i = 0; i < ops.size(); i++) {
-            IrOp op = ops.get(i);
-            IrOp updated = op.mapRegions(child -> transformRegionsBottomUp(child, fn));
-            if (updated != op) {
-                if (mapped == null) {
-                    mapped = new ArrayList<>(ops.size());
-                    for (int j = 0; j < i; j++) mapped.add(ops.get(j));
-                }
-                mapped.add(updated);
-            } else if (mapped != null) {
-                mapped.add(op);
-            }
-        }
-        return fn.apply(mapped == null ? region : new Region(mapped));
-    }
-
     // ---- Fine-Grained Scoreboard Dummy-Objective Assumption Collector ----
 
     /**

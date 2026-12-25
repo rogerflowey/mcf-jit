@@ -320,7 +320,7 @@ final class BuiltInPredicateHandlers {
 
         Map<String, Object> residualLoc = new LinkedHashMap<>();
         Expr callerLevel = new Expr.Load(StateLoc.CTX_DIM, ValueType.LEVEL);
-        Expr nativeExpr = lowerLocationPredicate(predObj, callerLevel, true, lx, ly, lz, residualLoc, ctx);
+        Expr nativeExpr = lowerLocationPredicate(predObj, callerLevel, lx, ly, lz, residualLoc, ctx);
 
         if (residualLoc.isEmpty()) {
             if (ctx.mode() == PredicateSpecs.ContextMode.LOOT_CONTEXT
@@ -386,7 +386,6 @@ final class BuiltInPredicateHandlers {
     private static Expr lowerLocationPredicate(
             PredJsonNode predObj,
             Expr levelExpr,
-            boolean useCallerLevel,
             Expr lx, Expr ly, Expr lz,
             Map<String, Object> residualLoc,
             LoweringContext ctx
@@ -430,7 +429,7 @@ final class BuiltInPredicateHandlers {
                     }
                 }
                 case "block" -> {
-                    Expr blkExpr = lowerBlockPredicate(val, levelExpr, useCallerLevel, lx, ly, lz);
+                    Expr blkExpr = lowerBlockPredicate(val, levelExpr, lx, ly, lz);
                     if (blkExpr == null) {
                         residualLoc.put(key, PredJsonNode.toJavaObject(val));
                     } else {
@@ -501,7 +500,7 @@ final class BuiltInPredicateHandlers {
         return acc;
     }
 
-    private static Expr lowerBlockPredicate(PredJsonNode val, Expr levelExpr, boolean useCallerLevel, Expr lx, Expr ly, Expr lz) {
+    private static Expr lowerBlockPredicate(PredJsonNode val, Expr levelExpr, Expr lx, Expr ly, Expr lz) {
         if (val == null || !val.isObject()) return null;
         PredJsonNode m = val;
         List<String> blockIds = new ArrayList<>();
@@ -544,11 +543,11 @@ final class BuiltInPredicateHandlers {
         if (explicitEmptyBlocks && blockIds.isEmpty() && blockTags.isEmpty()) {
             return Expr.FALSE;
         }
-        if (useCallerLevel && blockIds.size() == 1 && blockTags.isEmpty()) {
+        if (blockIds.size() == 1 && blockTags.isEmpty()) {
             BlockMatcher bm = new BlockMatcher(ResourceId.parse(blockIds.get(0)), false, exactStateProps);
             return new Expr.Query(OpRegistry.BLOCK_MATCHES, List.of(lx, ly, lz, Expr.Const.ofObj(bm)));
         }
-        if (useCallerLevel && blockTags.size() == 1 && blockIds.isEmpty()) {
+        if (blockTags.size() == 1 && blockIds.isEmpty()) {
             BlockMatcher bm = new BlockMatcher(ResourceId.parse(blockTags.get(0)), true, exactStateProps);
             return new Expr.Query(OpRegistry.BLOCK_MATCHES, List.of(lx, ly, lz, Expr.Const.ofObj(bm)));
         }
@@ -764,7 +763,7 @@ final class BuiltInPredicateHandlers {
                     Expr ez = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Z), ValueType.DOUBLE);
                     Expr callerLevel = new Expr.Load(StateLoc.CTX_DIM, ValueType.LEVEL);
                     Map<String, Object> residualLoc = new LinkedHashMap<>();
-                    Expr locExpr = lowerLocationPredicate(locObj, callerLevel, true, ex, ey, ez, residualLoc, ctx);
+                    Expr locExpr = lowerLocationPredicate(locObj, callerLevel, ex, ey, ez, residualLoc, ctx);
                     acc = Expr.and(acc, locExpr);
                     if (!residualLoc.isEmpty()) {
                         residualPred.put(key, residualLoc);
@@ -906,7 +905,7 @@ final class BuiltInPredicateHandlers {
                     Expr onY = new Expr.Query(OpRegistry.PRED_ENTITY_ON_POS_Y, List.of());
                     Expr onZ = new Expr.Query(OpRegistry.PRED_ENTITY_ON_POS_Z, List.of());
                     Map<String, Object> residualStep = new LinkedHashMap<>();
-                    Expr stepLocExpr = lowerLocationPredicate(stepObj, callerLevel, true, onX, onY, onZ, residualStep, ctx);
+                    Expr stepLocExpr = lowerLocationPredicate(stepObj, callerLevel, onX, onY, onZ, residualStep, ctx);
                     if (residualStep.size() == stepObj.size()) {
                         residualPred.put(key, PredJsonNode.toJavaObject(val));
                     } else {

@@ -624,7 +624,7 @@ class SelectorMacroCmdPicAndLeavesTest {
                 SelectorRuntimeOps.selectEntitiesTyped(lvl, null, 0, 0, 0, furthestAll, true));
 
         // Verify TagBucket itself was NOT needlessly sorted by sort=nearest/furthest!
-        Entity[] rawAfterNearest = lvl.entityIndex.tagBucketArray("tie_pool", false);
+        Entity[] rawAfterNearest = lvl.entityIndex.smallestTagBucketArray(Set.of("tie_pool"), false);
         assertNotNull(rawAfterNearest);
         assertSame(allTie.get(allTie.size() - 1), rawAfterNearest[0],
                 "sort=nearest/furthest MUST skip TagBucket full-bucket tracking-order sort!");
@@ -646,6 +646,14 @@ class SelectorMacroCmdPicAndLeavesTest {
 
         AtomicInteger fallbackDynCalls = new AtomicInteger();
         CommandDispatcher<CommandSourceStack> disp = new CommandDispatcher<>();
+        //? if >=1.20.5 {
+        var buildCtx = Commands.createValidationContext(
+                net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(net.minecraft.core.registries.BuiltInRegistries.REGISTRY));
+        net.minecraft.server.commands.ScoreboardCommand.register(disp, buildCtx);
+        //? } else {
+        //net.minecraft.server.commands.ScoreboardCommand.register(disp);
+        //? }
+        net.minecraft.server.commands.ReturnCommand.register(disp);
         disp.register(Commands.literal("dyn_echo")
                 .then(Commands.argument("n", IntegerArgumentType.integer())
                         .executes(c -> {
@@ -668,19 +676,21 @@ class SelectorMacroCmdPicAndLeavesTest {
         var plainMcId = McIds.toMcId(plainId);
         var macroMcId = McIds.toMcId(macroId);
 
-        FunctionSourceCapture.record(plainMcId, List.of(
+        List<String> plainSrc = List.of(
                 "scoreboard players add #cnt acc 1",
                 "return 42"
-        ));
-        FunctionSourceCapture.record(macroMcId, List.of(
+        );
+        List<String> macroSrc = List.of(
                 "$scoreboard players add #sum acc $(v)",
                 "return 7"
-        ));
+        );
+        FunctionSourceCapture.record(plainMcId, plainSrc);
+        FunctionSourceCapture.record(macroMcId, macroSrc);
 
         ServerFunctionLibrary lib = alloc(ServerFunctionLibrary.class);
         Map<net.minecraft.resources.Identifier, CommandFunction<CommandSourceStack>> fnMap = Map.of(
-                plainMcId, stubFn(plainMcId),
-                macroMcId, stubFn(macroMcId));
+                plainMcId, CommandFunction.fromLines(plainMcId, disp, gls, plainSrc),
+                macroMcId, CommandFunction.fromLines(macroMcId, disp, gls, macroSrc));
         setField(lib, ServerFunctionLibrary.class, "functions", fnMap);
         setField(lib, ServerFunctionLibrary.class, "tags", Map.of());
         mgr.onReload(lib);
@@ -835,19 +845,6 @@ class SelectorMacroCmdPicAndLeavesTest {
         assertEquals(CommandDispatchRuntimeOps.MACRO_CMD_PIC_MAX, lruLinked.picSize(),
                 "MacroCmdPic LRU MUST cap strictly at MACRO_CMD_PIC_MAX (256)");
         assertEquals(300, fallbackDynCalls.get());
-    }
-
-    private static CommandFunction<CommandSourceStack> stubFn(net.minecraft.resources.Identifier mcId) {
-        return new CommandFunction<>() {
-            @Override public net.minecraft.resources.Identifier id() { return mcId; }
-            //? if >=1.20.5 {
-            @Override public InstantiatedFunction<CommandSourceStack> instantiate(
-                    CompoundTag args, CommandDispatcher<CommandSourceStack> d) { return null; }
-            //? } else {
-            //@Override public InstantiatedFunction<CommandSourceStack> instantiate(
-            //        CompoundTag args, CommandDispatcher<CommandSourceStack> d, CommandSourceStack s) { return null; }
-            //? }
-        };
     }
 
     // =========================================================================

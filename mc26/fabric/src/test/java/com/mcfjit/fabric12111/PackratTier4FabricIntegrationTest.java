@@ -751,6 +751,16 @@ class PackratTier4FabricIntegrationTest {
                             .then(RequiredArgumentBuilder.<Object, Object>argument(
                                     "f", (ArgumentType<Object>) (ArgumentType<?>) FunctionArgument.functions()).executes(c -> 1))));
 
+            StubCommands fakeCommands = alloc(StubCommands.class);
+            //? if >=26.4 {
+            net.minecraft.commands.ParseBox box = alloc(net.minecraft.commands.ParseBox.class);
+            setField(box, net.minecraft.commands.CommandBox.class, "dispatcher", dispatcher);
+            fakeCommands.stubBox = box;
+            //? } else {
+            //fakeCommands.disp = (CommandDispatcher<CommandSourceStack>) (CommandDispatcher<?>) dispatcher;
+            //? }
+            srv.stubCommands = fakeCommands;
+
             Object adminParseSrc = makeParseSource(true);
             //? if >=26.3 {
             CommandSourceStack adminCss = new CommandSourceStack(
@@ -760,7 +770,7 @@ class PackratTier4FabricIntegrationTest {
                     level,
                     LevelBasedPermissionSet.OWNER,
                     Component.literal("Admin"),
-                    null
+                    srv
             );
             //? } else {
             //CommandSourceStack adminCss = new CommandSourceStack(
@@ -790,20 +800,22 @@ class PackratTier4FabricIntegrationTest {
                             .tryFlatten(dynParse.getContext().build(dynCmd)).orElseThrow();
             CommandFunction<CommandSourceStack> dynCalleeFn = new PlainTextFunction<>(
                     dynCalleeId, List.of(new net.minecraft.commands.execution.tasks.BuildContexts.Unbound<>(dynCmd, dynChain)));
-            CommandFunction<CommandSourceStack> staticCalleeFn = new CommandFunction<>() {
-                @Override public Identifier id() { return staticCalleeId; }
-                //? if >=26.4 {
-                @Override public net.minecraft.commands.functions.InstantiatedFunction<CommandSourceStack> instantiate(
-                        CompoundTag arguments) {
-                    return null;
-                }
-                //? } else {
-                //@Override public net.minecraft.commands.functions.InstantiatedFunction<CommandSourceStack> instantiate(
-                //        CompoundTag arguments, CommandDispatcher<CommandSourceStack> d) {
-                //    return null;
-                //}
-                //? }
-            };
+            //? if >=26.4 {
+            CommandDispatcher<CommandSourceStack> cssDisp = new CommandDispatcher<>();
+            net.minecraft.server.commands.ScoreboardCommand.register(cssDisp);
+            net.minecraft.commands.ParseBox cssBox = net.minecraft.commands.ParseBox.fromFullTree(cssDisp);
+            ParseContext cssParseCtx = new ParseContext.Simple(
+                    LevelBasedPermissionSet.OWNER,
+                    RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY),
+                    net.minecraft.world.flag.FeatureFlags.VANILLA_SET,
+                    ValidationWrapper.Provider.IMMEDIATE);
+            CommandFunction<CommandSourceStack> staticCalleeFn = CommandFunction.fromLines(
+                    staticCalleeId, id -> reader -> cssBox.parse(reader, cssParseCtx).unpack(), staticCalleeSrc);
+            //? } else {
+            //CommandFunction<CommandSourceStack> staticCalleeFn = CommandFunction.fromLines(
+            //        staticCalleeId, (CommandDispatcher<CommandSourceStack>) (CommandDispatcher<?>) dispatcher,
+            //        adminCss, staticCalleeSrc);
+            //? }
             ServerFunctionLibrary fakeLib = alloc(ServerFunctionLibrary.class);
             setField(fakeLib, ServerFunctionLibrary.class, "functions",
                     Map.of(dynCalleeId, dynCalleeFn, staticCalleeId, staticCalleeFn));

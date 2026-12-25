@@ -137,7 +137,6 @@ final class ServerRuntimeCaches {
     // NBT Path & Literal caches
     final BoundedReadCache<String, NbtPathArgument.NbtPath> nbtPaths = new BoundedReadCache<>(4096);
     final BoundedReadCache<String, CompiledPath> compiledPaths = new BoundedReadCache<>(4096);
-    final CompactBoundedCache<String, NbtPathArgument.NbtPath> dynamicNbtPaths = new CompactBoundedCache<>(512);
     final BoundedIdentityCache<NbtPathArgument.NbtPath, Optional<CompiledPath>> mcPathToCompiled = new BoundedIdentityCache<>(1024);
     final BoundedIdentityCache<Object, net.minecraft.nbt.CompoundTag> compiledPathFilters = new BoundedIdentityCache<>(2048);
     final BoundedReadCache<NbtValue, Tag> literalNbtTags = new BoundedReadCache<>(2048);
@@ -147,7 +146,6 @@ final class ServerRuntimeCaches {
 
     // Command Dispatch & Macro caches
     final CompactBoundedCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> opaqueCommands = new CompactBoundedCache<>(1024);
-    final CompactBoundedCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> macroCommands = new CompactBoundedCache<>(1024);
     final BoundedReadCache<Object, Tier4FusedMacroLine<CommandSourceStack>> packratTier4Lines =
             new BoundedReadCache<>(512, line -> { if (line != null) line.clear(); });
     final BoundedReadCache<ResourceId, Optional<Tier4FusedMacroFunction<CommandSourceStack>>> packratTier4Functions =
@@ -380,7 +378,6 @@ final class ServerRuntimeCaches {
         biomeKeys.clear();
         nbtPaths.clear();
         compiledPaths.clear();
-        dynamicNbtPaths.clear();
         mcPathToCompiled.clear();
         compiledPathFilters.clear();
         itemSpecs.clear();
@@ -390,7 +387,6 @@ final class ServerRuntimeCaches {
         java.util.Arrays.fill(fastItemPreds, null);
         //? }
         opaqueCommands.clear();
-        macroCommands.clear();
         clearTier4Caches();
         cachedFnComp = null;
         synchronized (packratEngineLock) {

@@ -129,7 +129,6 @@ public final class McfBytecodeCompiler {
 
     private final RuntimeAbiSpec abi;
     private final int splitBudgetBytes;
-    private final LegacyIrSplitter legacySplitter;
 
     public McfBytecodeCompiler(RuntimeAbiSpec abi) {
         this(abi, DEFAULT_SPLIT_BUDGET_BYTES);
@@ -138,7 +137,6 @@ public final class McfBytecodeCompiler {
     public McfBytecodeCompiler(RuntimeAbiSpec abi, int splitBudgetBytes) {
         this.abi = abi;
         this.splitBudgetBytes = Math.max(400, splitBudgetBytes);
-        this.legacySplitter = new LegacyIrSplitter(this);
     }
 
     public RuntimeAbiSpec abi() { return abi; }
@@ -196,20 +194,39 @@ public final class McfBytecodeCompiler {
     CompiledArtifact compileLoweredWithNonProp(
             LoweredFunction lowered, CallSiteResolver resolver, Map<Integer, int[]> nonPropMap
     ) {
-        try {
-            CompiledArtifact single = compileLoweredSingle(lowered, resolver, nonPropMap);
-            int entrySize = single.methodBytecodeSizes().getOrDefault(single.entryMethodName(), 0);
-            if (entrySize <= splitBudgetBytes) {
-                return single;
+        if (!shouldSkipSingleMethodAttempt(lowered, splitBudgetBytes)) {
+            try {
+                CompiledArtifact single = compileLoweredSingle(lowered, resolver, nonPropMap);
+                int entrySize = single.methodBytecodeSizes().getOrDefault(single.entryMethodName(), 0);
+                if (entrySize <= splitBudgetBytes) {
+                    return single;
+                }
+            } catch (MethodTooLargeException ignored) {
+                // Fall through to generic Layer-2 CFG Region Outliner!
             }
-        } catch (MethodTooLargeException ignored) {
-            // Fall through to generic Layer-2 CFG Region Outliner!
         }
         boolean isMacro = lowered.kind() == FunctionKind.STRUCTURED_MACRO;
         String entryName = isMacro ? "runMacro" : "run";
         String className = makeClassName(lowered.id());
         return CfgMethodOutliner.compileOutlinedFunction(
                 this, lowered, resolver, className, entryName, isMacro, splitBudgetBytes, nonPropMap);
+    }
+
+    private static boolean shouldSkipSingleMethodAttempt(LoweredFunction lowered, int splitBudgetBytes) {
+        int totalInsts = 0;
+        int instThreshold = Math.max(800, splitBudgetBytes / 2);
+        for (BasicBlock b : lowered.blocks()) {
+            List<LoweredInst> insts = b.instructions();
+            totalInsts += insts.size();
+            if (totalInsts > instThreshold) {
+                return true;
+            }
+            if (!insts.isEmpty() && insts.get(insts.size() - 1) instanceof LoweredInst.SwitchInst sw
+                    && sw.keys().length > CfgMethodOutliner.MAX_SWITCH_KEYS) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static String[] entryInterfaces(boolean isMacro) {
@@ -353,72 +370,9 @@ public final class McfBytecodeCompiler {
             CallSiteResolver resolver
     ) {
         Set<Integer> nonPropLoopIds = collectNonPropLoopIds(fn.body());
-
-        if (fn.body().ops().size() > 160) {
-            CompiledArtifact split = legacySplitter.compileSplitFunction(fn, pack, lowerer, effects, liveness, snapshots, resolver, null,
-                    fn.body().ops().size() * 44, nonPropLoopIds);
-            return ensureWithinSplitBudget(split, fn, pack, lowerer, effects, liveness, snapshots, resolver, nonPropLoopIds);
-        }
-
         LoweredFunction full = lowerer.lower(fn, pack, effects, liveness, snapshots);
         Map<Integer, int[]> fullNonProp = computeNonPropLoopsFromLowered(full, nonPropLoopIds);
-
-        if (fn.body().ops().size() >= 2) {
-            try {
-                CompiledArtifact single = compileLoweredSingle(full, resolver, fullNonProp);
-                int entrySize = single.methodBytecodeSizes().getOrDefault(single.entryMethodName(), 0);
-                if (entrySize <= splitBudgetBytes) {
-                    return single;
-                }
-                CompiledArtifact split = legacySplitter.compileSplitFunction(fn, pack, lowerer, effects, liveness, snapshots, resolver,
-                        full, entrySize, nonPropLoopIds);
-                return ensureWithinSplitBudget(split, fn, pack, lowerer, effects, liveness, snapshots, resolver, nonPropLoopIds);
-            } catch (MethodTooLargeException tooLarge) {
-                CompiledArtifact split = legacySplitter.compileSplitFunction(fn, pack, lowerer, effects, liveness, snapshots, resolver, full,
-                        Math.max(tooLarge.getCodeSize(), fn.body().ops().size() * 120), nonPropLoopIds);
-                return ensureWithinSplitBudget(split, fn, pack, lowerer, effects, liveness, snapshots, resolver, nonPropLoopIds);
-            }
-        }
-
-        // Single-op function (e.g., giant Switch, guarded Switch, giant Loop, giant ForEachEntity, giant If)
-        try {
-            CompiledArtifact single = compileLoweredSingle(full, resolver, fullNonProp);
-            int entrySize = single.methodBytecodeSizes().getOrDefault(single.entryMethodName(), 0);
-            if (entrySize <= splitBudgetBytes) {
-                return single;
-            }
-        } catch (MethodTooLargeException ignored) {
-            // Fall through to switch/loop/CFG outlining
-        }
-
-        if (fn.body().ops().size() == 1) {
-            IrOp root = fn.body().ops().get(0);
-            LegacyIrSplitter.SwitchWrapper swWrap = LegacyIrSplitter.extractSwitchWrapper(root);
-            if (swWrap != null) {
-                try {
-                    CompiledArtifact swArt = legacySplitter.compileSplitSwitch(fn, swWrap, pack, lowerer, effects, liveness, snapshots, resolver, full);
-                    if (allMethodsWithinBudget(swArt)) return swArt;
-                } catch (MethodTooLargeException ignored) {
-                    // Giant single switch case -> fall through to generic CFG Region Outliner!
-                }
-            }
-            if (root instanceof IrOp.Loop loop) {
-                try {
-                    CompiledArtifact splitLoop = legacySplitter.tryCompileSplitLoop(fn, loop, pack, lowerer, effects, liveness, snapshots, resolver, full);
-                    if (splitLoop != null && allMethodsWithinBudget(splitLoop)) {
-                        return splitLoop;
-                    }
-                } catch (MethodTooLargeException ignored) {
-                    // Fall through to generic CFG Region Outliner!
-                }
-            }
-        }
-        // Generic Layer-2 CFG Region Outliner handles ALL remaining oversized structures (ForEachEntity, If, Loop with live locals, giant SwitchCase)!
-        boolean isMacro = fn.kind() == FunctionKind.STRUCTURED_MACRO;
-        String entryName = isMacro ? "runMacro" : "run";
-        String className = makeClassName(fn.id());
-        return CfgMethodOutliner.compileOutlinedFunction(
-                this, full, resolver, className, entryName, isMacro, splitBudgetBytes, fullNonProp);
+        return compileLoweredWithNonProp(full, resolver, fullNonProp);
     }
 
     // =========================================================================
@@ -1232,39 +1186,6 @@ public final class McfBytecodeCompiler {
                 || payloadNeedsMacroArray(desc.argEntityPath())
                 || payloadNeedsMacroArray(desc.argBlockPos())
                 || payloadNeedsMacroArray(desc.argBlockPath());
-    }
-
-    boolean allMethodsWithinBudget(CompiledArtifact art) {
-        if (art == null) return false;
-        for (int sz : art.methodBytecodeSizes().values()) {
-            if (sz > splitBudgetBytes) return false;
-        }
-        return true;
-    }
-
-    private CompiledArtifact ensureWithinSplitBudget(
-            CompiledArtifact candidate,
-            IrFunction fn,
-            IrPack pack,
-            SemanticToCfgLowerer lowerer,
-            EffectAnalyzer effects,
-            ContextLivenessAnalysis liveness,
-            SelectorAliasAnalysis.SnapshotAnalysis snapshots,
-            CallSiteResolver resolver,
-            Set<Integer> nonPropLoopIds
-    ) {
-        if (candidate != null && allMethodsWithinBudget(candidate)) {
-            return candidate;
-        }
-        LoweredFunction full = (candidate != null && candidate.lowered() != null)
-                ? candidate.lowered()
-                : lowerer.lower(fn, pack, effects, liveness, snapshots);
-        boolean isMacro = fn.kind() == FunctionKind.STRUCTURED_MACRO;
-        String entryName = isMacro ? "runMacro" : "run";
-        String className = makeClassName(fn.id());
-        return CfgMethodOutliner.compileOutlinedFunction(
-                this, full, resolver, className, entryName, isMacro, splitBudgetBytes,
-                computeNonPropLoopsFromLowered(full, nonPropLoopIds));
     }
 
     // ---- Core Method Bytecode Emission (with Zero-Cost Exception Table SlotFlush!) ----
@@ -3154,15 +3075,14 @@ public final class McfBytecodeCompiler {
 
     private void emitSpillEagerHelper(ClassWriter cw) {
         String metaOwner = Type.getInternalName(ShadowSpillMeta.class);
-        String psOwner = Type.getInternalName(PromotedSlot.class);
         MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, "spill$eager", spillEagerHelperDesc(), null, null);
         mv.visitCode();
         // Params: 0=level, 1=int[] vals, 2=Object metaObj, 3..4=long dirty, 5..6=long present
-        // Locals: 7=PromotedSlot[] slots, 8=int[] indices, 9=int j, 10=int len, 11..12=long bit, 13=PromotedSlot ps
+        // Locals: 7=Object[] linkedSlots, 8=int[] indices, 9=int j, 10=int len, 11..12=long bit, 13=Object slotRef
         mv.visitVarInsn(ALOAD, 2);
         mv.visitTypeInsn(CHECKCAST, metaOwner);
         mv.visitInsn(DUP);
-        mv.visitMethodInsn(INVOKEVIRTUAL, metaOwner, "flushSlots", "()[L" + psOwner + ";", false);
+        mv.visitFieldInsn(GETFIELD, metaOwner, "linkedFlushSlots", "[Ljava/lang/Object;");
         mv.visitVarInsn(ASTORE, 7);
         mv.visitMethodInsn(INVOKEVIRTUAL, metaOwner, "flushSlotIndices", "()[I", false);
         mv.visitVarInsn(ASTORE, 8);
@@ -3213,22 +3133,16 @@ public final class McfBytecodeCompiler {
 
         mv.visitVarInsn(ALOAD, 0);
         mv.visitVarInsn(ALOAD, 13);
-        mv.visitMethodInsn(INVOKEVIRTUAL, psOwner, "holderName", "()Ljava/lang/String;", false);
-        mv.visitVarInsn(ALOAD, 13);
-        mv.visitMethodInsn(INVOKEVIRTUAL, psOwner, "objective", "()Ljava/lang/String;", false);
         mv.visitVarInsn(ALOAD, 1);
         mv.visitVarInsn(ILOAD, 9);
         mv.visitInsn(IALOAD);
-        RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_NAMED_SCORE);
+        RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_NAMED_SCORE_SLOT);
         mv.visitJumpInsn(GOTO, loopNext);
 
         mv.visitLabel(doReset);
         mv.visitVarInsn(ALOAD, 0);
         mv.visitVarInsn(ALOAD, 13);
-        mv.visitMethodInsn(INVOKEVIRTUAL, psOwner, "holderName", "()Ljava/lang/String;", false);
-        mv.visitVarInsn(ALOAD, 13);
-        mv.visitMethodInsn(INVOKEVIRTUAL, psOwner, "objective", "()Ljava/lang/String;", false);
-        RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.RESET_NAMED_SCORE);
+        RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.RESET_NAMED_SCORE_SLOT);
         mv.visitInsn(POP);
 
         mv.visitLabel(loopNext);

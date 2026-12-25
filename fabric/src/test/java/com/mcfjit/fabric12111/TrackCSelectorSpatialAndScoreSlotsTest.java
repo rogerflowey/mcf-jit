@@ -107,7 +107,6 @@ class TrackCSelectorSpatialAndScoreSlotsTest {
         ServerJitManager.shutdown(null);
         ServerRuntimeCaches.clearHeadlessCaches();
         TurboServerContext.resetActiveForTests();
-        TurboConfig.syncFieldsFromActive();
     }
 
     @SuppressWarnings("unchecked")

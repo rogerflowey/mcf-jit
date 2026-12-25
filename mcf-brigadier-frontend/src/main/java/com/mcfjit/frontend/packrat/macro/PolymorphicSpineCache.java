@@ -173,20 +173,6 @@ public final class PolymorphicSpineCache<S extends TrackedInput, T> {
         return false;
     }
 
-    public void recordDeopt(CompiledSpine<S, T> spine) {
-        if (spine != null) {
-            spine.recordDeopt();
-        }
-        spineDeopts++;
-    }
-
-    public void recordDirectHit(CompiledSpine<S, T> spine) {
-        if (spine != null) {
-            spine.recordHit();
-        }
-        spineHits++;
-    }
-
     public TemplateInvariantFrontier unifiedFrontier() { return unifiedFrontier; }
     public int maxShapes() { return maxShapes; }
     public int maxFrontierEntries() { return maxFrontierEntries; }

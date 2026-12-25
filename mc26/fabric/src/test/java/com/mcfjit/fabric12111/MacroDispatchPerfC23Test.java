@@ -531,7 +531,7 @@ class MacroDispatchPerfC23Test {
         assertEquals(1275, sbSum.get());
         assertNotNull(sbLinked.tier4Line, "2-param structural scoreboard macro MUST bind Packrat Tier-4 line on LinkedMacroSlot");
         assertTrue(mgr.packratTier4Hits() > 0, "Repeated 2-param macro calls MUST promote and hit Packrat Tier-4");
-        assertEquals(0, mgr.caches().macroCommands.size(), "Packrat macro MUST NOT pollute global caches.macroCommands");
+        assertEquals(0, mgr.caches().opaqueCommands.size(), "Packrat macro MUST NOT pollute global caches.macroCommands");
 
         // 4b. 1-param `$particle flame ~ ~$(y) ~` enters per-callsite Packrat Tier-4 line!
         MacroTemplateSlot partSlot = new MacroTemplateSlot("particle flame ~ ~$(y) ~", List.of("y"));
@@ -544,7 +544,7 @@ class MacroDispatchPerfC23Test {
         }
         assertEquals(50, particleCount.get());
         assertNotNull(partLinked.tier4Line, "1-param particle macro MUST bind Packrat Tier-4 line on LinkedMacroSlot");
-        assertEquals(0, mgr.caches().macroCommands.size(), "1-param Packrat macro MUST NOT pollute global caches.macroCommands");
+        assertEquals(0, mgr.caches().opaqueCommands.size(), "1-param Packrat macro MUST NOT pollute global caches.macroCommands");
 
         // 4c. Megamorphic `$$(raw)` bypasses Packrat Tier-4 & NEVER pollutes caches.macroCommands!
         MacroTemplateSlot megaSlot = new MacroTemplateSlot("$(raw)", List.of("raw"));
@@ -557,7 +557,7 @@ class MacroDispatchPerfC23Test {
             assertEquals(i, st.lastResult);
         }
         assertEquals(140, dynCount.get());
-        assertEquals(0, mgr.caches().macroCommands.size(),
+        assertEquals(0, mgr.caches().opaqueCommands.size(),
                 "Megamorphic bare $(raw) callsite MUST NOT pollute global caches.macroCommands!");
         assertNull(megaLinked.tier4Line,
                 "Bare $(raw) MUST NOT allocate a Tier-4 Packrat line!");
@@ -569,7 +569,7 @@ class MacroDispatchPerfC23Test {
         CommandDispatchRuntimeOps.invokeMacroTemplateLine(
                 st, lvl, brokenLinked, List.of("x"), new Object[]{"bad1"}, List.of("x"));
         assertFalse(st.lastSuccess);
-        assertEquals(0, mgr.caches().macroCommands.size());
+        assertEquals(0, mgr.caches().opaqueCommands.size());
 
         // 4e. Mc26ArgUnpacker.safeCachedArgValue defensively copies mutable CompoundTag
         Mc26ArgUnpacker unpacker = Mc26ArgUnpacker.forLevel(lvl);

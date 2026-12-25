@@ -202,7 +202,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             boolean strictQuota
     ) {
         this(pack, abi, pipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
-                verifyBytecodeOnCompile, asyncCompileOpThreshold, strictQuota, false);
+                verifyBytecodeOnCompile, asyncCompileOpThreshold, strictQuota, true);
     }
 
     public TieredJitEngine(

@@ -67,7 +67,6 @@ class EntityIndexScalingTest {
     @AfterEach
     void cleanup() {
         TurboServerContext.resetActiveForTests();
-        TurboConfig.syncFieldsFromActive();
     }
 
     @SuppressWarnings("unchecked")
@@ -127,41 +126,37 @@ class EntityIndexScalingTest {
                 idx.onEntityAdded(stubEntity(EntityType.PIG, "common"));
             }
 
-            // 1. Multi-type type=#undead returns zero-copy composite view (NOT ArrayList), strictly disjoint
-            Collection<Entity> undeadView = idx.smallestCandidateBucket(null, List.of(EntityTypeTags.UNDEAD), null);
-            assertNotNull(undeadView);
-            assertFalse(undeadView instanceof ArrayList<?>,
-                    "Multi-type #tag lookup MUST return zero-copy composite view, not an ArrayList copy");
-            assertEquals(66, undeadView.size());
-            assertTrue(undeadView.contains(zombies.get(0)));
-            assertTrue(undeadView.contains(rareSkeleton));
-
+            // 1. Multi-type type=#undead matches ZOMBIE + SKELETON via rawTypeBuckets + matchesAllTypeTags
+            var allBuckets = idx.rawTypeBuckets();
+            assertNotNull(allBuckets);
             Set<Entity> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-            for (Entity e : undeadView) {
-                assertTrue(seen.add(e), "Disjoint composite view MUST yield each entity at most once");
+            for (var tb : allBuckets) {
+                if (ServerLevelEntityIndex.matchesAllTypeTags(tb.type(), List.of(EntityTypeTags.UNDEAD))) {
+                    for (Entity e : tb.entities()) {
+                        assertTrue(seen.add(e), "Disjoint per-type buckets MUST yield each entity at most once");
+                    }
+                }
             }
             assertEquals(66, seen.size());
+            assertTrue(seen.contains(zombies.get(0)));
+            assertTrue(seen.contains(rareSkeleton));
 
-            // 2. Single-tag overload avoids Set.of(...) and selects smaller tag bucket ("rare":1 < undead:66)
-            Collection<Entity> withRareTag = idx.smallestCandidateBucket(
-                    null, List.of(EntityTypeTags.UNDEAD), "rare", null);
+            // 2. Single-tag lookup selects rare tag bucket directly ("rare": 1)
+            Collection<Entity> withRareTag = idx.smallestTagBucket("rare", null);
             assertNotNull(withRareTag);
             assertEquals(1, withRareTag.size());
             assertTrue(withRareTag.contains(rareSkeleton));
 
-            // 3. When tag bucket ("common":266) is larger than undead (66), selects undead composite view
-            Collection<Entity> withCommonTag = idx.smallestCandidateBucket(
-                    null, List.of(EntityTypeTags.UNDEAD), "common", null);
-            assertNotNull(withCommonTag);
-            assertEquals(66, withCommonTag.size());
-            assertFalse(withCommonTag instanceof ArrayList<?>);
-
-            // 4. Multiple positive type=#tags intersect cleanly -> only SKELETON (26), returning raw bucket directly
-            Collection<Entity> undeadSkeletons = idx.smallestCandidateBucket(
-                    null, List.of(EntityTypeTags.UNDEAD, EntityTypeTags.SKELETONS), null, null);
-            assertNotNull(undeadSkeletons);
+            // 3. Multiple positive type=#tags intersect cleanly -> only SKELETON (26)
+            List<Entity> undeadSkeletons = new ArrayList<>();
+            for (var tb : allBuckets) {
+                if (ServerLevelEntityIndex.matchesAllTypeTags(
+                        tb.type(), List.of(EntityTypeTags.UNDEAD, EntityTypeTags.SKELETONS))) {
+                    undeadSkeletons.addAll(tb.entities());
+                }
+            }
             assertEquals(26, undeadSkeletons.size());
-            assertEquals(skeletons, new ArrayList<>(undeadSkeletons));
+            assertEquals(skeletons, undeadSkeletons);
         } finally {
             bindTempTags(EntityType.ZOMBIE, prevZombie);
             bindTempTags(EntityType.SKELETON, prevSkeleton);

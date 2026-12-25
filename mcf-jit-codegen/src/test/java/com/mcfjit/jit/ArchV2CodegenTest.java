@@ -164,9 +164,6 @@ public class ArchV2CodegenTest {
         public static Object makeIntRange(int lo, boolean hasLo, int hi, boolean hasHi) {
             return MockRuntimeOps.makeIntRange(lo, hasLo, hi, hasHi);
         }
-        public static Object makeDoubleRange(double lo, boolean hasLo, double hi, boolean hasHi) {
-            return MockRuntimeOps.makeDoubleRange(lo, hasLo, hi, hasHi);
-        }
         public static Object composeResourceId(String ns, String path, boolean isTag) {
             return MockRuntimeOps.composeResourceId(ns, path, isTag);
         }

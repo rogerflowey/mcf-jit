@@ -3930,7 +3930,7 @@ public final class CommandDispatchRuntimeOps {
         if (parseSrc == null) return null;
         Object permKey = DEFAULT_UNPACKER.permissionCacheKey(parseSrc);
         ServerRuntimeCaches caches = ServerRuntimeCaches.forServer(server);
-        var cache = useMacroCache ? caches.macroCommands : caches.opaqueCommands;
+        var cache = caches.opaqueCommands;
         CachedCommandEntry head = cache.get(cmd);
         int depth = 0;
         for (CachedCommandEntry cur = head; cur != null; cur = cur.nextPerm) {

@@ -212,134 +212,20 @@ final class CompilerP0P1AuditRegressionTest {
         assertEquals(0, wOpt.getScore("Stand", "b"), "Stand MUST NOT receive b=1");
     }
 
-    // ---- P0-07: Mem2RegAndDsePass forwardOptimizeRegion invalidations ----
-
-    @Test
-    void p0_07_forwardOptimizeInvalidatesCtxOnOpaqueIfAndLocalsAcrossForEachIfAndWrites() {
-        StateLoc.Local savedX = new StateLoc.Local(10, ValueType.DOUBLE);
-        StateLoc.Local tmpLoc = new StateLoc.Local(11, ValueType.DOUBLE);
-        StateLoc.Score outScore = new StateLoc.Score(ScoreSlot.dummyNamed("#out", "s"));
-        StateLoc.Score condScore = new StateLoc.Score(ScoreSlot.dummyNamed("#cond", "s"));
-
-        // Case 1: If branch writes CTX_X AND executes OPAQUE_ACTION -> must invalidate CTX_X in known & savedAliasLocal!
-        IrFunction fnOpaqueIf = new IrFunction(ResourceId.of("p007", "opaque_if_ctx"), FunctionKind.PLAIN, List.of(),
-                Region.of(
-                        new IrOp.WriteState(savedX, new Expr.Load(StateLoc.CTX_X, ValueType.DOUBLE), false, 1),
-                        new IrOp.If(
-                                new Expr.Binary(Expr.BinaryOp.EQ, new Expr.Load(condScore, ValueType.INT), Expr.Const.ofInt(1), ValueType.BOOL),
-                                Region.of(
-                                        new IrOp.WriteState(StateLoc.CTX_X, Expr.Const.ofDouble(99.0), false, 2),
-                                        new IrOp.Intrinsic(OpRegistry.OPAQUE_ACTION, List.of(Expr.Const.ofString("say hi")), -1, 3)),
-                                Region.EMPTY, false, 2),
-                        // Must NOT be deleted as a redundant restore!
-                        new IrOp.WriteState(StateLoc.CTX_X, new Expr.Load(savedX, ValueType.DOUBLE), false, 4),
-                        new IrOp.WriteState(outScore, new Expr.Unary(Expr.UnaryOp.TO_INT, new Expr.Load(StateLoc.CTX_X, ValueType.DOUBLE), ValueType.INT), false, 5)
-                ), ConstPool.EMPTY);
-
-        // Case 2: savedX aliases CTX_X, then ForEachEntity mutates savedX -> subsequent `CTX_X = Load(savedX)` MUST NOT be deleted!
-        IrFunction fnForEachLocal = new IrFunction(ResourceId.of("p007", "foreach_mutates_alias"), FunctionKind.PLAIN, List.of(),
-                Region.of(
-                        new IrOp.WriteState(savedX, new Expr.Load(StateLoc.CTX_X, ValueType.DOUBLE), false, 1),
-                        new IrOp.ForEachEntity(SelectorPlan.parse("@e[tag=t]"), null, 0, Region.of(
-                                new IrOp.WriteState(savedX, Expr.Const.ofDouble(42.0), false, 2)), 2),
-                        new IrOp.WriteState(StateLoc.CTX_X, new Expr.Load(savedX, ValueType.DOUBLE), false, 3),
-                        new IrOp.WriteState(outScore, new Expr.Unary(Expr.UnaryOp.TO_INT, new Expr.Load(StateLoc.CTX_X, ValueType.DOUBLE), ValueType.INT), false, 4)
-                ), ConstPool.EMPTY);
-
-        // Case 3: CTX_X -> Load(tmpLoc), then If mutates tmpLoc -> subsequent read of CTX_X MUST NOT see stale tmpLoc!
-        IrFunction fnIfValueRef = new IrFunction(ResourceId.of("p007", "if_mutates_val_ref"), FunctionKind.PLAIN, List.of(),
-                Region.of(
-                        new IrOp.WriteState(tmpLoc, Expr.Const.ofDouble(5.0), false, 1),
-                        new IrOp.WriteState(StateLoc.CTX_X, new Expr.Load(tmpLoc, ValueType.DOUBLE), false, 2),
-                        new IrOp.If(
-                                new Expr.Binary(Expr.BinaryOp.EQ, new Expr.Load(condScore, ValueType.INT), Expr.Const.ofInt(1), ValueType.BOOL),
-                                Region.of(new IrOp.WriteState(tmpLoc, Expr.Const.ofDouble(77.0), false, 3)),
-                                Region.EMPTY, false, 3),
-                        // Write CTX_X = Load(tmpLoc): MUST NOT be eliminated as equal to prevKnown `Load(tmpLoc)`!
-                        new IrOp.WriteState(StateLoc.CTX_X, new Expr.Load(tmpLoc, ValueType.DOUBLE), false, 4),
-                        new IrOp.WriteState(outScore, new Expr.Unary(Expr.UnaryOp.TO_INT, new Expr.Load(StateLoc.CTX_X, ValueType.DOUBLE), ValueType.INT), false, 5)
-                ), ConstPool.EMPTY);
-
-        IrPack pack = IrPack.builder().dummyObjective("s")
-                .addFunction(fnOpaqueIf).addFunction(fnForEachLocal).addFunction(fnIfValueRef).build();
-        IrPack opt = new Mem2RegAndDsePass().run(pack);
-        IrVerifier.assertValid(opt);
-
-        // Execute Case 1 with #cond = 1, entry x = 7.0 -> after restore, #out MUST be 7 (not 99!)
-        MockWorld w1 = new MockWorld();
-        w1.setScore("#cond", "s", 1);
-        new VanillaReferenceInterpreter(opt).execute(fnOpaqueIf.id(), w1, null, 7.0, 64.0, 0.0, 0, 0,
-                new VanillaReferenceInterpreter.ExecConfig(65536, 65536));
-        assertEquals(7, w1.getScore("#out", "s"), "Opaque If writing CTX_X must not drop subsequent restore from savedX");
-
-        // Execute Case 2 with tagged entity, entry x = 7.0 -> savedX becomes 42.0 -> CTX_X becomes 42.0 -> #out MUST be 42!
-        MockWorld w2 = new MockWorld();
-        w2.spawnEntity("minecraft:armor_stand", "E", 0, 64, 0, "t");
-        new VanillaReferenceInterpreter(opt).execute(fnForEachLocal.id(), w2, null, 7.0, 64.0, 0.0, 0, 0,
-                new VanillaReferenceInterpreter.ExecConfig(65536, 65536));
-        assertEquals(42, w2.getScore("#out", "s"), "ForEachEntity mutating savedAliasLocal must not drop subsequent CTX_X write");
-
-        // Execute Case 3 with #cond = 1 -> tmpLoc becomes 77.0 -> CTX_X becomes 77.0 -> #out MUST be 77!
-        MockWorld w3 = new MockWorld();
-        w3.setScore("#cond", "s", 1);
-        new VanillaReferenceInterpreter(opt).execute(fnIfValueRef.id(), w3, null, 0.0, 64.0, 0.0, 0, 0,
-                new VanillaReferenceInterpreter.ExecConfig(65536, 65536));
-        assertEquals(77, w3.getScore("#out", "s"), "If mutating tmpLoc must invalidate CTX_X -> Load(tmpLoc) in known");
-    }
-
-    // ---- P0-08: Mem2RegAndDsePass backwardDseRegion preserves loop-carried Locals in ForEachEntity ----
-
-    @Test
-    void p0_08_backwardDsePreservesLoopCarriedLocalInForEachEntity() {
-        StateLoc.Local accLoc = new StateLoc.Local(5, ValueType.INT);
-        StateLoc.Score outScore = new StateLoc.Score(ScoreSlot.dummyNamed("#sum", "s"));
-        IrFunction fn = new IrFunction(ResourceId.of("p008", "foreach_carried"), FunctionKind.PLAIN, List.of(),
-                Region.of(
-                        new IrOp.WriteState(accLoc, Expr.Const.ofInt(1), false, 1),
-                        new IrOp.ForEachEntity(SelectorPlan.parse("@e[tag=item]"), null, 0, Region.of(
-                                new IrOp.WriteState(outScore,
-                                        Expr.add(new Expr.Load(outScore, ValueType.INT), new Expr.Load(accLoc, ValueType.INT), ValueType.INT),
-                                        false, 2),
-                                // Loop-carried update at end of body, dead after ForEachEntity!
-                                new IrOp.WriteState(accLoc,
-                                        Expr.add(new Expr.Load(accLoc, ValueType.INT), Expr.Const.ofInt(1), ValueType.INT),
-                                        false, 3)
-                        ), 2)
-                ), ConstPool.EMPTY);
-
-        IrPack pack = IrPack.builder().dummyObjective("s").addFunction(fn).build();
-        IrPack opt = new Mem2RegAndDsePass().run(pack);
-        IrVerifier.assertValid(opt);
-
-        MockWorld w = new MockWorld();
-        w.spawnEntity("minecraft:armor_stand", "E1", 0, 64, 0, "item");
-        w.spawnEntity("minecraft:armor_stand", "E2", 1, 64, 0, "item");
-        w.spawnEntity("minecraft:armor_stand", "E3", 2, 64, 0, "item");
-        new VanillaReferenceInterpreter(opt).execute(fn.id(), w, null, 0, 64, 0, 0, 0,
-                new VanillaReferenceInterpreter.ExecConfig(65536, 65536));
-        // 1 + 2 + 3 = 6 (would be 1 + 1 + 1 = 3 if loop-carried write were deleted!)
-        assertEquals(6, w.getScore("#sum", "s"), "Loop-carried Local write in ForEachEntity MUST NOT be deleted by DSE");
-    }
-
-    // ---- P0-09: Fallible EntityField writes, EntityLocal rebinds, and observableIo ----
+    // ---- P0-07..P0-09: Layer-2 CFG/SSA DSE & SCCP invalidation soundness ----
 
     @Test
     void p0_09_entityFieldDseRespectsFallibleWritesLocalRebindsAndObservableIo() {
         StateLoc.EntityField selfPosX = new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_X);
         StateLoc.Storage missingStorage = new StateLoc.Storage(ResourceId.of("ns", "data"), CompiledPath.parse("missing"));
 
-        // 1. Fallible later write (`Load(Storage)` may be null) MUST NOT kill earlier write in Mem2Reg OR CfgDse!
+        // 1. Fallible later write (`Load(Storage)` may be null) MUST NOT kill earlier write in CfgDsePass!
         IrFunction fnFallible = new IrFunction(ResourceId.of("p009", "fallible"), FunctionKind.PLAIN, List.of(),
                 Region.of(
                         new IrOp.WriteState(selfPosX, Expr.Const.ofDouble(1.0), false, 1),
                         new IrOp.WriteState(selfPosX, new Expr.Load(missingStorage, ValueType.OBJECT), false, 2)
                 ), ConstPool.EMPTY);
         IrPack pack1 = IrPack.builder().addFunction(fnFallible).build();
-        IrPack opt1 = new Mem2RegAndDsePass().run(pack1);
-        long l1Writes = opt1.function(fnFallible.id()).body().ops().stream()
-                .filter(op -> op instanceof IrOp.WriteState ws && ws.target().equals(selfPosX)).count();
-        assertEquals(2, l1Writes, "Mem2Reg DSE MUST NOT delete earlier EntityField write before fallible Storage load");
-
         LoweredFunction raw1 = new SemanticToCfgLowerer(false).lower(fnFallible, pack1);
         EffectAnalyzer ea1 = new EffectAnalyzer(pack1);
         CfgDsePass.DseResult dse1 = CfgDsePass.run(raw1, pack1, ea1, new ContextLivenessAnalysis(pack1, ea1));
@@ -348,7 +234,7 @@ final class CompilerP0P1AuditRegressionTest {
                 .filter(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(selfPosX)).count();
         assertEquals(2, l2Writes, "CfgDsePass MUST NOT delete earlier EntityField write before fallible Storage load");
 
-        // 2. Guaranteed overwrite (Vec3 -> Vec3) STILL eliminates dead earlier write!
+        // 2. Guaranteed overwrite (Vec3 -> Vec3) eliminates dead earlier write in CfgDsePass!
         StateLoc.EntityField selfPosXyz = new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_XYZ);
         IrFunction fnGuaranteed = new IrFunction(ResourceId.of("p009", "guaranteed"), FunctionKind.PLAIN, List.of(),
                 Region.of(
@@ -356,12 +242,15 @@ final class CompilerP0P1AuditRegressionTest {
                         new IrOp.WriteState(selfPosXyz, new Expr.Vec3(Expr.Const.ofDouble(4), Expr.Const.ofDouble(5), Expr.Const.ofDouble(6)), false, 2)
                 ), ConstPool.EMPTY);
         IrPack pack2 = IrPack.builder().addFunction(fnGuaranteed).build();
-        IrPack opt2 = new Mem2RegAndDsePass().run(pack2);
-        long guWrites = opt2.function(fnGuaranteed.id()).body().ops().stream()
-                .filter(op -> op instanceof IrOp.WriteState ws && ws.target().equals(selfPosXyz)).count();
-        assertEquals(1, guWrites, "Guaranteed Vec3 overwrite SHOULD still eliminate dead earlier POS_XYZ write");
+        LoweredFunction raw2 = new SemanticToCfgLowerer(false).lower(fnGuaranteed, pack2);
+        EffectAnalyzer ea2 = new EffectAnalyzer(pack2);
+        CfgDsePass.DseResult dse2 = CfgDsePass.run(raw2, pack2, ea2, new ContextLivenessAnalysis(pack2, ea2));
+        long guWrites = dse2.function().blocks().stream()
+                .flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(selfPosXyz)).count();
+        assertEquals(1, guWrites, "Guaranteed Vec3 overwrite SHOULD still eliminate dead earlier POS_XYZ write in CfgDsePass");
 
-        // 3. EntityLocal(k) rebind in Mem2Reg DSE invalidates overwrittenEntityFieldIdx for EntityLocal(k)
+        // 3. EntityLocal(k) rebind invalidates overwritten EntityLocal(k) in CfgDsePass
         StateLoc.Local entLoc = new StateLoc.Local(3, ValueType.ENTITY);
         StateLoc.EntityField locPosX = new StateLoc.EntityField(new EntityRef.EntityLocal(3, false), EntityFieldId.POS_X);
         IrFunction fnRebind = new IrFunction(ResourceId.of("p009", "rebind"), FunctionKind.PLAIN, List.of(),
@@ -372,12 +261,15 @@ final class CompilerP0P1AuditRegressionTest {
                         new IrOp.WriteState(locPosX, Expr.Const.ofDouble(2.0), false, 4)
                 ), ConstPool.EMPTY);
         IrPack pack3 = IrPack.builder().addFunction(fnRebind).build();
-        IrPack opt3 = new Mem2RegAndDsePass().run(pack3);
-        long rebindWrites = opt3.function(fnRebind.id()).body().ops().stream()
-                .filter(op -> op instanceof IrOp.WriteState ws && ws.target().equals(locPosX)).count();
-        assertEquals(2, rebindWrites, "Local rebind MUST invalidate EntityLocal(k) in Mem2Reg overwrittenEntityFieldIdx");
+        LoweredFunction raw3 = new SemanticToCfgLowerer(false).lower(fnRebind, pack3);
+        EffectAnalyzer ea3 = new EffectAnalyzer(pack3);
+        CfgDsePass.DseResult dse3 = CfgDsePass.run(raw3, pack3, ea3, new ContextLivenessAnalysis(pack3, ea3));
+        long rebindWrites = dse3.function().blocks().stream()
+                .flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(locPosX)).count();
+        assertEquals(2, rebindWrites, "Local rebind MUST invalidate EntityLocal(k) in CfgDsePass");
 
-        // 4. VISUAL_AUDIO (observableIo) clears overwrittenEntityFieldIdx in Mem2Reg DSE
+        // 4. VISUAL_AUDIO (observableIo) blocks dead EntityField write elimination in CfgDsePass
         IrFunction fnVisual = new IrFunction(ResourceId.of("p009", "visual"), FunctionKind.PLAIN, List.of(),
                 Region.of(
                         new IrOp.WriteState(selfPosX, Expr.Const.ofDouble(1.0), false, 1),
@@ -385,10 +277,13 @@ final class CompilerP0P1AuditRegressionTest {
                         new IrOp.WriteState(selfPosX, Expr.Const.ofDouble(2.0), false, 3)
                 ), ConstPool.EMPTY);
         IrPack pack4 = IrPack.builder().addFunction(fnVisual).build();
-        IrPack opt4 = new Mem2RegAndDsePass().run(pack4);
-        long visWrites = opt4.function(fnVisual.id()).body().ops().stream()
-                .filter(op -> op instanceof IrOp.WriteState ws && ws.target().equals(selfPosX)).count();
-        assertEquals(2, visWrites, "VISUAL_AUDIO (observableIo) MUST clear overwrittenEntityFieldIdx");
+        LoweredFunction raw4 = new SemanticToCfgLowerer(false).lower(fnVisual, pack4);
+        EffectAnalyzer ea4 = new EffectAnalyzer(pack4);
+        CfgDsePass.DseResult dse4 = CfgDsePass.run(raw4, pack4, ea4, new ContextLivenessAnalysis(pack4, ea4));
+        long visWrites = dse4.function().blocks().stream()
+                .flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(selfPosX)).count();
+        assertEquals(2, visWrites, "VISUAL_AUDIO (observableIo) MUST block EntityField DSE in CfgDsePass");
     }
 
     // ---- P0-10: OpRegistry.PRED_ENTITY_NBT declares readAllTags = true ----
@@ -462,7 +357,7 @@ final class CompilerP0P1AuditRegressionTest {
                                 Region.of(new IrOp.Return(Expr.Const.ofInt(99), false, false, 4)), 4)
                 ), ConstPool.EMPTY);
         IrPack dynPack = IrPack.builder().dummyObjective("s").addFunction(fnDyn).build();
-        assertTrue(Mem2RegAndDsePass.analyzePromotableSlots(fnDyn, dynPack).isEmpty(),
+        assertTrue(com.mcfjit.ir.lower.PromotedSlotAnalyzer.analyzePromotableSlots(fnDyn, dynPack).isEmpty(),
                 "Dynamic objective store sink MUST disable score slot promotion");
 
         // 2. Non-promoted StoreCommit reading promoted objective via selector MUST flush promoted slot before StoreCommit

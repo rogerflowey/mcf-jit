@@ -15,7 +15,6 @@ import com.mcfjit.jit.codegen.HiddenClassLoader;
 import org.junit.jupiter.api.Test;
 
 import java.lang.invoke.MethodHandle;
-import java.lang.invoke.SwitchPoint;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -155,19 +154,16 @@ public class TieredCallSiteRuntimeTest {
             assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, rt.tierOf(ResourceId.parse("demo:cold")),
                     "Uninvoked cold functions MUST NEVER be compiled!");
 
-            // Cache caller's dynamicInvoker, compile callee, then Tier-2 hot-swap callee WITHOUT recompiling caller!
+            // Cache caller's dynamicInvoker and compile callee: caller invokes newly compiled callee seamlessly!
             Class<?> callerHidden = rt.loadedClass(callerId).hiddenClass();
             MethodHandle callerInvoker = rt.dynamicInvoker(callerId);
             rt.compileNow(calleeId);
-            IrFunction tier2Callee = new McFunctionParser().parseFunction(calleeId, "scoreboard players set #x s 42\n");
-            rt.hotSwapTier2(calleeId, tier2Callee);
-            assertEquals(TieredCallSiteRuntime.Tier.TIER_2_SPECIALIZED, rt.tierOf(calleeId));
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(calleeId));
             assertSame(callerHidden, rt.loadedClass(callerId).hiddenClass());
-            assertEquals(1, rt.tier2HotSwapCount());
 
             w.setScore("#x", "s", 0);
             callerInvoker.invoke(new JitExecState(), w, p, 0.0, 64.0, 0.0, 0f, 0f, 0);
-            assertEquals(42, w.getScore("#x", "s"));
+            assertEquals(10, w.getScore("#x", "s"));
         }
     }
 
@@ -308,26 +304,25 @@ public class TieredCallSiteRuntimeTest {
             }
 
             // Reloader thread rapidly toggling packA <-> packB 60 times
-            List<SwitchPoint> retiredSps = new ArrayList<>();
+            long prevGen = rt.reloadGeneration();
             for (int i = 0; i < 60; i++) {
-                retiredSps.add(rt.currentSwitchPoint());
                 IrPack next = (i % 2 == 0) ? packB : packA;
                 packRef.set(next);
                 rt.reload(LazyFunctionProvider.fromStaticPack(next));
+                long curGen = rt.reloadGeneration();
+                assertTrue(curGen > prevGen, "Every reload MUST monotonically advance generation!");
+                prevGen = curGen;
             }
             stop.set(true);
             for (Future<?> f : futures) f.get(10, TimeUnit.SECONDS);
             pool.shutdownNow();
 
-            // Final clean reload to packB: only_a must be pruned, all retired SwitchPoints invalidated, active SP live!
-            retiredSps.add(rt.currentSwitchPoint());
+            // Final clean reload to packB: only_a must be pruned, active generation live!
             packRef.set(packB);
             rt.reload(LazyFunctionProvider.fromStaticPack(packB));
 
-            for (SwitchPoint sp : retiredSps) {
-                assertTrue(sp.hasBeenInvalidated(), "Every retired SwitchPoint MUST be invalidated!");
-            }
-            assertFalse(rt.currentSwitchPoint().hasBeenInvalidated(), "Active SwitchPoint MUST be valid!");
+            assertTrue(rt.reloadGeneration() > prevGen);
+            assertFalse(rt.isGenerationInvalidated(), "Active generation MUST be valid!");
             assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, rt.tierOf(onlyAId));
 
             // Execute sharedId under final packB -> MUST observe 3 (packB), never stale 1 (packA)!
@@ -469,14 +464,14 @@ public class TieredCallSiteRuntimeTest {
             assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(fnId));
             assertEquals(20, w1.getScore("#x", "hp"));
             assertEquals(1, w1.getScore("#ok", "res"));
-            SwitchPoint sp1 = rt.currentSwitchPoint();
+            long gen1 = rt.reloadGeneration();
 
             // Runtime assumption broken: ServerScoreboard recreated "hp" as read-only CRITERION!
             hpKind.set(ObjectiveKind.CRITERION);
             rt.invalidateAssumption("objective hp recreated as CRITERION");
 
-            assertTrue(sp1.hasBeenInvalidated(), "invalidateAssumption MUST invalidate SwitchPoint!");
-            assertFalse(rt.currentSwitchPoint().hasBeenInvalidated());
+            assertTrue(rt.reloadGeneration() > gen1, "invalidateAssumption MUST advance generation!");
+            assertFalse(rt.isGenerationInvalidated());
             assertEquals(0, rt.reloadCount(), "invalidateAssumption is NOT a full /reload");
             assertEquals(1, rt.assumptionInvalidationCount());
             assertEquals("objective hp recreated as CRITERION", observedReason.get());
@@ -538,10 +533,9 @@ public class TieredCallSiteRuntimeTest {
             assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, rt2.tierOf(bigId),
                     "Server-scoped runtimes MUST have zero shared static state!");
 
-            SwitchPoint sp1 = rt1.currentSwitchPoint();
             rt1.close();
             assertTrue(rt1.isClosed());
-            assertTrue(sp1.hasBeenInvalidated());
+            assertTrue(rt1.isGenerationInvalidated());
             assertTrue(rt1.awaitExecutorTermination(5_000), "close() MUST shut down mcf-jit-compiler cleanly");
             assertEquals(0, rt1.plainSlotCount());
             assertDoesNotThrow(rt1::close, "close() must be idempotent");
@@ -825,10 +819,10 @@ public class TieredCallSiteRuntimeTest {
             assertNotNull(stalePlainState);
             assertNotNull(staleMacroState);
 
-            // Advance activeGeneration (simulating objective-kind deopt) so newGen has a valid SwitchPoint
+            // Advance activeGeneration (simulating objective-kind deopt) so newGen is live
             rt.invalidateAssumption("objective-kind-deopt");
             assertTrue(rt.reloadGeneration() > gen1);
-            assertFalse(rt.currentSwitchPoint().hasBeenInvalidated());
+            assertFalse(rt.isGenerationInvalidated());
 
             // Simulate the mid-transition race where activeGeneration has advanced to Gen-2
             // while slot.compiledState still carries Gen-1's CompiledSlotState.
@@ -1086,12 +1080,12 @@ public class TieredCallSiteRuntimeTest {
             assertTrue(rt.hasAssumedDummyObjective("obj_b"));
             assertFalse(rt.hasAssumedDummyObjective("unrelated_obj"));
 
-            SwitchPoint sp = rt.currentSwitchPoint();
+            long genBefore = rt.reloadGeneration();
             // Adding/removing an unused objective MUST cause ZERO deopts!
             int zeroDeopts = rt.invalidateObjectiveAssumption("unrelated_obj", "unused_objective");
             assertEquals(0, zeroDeopts);
             assertEquals(0, rt.assumptionInvalidationCount());
-            assertFalse(sp.hasBeenInvalidated(), "Unrelated objective change must NOT invalidate global SwitchPoint");
+            assertEquals(genBefore, rt.reloadGeneration(), "Unrelated objective change must NOT advance global generation");
             assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(fnA, false));
             assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(fnB, false));
 
@@ -1099,7 +1093,7 @@ public class TieredCallSiteRuntimeTest {
             int deopted = rt.invalidateObjectiveAssumption("obj_a", "obj_a_removed");
             assertEquals(1, deopted);
             assertEquals(1, rt.assumptionInvalidationCount());
-            assertFalse(sp.hasBeenInvalidated(), "Selective objective deopt must preserve unrelated callsites' SwitchPoint");
+            assertEquals(genBefore, rt.reloadGeneration(), "Selective objective deopt must preserve unrelated callsites' generation");
             assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, rt.tierOf(fnA, false));
             assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(fnB, false));
             assertFalse(rt.hasAssumedDummyObjective("obj_a"));
@@ -1120,13 +1114,12 @@ public class TieredCallSiteRuntimeTest {
                 cfg, LazyFunctionProvider.fromStaticPack(pack),
                 (id, isMacro, st, l, e, x, y, z, yaw, p, fl, ma) -> {})) {
             assertEquals(0, rt.compiledCount());
-            SwitchPoint sp0 = rt.currentSwitchPoint();
             long gen0 = rt.reloadGeneration();
 
-            // Startup scoreboard load before any function compiles: MUST still invalidate SwitchPoint & advance gen,
+            // Startup scoreboard load before any function compiles: MUST still advance gen,
             // while keeping deopts == 0!
             rt.invalidateAssumption("scoreboard_loaded");
-            assertTrue(sp0.hasBeenInvalidated(), "SwitchPoint must still be invalidated on assumption reset");
+            assertFalse(rt.isGenerationInvalidated());
             assertTrue(rt.reloadGeneration() > gen0, "Generation must advance on assumption reset");
             assertEquals(0, rt.assumptionInvalidationCount(),
                     "invalidateAssumption with 0 compiled functions MUST NOT inflate deopts counter");
@@ -1230,7 +1223,7 @@ public class TieredCallSiteRuntimeTest {
                 .tier1Threshold(1)
                 .verifyBytecodeOnCompile(true)
                 .build();
-        assertFalse(cfg.pipeline().options().mem2RegAndDse(),
+        assertTrue(cfg.pipeline().options().equals(IrPassPipeline.Options.structuralOnly()),
                 "Default enableLayer2Opt=true config MUST default to structuralOnly() Layer-1 pipeline");
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
                 cfg, LazyFunctionProvider.fromStaticPack(pack),
@@ -1352,7 +1345,7 @@ public class TieredCallSiteRuntimeTest {
             JitExecState st = new JitExecState();
             st.reset(100, 100, false);
             assertEquals(ExecOutcome.EXECUTED_OK,
-                    rt.tryExecuteCompiledSlot(slot, st, w, null, 0, 64, 0, 0, 0, 0, null, false));
+                    rt.tryExecuteCompiledSlot(slot, st, w, null, 0, 64, 0, 0, 0, 0, null, (List<MacroParamSchema>) null));
             assertEquals(5, w.getScore("#v", "d"));
             assertTrue(st.hasReturned);
             assertEquals(42, st.returnValue);
@@ -1361,109 +1354,7 @@ public class TieredCallSiteRuntimeTest {
             rt.reload(LazyFunctionProvider.fromStaticPack(pack));
             assertNull(rt.getCompiledSlot(fnId, false));
             assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
-                    rt.tryExecuteCompiledSlot(slot, st, w, null, 0, 64, 0, 0, 0, 0, null, false));
-        }
-    }
-
-    @Test
-    void asyncClosureBatchCompilesNonInlinedCalleesUnderSingleSyncAll() throws Exception {
-        // Build branchless multi-caller callees exceeding Layer-2 multi-caller inline op limit (> 80 ops)
-        // while staying within tightened MAX_BATCH_CALLEE_OPS (160) so they remain CallInsts and
-        // batch-compile fast (well inside BATCH_CLOSURE_BUDGET_NANOS = 35ms) alongside async root.
-        StringBuilder leafSrc = new StringBuilder();
-        for (int i = 0; i < 95; i++) {
-            leafSrc.append("scoreboard players add #leaf s 1\n");
-        }
-        StringBuilder midSrc = new StringBuilder();
-        for (int i = 0; i < 95; i++) {
-            midSrc.append("scoreboard players add #mid s 1\n");
-        }
-        midSrc.append("function batch:leaf\n");
-
-        IrPack pack = new McFunctionParser.PackSourceBuilder()
-                .dummyObjective("s")
-                .function("batch:leaf", leafSrc.toString())
-                .function("batch:mid", midSrc.toString())
-                .function("batch:alt_caller", """
-                        function batch:mid
-                        function batch:leaf
-                        """)
-                .function("batch:root", """
-                        scoreboard players set #mid s 0
-                        scoreboard players set #leaf s 0
-                        function batch:mid
-                        """)
-                .build();
-
-        AtomicInteger fallbackCount = new AtomicInteger();
-        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
-                .tier1Threshold(1)
-                .asyncCompileOpThreshold(0)
-                .verifyBytecodeOnCompile(true)
-                .build();
-        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
-                cfg, LazyFunctionProvider.fromStaticPack(pack),
-                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, ma) -> fallbackCount.incrementAndGet())) {
-            ResourceId rootId = ResourceId.parse("batch:root");
-            ResourceId midId = ResourceId.parse("batch:mid");
-            ResourceId leafId = ResourceId.parse("batch:leaf");
-
-            assertTrue(rt.requestAsyncCompile(rootId, false));
-            assertTrue(rt.awaitPendingCompilations(10_000));
-
-            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(rootId, false));
-            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(midId, false),
-                    "Non-inlined direct callee must be batch-compiled alongside async root");
-            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(leafId, false),
-                    "Transitive non-inlined callee must be batch-compiled in the same single syncAll batch");
-            assertEquals(2L, rt.batchCompiledCallees());
-            assertEquals(3, rt.compiledCount());
-
-            // Execute root: entire chain runs natively with ZERO Tier-0 fallback calls!
-            MockWorld w = new MockWorld();
-            JitExecState st = new JitExecState();
-            st.reset(65536, 65536, false);
-            assertEquals(ExecOutcome.EXECUTED_OK, rt.tryExecute(rootId, st, w, null, 0, 64, 0, 0, 0, 0));
-            assertEquals(0, fallbackCount.get(), "Batch-compiled call chain must execute with zero Tier-0 fallbacks");
-            assertEquals(95, w.getScore("#mid", "s"));
-            assertEquals(95, w.getScore("#leaf", "s"));
-        }
-    }
-
-    @Test
-    void speculativeClosureBatchSkipsOversizedCalleesAboveTightenedMaxOps() throws Exception {
-        // 180 ops exceeds tightened MAX_BATCH_CALLEE_OPS (160), so speculative batching must skip it.
-        StringBuilder hugeSrc = new StringBuilder();
-        for (int i = 0; i < 180; i++) {
-            hugeSrc.append("scoreboard players add #huge s 1\n");
-        }
-        IrPack pack = new McFunctionParser.PackSourceBuilder()
-                .dummyObjective("s")
-                .function("batch:huge", hugeSrc.toString())
-                .function("batch:root_huge", """
-                        scoreboard players set #huge s 0
-                        function batch:huge
-                        """)
-                .build();
-
-        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
-                .tier1Threshold(1)
-                .asyncCompileOpThreshold(0)
-                .verifyBytecodeOnCompile(false)
-                .build();
-        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
-                cfg, LazyFunctionProvider.fromStaticPack(pack),
-                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, ma) -> {})) {
-            ResourceId rootId = ResourceId.parse("batch:root_huge");
-            ResourceId hugeId = ResourceId.parse("batch:huge");
-
-            assertTrue(rt.requestAsyncCompile(rootId, false));
-            assertTrue(rt.awaitPendingCompilations(10_000));
-
-            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(rootId, false));
-            assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, rt.tierOf(hugeId, false),
-                    "Callee with >160 ops must NOT be speculatively batch-compiled");
-            assertEquals(0L, rt.batchCompiledCallees());
+                    rt.tryExecuteCompiledSlot(slot, st, w, null, 0, 64, 0, 0, 0, 0, null, (List<MacroParamSchema>) null));
         }
     }
 }

@@ -241,12 +241,6 @@ class EntityIndexTest {
         assertEquals(0, idx.countEntitiesExcludingTypes(
                 et -> et == /*? if >=26.3 {*/ EntityTypes.MARKER /*?} else {*/ /*EntityType.MARKER*/ /*?}*/, e -> true, 10));
         idx.onEntityAdded(pig);
-
-        // type=#tag lookup via smallestCandidateBucket(null, positiveTypeTags, requiredTags)
-        var arrowTag = net.minecraft.tags.EntityTypeTags.ARROWS;
-        Collection<Entity> emptyTypeTagBucket = idx.smallestCandidateBucket(null, List.of(arrowTag), Set.of("common"));
-        assertNotNull(emptyTypeTagBucket);
-        assertTrue(emptyTypeTagBucket.isEmpty(), "Empty type=#tag group must short-circuit in O(1)");
     }
 
     @Test
@@ -746,24 +740,24 @@ class EntityIndexTest {
             }
         }
 
-        assertEquals(45, idx.typeBucketSize(markerType));
-        assertEquals(45, idx.tagBucketSize("big_tag"));
-        assertEquals(8, idx.tagBucketSize("small_tag"));
+        assertEquals(45, idx.entitiesByType(markerType).size());
+        assertEquals(45, idx.smallestTagBucket("big_tag", null, false).size());
+        assertEquals(8, idx.smallestTagBucket("small_tag", null, false).size());
 
-        Entity[] unorderedBig = idx.tagBucketArray("big_tag", false);
+        Entity[] unorderedBig = idx.smallestTagBucketArray(Set.of("big_tag"), false);
         assertNotNull(unorderedBig);
         assertSame(all.get(44), unorderedBig[0]);
 
-        Entity[] orderedSmall = idx.tagBucketArray("small_tag", true);
+        Entity[] orderedSmall = idx.smallestTagBucketArray(Set.of("small_tag"), true);
         assertNotNull(orderedSmall);
         assertEquals(all.subList(0, 8), List.of(orderedSmall));
 
-        Entity[] orderedBig = idx.tagBucketArray("big_tag", true);
+        Entity[] orderedBig = idx.smallestTagBucketArray(Set.of("big_tag"), true);
         assertNotNull(orderedBig);
         assertEquals(all, List.of(orderedBig));
 
         idx.onEntityRemoved(all.get(10));
-        Entity[] orderedAfterRemove = idx.tagBucketArray("big_tag", true);
+        Entity[] orderedAfterRemove = idx.smallestTagBucketArray(Set.of("big_tag"), true);
         assertNotNull(orderedAfterRemove);
         assertEquals(44, orderedAfterRemove.length);
         assertSame(all.get(9), orderedAfterRemove[9]);

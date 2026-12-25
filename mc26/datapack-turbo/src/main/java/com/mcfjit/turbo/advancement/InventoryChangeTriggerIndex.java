@@ -333,140 +333,12 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
         return true;
     }
 
-    /**
-     * Package-private lookup helper for unit tests verifying candidate bucketing directly.
-     */
-    List<TriggerEntry<InventoryChangeTrigger.TriggerInstance>> candidateListenersFor(
-            PlayerAdvancements pa,
-            ItemStack changedStack
-    ) {
-        return candidateListenersFor(pa, null, changedStack);
-    }
-
-    /**
-     * Package-private lookup helper including live {@link Inventory} contents for anchor-indexed
-     * multi-item candidate verification.
-     */
-    List<TriggerEntry<InventoryChangeTrigger.TriggerInstance>> candidateListenersFor(
-            PlayerAdvancements pa,
-            @Nullable Inventory inventory,
-            ItemStack changedStack
-    ) {
+    @Nullable
+    PlayerBucket resolveBucketForTest(PlayerAdvancements pa) {
         PlayerBucket bucket = getBucket(pa);
-        if (bucket == null || bucket.isEmpty()) return List.of();
+        if (bucket == null || bucket.isEmpty()) return null;
         tryResolveSharedPendingTags(bucket.shared);
-        return collectCandidatesForTest(bucket, inventory, changedStack, 0x3F);
-    }
-
-    private List<TriggerEntry<InventoryChangeTrigger.TriggerInstance>> collectCandidatesForTest(
-            PlayerBucket bucket,
-            @Nullable Inventory inventory,
-            ItemStack changedStack,
-            int equippedMask
-    ) {
-        SharedState shared = bucket.shared;
-        BitSet active = bucket.activeCriteria;
-        Object[] metas = shared.registry.rawMetadata();
-        DenseIdList pendingSet = shared.byItem.rawPending();
-        boolean emptyStack = changedStack.isEmpty();
-
-        List<TriggerEntry<InventoryChangeTrigger.TriggerInstance>> out = new ArrayList<>();
-        if (!emptyStack) {
-            DenseIdList itemSet = shared.byItem.rawBucket(changedStack.getItem());
-            boolean checkEnch = !shared.requiresEnchantments.isEmpty()
-                    && !changedStack.getOrDefault(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY).isEmpty();
-            boolean checkStoredEnch = !shared.requiresStoredEnchantments.isEmpty()
-                    && !changedStack.getOrDefault(DataComponents.STORED_ENCHANTMENTS, ItemEnchantments.EMPTY).isEmpty();
-            boolean checkTrim = !shared.requiresTrim.isEmpty()
-                    && changedStack.get(DataComponents.TRIM) != null;
-            if (itemSet != null) appendActive(shared, itemSet, active, metas, false, 0, false, out);
-            if (checkEnch) appendActive(shared, shared.requiresEnchantments, active, metas, false, 0, false, out);
-            if (checkStoredEnch) appendActive(shared, shared.requiresStoredEnchantments, active, metas, false, 0, false, out);
-            if (checkTrim) appendActive(shared, shared.requiresTrim, active, metas, false, 0, false, out);
-        }
-        appendActive(shared, shared.wildcardIds, active, metas, false, 0, false, out);
-        appendActive(shared, pendingSet, active, metas, false, 0, false, out);
-        if (equippedMask != 0 && bucket.activeEquipmentGatedCount > 0) {
-            appendActive(shared, shared.equipmentGatedIds, active, metas, true, equippedMask, false, out);
-        }
-        if (bucket.activeMultiItemCount > 0) {
-            if (shared.multiItemByAnchorItem.hasPending()) {
-                appendActive(shared, shared.multiItemByAnchorItem.rawPending(), active, metas, false, 0, false, out);
-            }
-            if (inventory != null) {
-                if (shared.multiItemByAnchorItem.hasIndexedKeys()) {
-                    Item firstHitItem = null;
-                    int[] firstHitIds = null;
-                    BitSet seenMultiIds = null;
-                    int invSize = inventory.getContainerSize();
-                    for (int s = 0; s < invSize; s++) {
-                        ItemStack slotStack = inventory.getItem(s);
-                        if (slotStack.isEmpty()) continue;
-                        Item slotItem = slotStack.getItem();
-                        if (slotItem == firstHitItem) continue;
-                        DenseIdList anchorBucket = shared.multiItemByAnchorItem.rawBucket(slotItem);
-                        if (anchorBucket == null) continue;
-                        int[] anchorIds = anchorBucket.rawArray();
-                        if (anchorIds.length == 0) continue;
-                        boolean useDedup;
-                        if (firstHitItem == null) {
-                            firstHitItem = slotItem;
-                            firstHitIds = anchorIds;
-                            useDedup = false;
-                        } else {
-                            if (seenMultiIds == null) {
-                                seenMultiIds = new BitSet();
-                                for (int k = 0; k < firstHitIds.length; k++) {
-                                    seenMultiIds.set(firstHitIds[k]);
-                                }
-                            }
-                            useDedup = true;
-                        }
-                        for (int i = 0; i < anchorIds.length; i++) {
-                            int id = anchorIds[i];
-                            if (!active.get(id)) continue;
-                            if (useDedup) {
-                                if (seenMultiIds.get(id)) continue;
-                                seenMultiIds.set(id);
-                            }
-                            StaticCriterion sc = (id < metas.length) ? (StaticCriterion) metas[id] : null;
-                            if (sc != null && sc.isMultiItem) {
-                                out.add(sc.listener);
-                            }
-                        }
-                    }
-                }
-            } else {
-                appendActive(shared, shared.multiItemIds, active, metas, false, 0, true, out);
-            }
-        }
-        return out;
-    }
-
-    private static void appendActive(
-            SharedState shared,
-            DenseIdList list,
-            BitSet active,
-            Object[] metas,
-            boolean filterEquip,
-            int equippedMask,
-            boolean skipPendingMulti,
-            List<TriggerEntry<InventoryChangeTrigger.TriggerInstance>> out
-    ) {
-        if (list.isEmpty()) return;
-        int[] ids = list.rawArray();
-        for (int i = 0, n = ids.length; i < n; i++) {
-            int id = ids[i];
-            if (!active.get(id)) continue;
-            if (skipPendingMulti && shared.multiItemByAnchorItem.isPending(id)) continue;
-            StaticCriterion sc = (id < metas.length) ? (StaticCriterion) metas[id] : null;
-            if (sc == null) continue;
-            if (filterEquip) {
-                int req = sc.requiredEquipmentMask;
-                if ((equippedMask & req) != req) continue;
-            }
-            out.add(sc.listener);
-        }
+        return bucket;
     }
 
     private static int computeNonEmptyEquipmentMask(ServerPlayer player) {
@@ -597,7 +469,7 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
         return slots.occupied().isAny() && slots.full().isAny() && slots.empty().isAny();
     }
 
-    private static final class StaticCriterion {
+    static final class StaticCriterion {
         final TriggerEntry<InventoryChangeTrigger.TriggerInstance> listener;
         final boolean nonAnySlots;
         final boolean hasPlayerPredicate;
@@ -625,7 +497,7 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
         }
     }
 
-    private static final class SharedState implements ServerSharedState {
+    static final class SharedState implements ServerSharedState {
         final SharedCriterionRegistry<
                 CriterionKey<InventoryChangeTrigger.TriggerInstance>,
                 TriggerEntry<InventoryChangeTrigger.TriggerInstance>,
@@ -842,10 +714,10 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
         }
     }
 
-    private static final class PlayerBucket
+    static final class PlayerBucket
             extends PlayerBucketBase<TriggerEntry<InventoryChangeTrigger.TriggerInstance>> {
 
-        private final SharedState shared;
+        final SharedState shared;
         final BitSet activeCriteria = new BitSet();
         int totalCount;
         int activeEquipmentGatedCount;

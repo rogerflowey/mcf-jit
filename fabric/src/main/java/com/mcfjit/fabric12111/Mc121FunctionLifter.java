@@ -16,7 +16,6 @@ import com.mcfjit.ir.model.IrFunction;
 import com.mcfjit.ir.model.MacroParamSchema;
 import com.mcfjit.ir.model.ObjectiveKind;
 import com.mcfjit.ir.model.ResourceId;
-import com.mcfjit.ir.parser.McFunctionParser;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.context.ContextChain;
 import com.mojang.brigadier.context.ParsedCommandNode;
@@ -79,18 +78,6 @@ public final class Mc121FunctionLifter {
         }
         if (mcFn instanceof MacroFunction<CommandSourceStack> mf) {
             return liftMacroFunction(fnId, mf, dispatcher, compileSource, predicateJsonOps, objectiveKinds, predicateResolver);
-        }
-        if (fallbackRawLines != null) {
-            String joined = String.join("\n", fallbackRawLines);
-            Function<String, String> legacyPredResolver = predicateResolver == null ? null : idStr -> {
-                try {
-                    var rp = predicateResolver.apply(ResourceId.parse(idStr));
-                    return (rp != null && rp.json() != null) ? rp.json().toString() : null;
-                } catch (RuntimeException ex) {
-                    return null;
-                }
-            };
-            return new McFunctionParser().parseFunction(fnId, joined, objectiveKinds, null, legacyPredResolver);
         }
         return null;
     }

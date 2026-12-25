@@ -163,7 +163,6 @@ class PackratMicroOpSsaBenchmarkTest {
         serversToClean.clear();
         ServerJitManager.shutdown(null);
         TurboServerContext.resetActiveForTests();
-        TurboConfig.syncFieldsFromActive();
     }
 
     // =========================================================================
@@ -631,21 +630,6 @@ class PackratMicroOpSsaBenchmarkTest {
 
         ArtifactInspector(ServerJitManager mgr) {
             this.mgr = mgr;
-        }
-
-        @Override
-        public MethodHandle compile(IrFunction irFn) {
-            return mgr.tier4FusedCompiler().compile(irFn);
-        }
-
-        @Override
-        public <S> FusedMacroInvoker<S> compileFused(
-                List<FusedMacroGuardCompiler.LineSpec> lines,
-                IrFunction irFn,
-                McArgUnpacker unpacker,
-                int maxRedirectDepth
-        ) {
-            return compileFused(lines, irFn, unpacker, maxRedirectDepth, false);
         }
 
         @Override

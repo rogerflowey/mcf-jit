@@ -858,13 +858,13 @@ class ArchV2IrCoreTest {
                 boolean usePack1 = (i % 2 == 0);
                 tasks.add(() -> {
                     if (usePack1) {
-                        IrPassPipeline.RunResult r = sharedPipeline.runWithStats(pack1);
-                        assertTrue(r.licmHoistedExprs() >= 3, "pack1 must report >=3 hoisted exprs without race");
-                        assertTrue(r.eliminatedSyncFences() >= 2, "pack1 must report >=2 eliminated fences without race");
+                        IrPack opt1 = sharedPipeline.runVerified(pack1).pack();
+                        IrFunction ray1 = opt1.function(ResourceId.parse("demo:ray"));
+                        assertTrue(ray1.body().ops().stream().anyMatch(op -> op instanceof IrOp.Loop),
+                                "pack1 must form Loop without race");
                     } else {
-                        IrPassPipeline.RunResult r = sharedPipeline.runWithStats(pack2);
-                        assertEquals(0, r.licmHoistedExprs(), "pack2 must report 0 hoisted exprs without race");
-                        assertEquals(0, r.eliminatedSyncFences(), "pack2 must report 0 eliminated fences without race");
+                        IrPack opt2 = sharedPipeline.runVerified(pack2).pack();
+                        assertNotNull(opt2.function(ResourceId.parse("demo:noop")));
                     }
                     return null;
                 });

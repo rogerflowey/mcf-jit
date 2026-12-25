@@ -55,6 +55,8 @@ import static org.objectweb.asm.Opcodes.*;
  */
 final class CfgMethodOutliner {
 
+    static final int MAX_SWITCH_KEYS = 256;
+
     private static final int PRED_TRUE_EXIT = -1;
     private static final int PRED_FALSE_EXIT = -2;
 
@@ -113,9 +115,12 @@ final class CfgMethodOutliner {
         RuntimeAbiSpec abi = compiler.abi();
         String entryDesc = isMacro ? abi.macroMethodDesc() : abi.plainMethodDesc();
 
-        // Step 1: Normalize/chunk oversized individual BasicBlocks into chained blocks
+        // Step 1: Split oversized SwitchInst (>256 keys, scaled to splitBudgetBytes) into a binary
+        // CFG decision tree, then normalize/chunk oversized individual BasicBlocks into chained blocks
+        int initialMaxSwitchKeys = Math.min(MAX_SWITCH_KEYS, Math.max(16, (splitBudgetBytes - 200) / 12));
+        ChunkedCfg switched = splitOversizedSwitches(originalLf, nonPropLoopByBlock, initialMaxSwitchKeys);
         int initialMaxBlockEst = Math.max(220, splitBudgetBytes / 3);
-        ChunkedCfg chunked = chunkOversizedBlocks(originalLf, nonPropLoopByBlock, initialMaxBlockEst);
+        ChunkedCfg chunked = chunkOversizedBlocks(switched.lf, switched.nonPropByBlock, initialMaxBlockEst);
 
         for (int attempt = 0; attempt < 32; attempt++) {
             LoweredFunction lf = chunked.lf;
@@ -259,8 +264,10 @@ final class CfgMethodOutliner {
         String entryDesc = abi.plainMethodDesc();
         MethodNaming naming = MethodNaming.forClusterMember(entryName);
 
+        int initialMaxSwitchKeys = Math.min(MAX_SWITCH_KEYS, Math.max(16, (splitBudgetBytes - 200) / 12));
+        ChunkedCfg switched = splitOversizedSwitches(originalLf, nonPropLoopByBlock, initialMaxSwitchKeys);
         int initialMaxBlockEst = Math.max(220, splitBudgetBytes / 3);
-        ChunkedCfg chunked = chunkOversizedBlocks(originalLf, nonPropLoopByBlock, initialMaxBlockEst);
+        ChunkedCfg chunked = chunkOversizedBlocks(switched.lf, switched.nonPropByBlock, initialMaxBlockEst);
 
         for (int attempt = 0; attempt < 32; attempt++) {
             LoweredFunction lf = chunked.lf;
@@ -1891,9 +1898,165 @@ final class CfgMethodOutliner {
         }
     }
 
-    // ---- BasicBlock Chunking & CFG Traversal ----
+    // ---- BasicBlock Chunking, Binary Switch Splitting & CFG Traversal ----
 
     private record ChunkedCfg(LoweredFunction lf, Map<Integer, int[]> nonPropByBlock) {}
+
+    /**
+     * Splits any {@link LoweredInst.SwitchInst} with more than {@code maxSwitchKeys} cases into a
+     * balanced binary {@link LoweredInst.CondBranch} decision tree of {@link BasicBlock}s whose leaf
+     * switches each have {@code <= maxSwitchKeys} entries. Evaluates the scrutinee expression ONCE
+     * into an {@code INT} IR local so side effects and score reads are preserved identically while
+     * keeping every generated switch method strictly below {@code splitBudgetBytes} &lt; C2 HugeMethodLimit.
+     */
+    private static ChunkedCfg splitOversizedSwitches(
+            LoweredFunction lf, Map<Integer, int[]> nonPropByBlock, int maxSwitchKeys
+    ) {
+        int cap = Math.max(2, maxSwitchKeys);
+        List<BasicBlock> blocks = lf.blocks();
+        boolean anyOversized = false;
+        for (int b = 0; b < blocks.size(); b++) {
+            if (b == lf.exitBlockId()) continue;
+            List<LoweredInst> insts = blocks.get(b).instructions();
+            if (!insts.isEmpty() && insts.get(insts.size() - 1) instanceof LoweredInst.SwitchInst sw
+                    && sw.keys().length > cap) {
+                anyOversized = true;
+                break;
+            }
+        }
+        if (!anyOversized) return new ChunkedCfg(lf, nonPropByBlock);
+
+        List<BasicBlock> outBlocks = new ArrayList<>(blocks);
+        Map<Integer, int[]> outNonProp = new HashMap<>(nonPropByBlock);
+        Map<Integer, ValueType> localTypes = new LinkedHashMap<>(lf.localTypes());
+        int[] nextLocalId = { nextFreeLocalId(localTypes) };
+
+        int origCount = outBlocks.size();
+        for (int b = 0; b < origCount; b++) {
+            if (b == lf.exitBlockId()) continue;
+            BasicBlock blk = outBlocks.get(b);
+            List<LoweredInst> insts = blk.instructions();
+            if (insts.isEmpty()) continue;
+            LoweredInst last = insts.get(insts.size() - 1);
+            if (!(last instanceof LoweredInst.SwitchInst sw) || sw.keys().length <= cap) continue;
+            rewriteOversizedSwitchBlock(b, blk, sw, cap, localTypes, nextLocalId, outBlocks, outNonProp);
+        }
+
+        LoweredFunction rebuilt = new LoweredFunction(
+                lf.id(), lf.kind(), lf.params(), lf.sourceFile(),
+                lf.promotedSlots(), localTypes, lf.ctxSaveSlotCount(),
+                lf.forkLoopCount(), lf.loopCount(), lf.liveInCtxMask(),
+                lf.exitBlockId(), outBlocks, lf.rawTemplateLines(), lf.containsOpaqueBarrier());
+        return new ChunkedCfg(rebuilt, outNonProp);
+    }
+
+    private static int nextFreeLocalId(Map<Integer, ValueType> localTypes) {
+        int maxId = -1;
+        for (int id : localTypes.keySet()) {
+            if (id > maxId) maxId = id;
+        }
+        return maxId + 1;
+    }
+
+    private static void rewriteOversizedSwitchBlock(
+            int blockId,
+            BasicBlock blk,
+            LoweredInst.SwitchInst sw,
+            int maxLeafKeys,
+            Map<Integer, ValueType> localTypes,
+            int[] nextLocalId,
+            List<BasicBlock> outBlocks,
+            Map<Integer, int[]> outNonProp
+    ) {
+        int[] keys = sw.keys();
+        int[] targets = sw.targetBlockIds();
+        boolean sorted = true;
+        for (int i = 1; i < keys.length; i++) {
+            if (keys[i - 1] >= keys[i]) {
+                sorted = false;
+                break;
+            }
+        }
+        if (!sorted) {
+            final int[] unsortedKeys = keys;
+            Integer[] order = new Integer[unsortedKeys.length];
+            for (int i = 0; i < unsortedKeys.length; i++) order[i] = i;
+            Arrays.sort(order, (a, b) -> Integer.compare(unsortedKeys[a], unsortedKeys[b]));
+            int[] sk = new int[unsortedKeys.length];
+            int[] st = new int[targets.length];
+            for (int i = 0; i < unsortedKeys.length; i++) {
+                sk[i] = unsortedKeys[order[i]];
+                st[i] = targets[order[i]];
+            }
+            keys = sk;
+            targets = st;
+        }
+
+        List<LoweredInst> prefix = new ArrayList<>(blk.instructions().subList(0, blk.instructions().size() - 1));
+        Expr scrutLoad;
+        if (sw.scrutinee() instanceof Expr.Load ld
+                && ld.loc() instanceof StateLoc.Local loc
+                && loc.type() == ValueType.INT
+                && localTypes.containsKey(loc.id())) {
+            scrutLoad = ld;
+        } else {
+            int localId = nextLocalId[0]++;
+            localTypes.put(localId, ValueType.INT);
+            StateLoc.Local scrutLoc = new StateLoc.Local(localId, ValueType.INT);
+            prefix.add(new LoweredInst.WriteStateInst(scrutLoc, sw.scrutinee(), -1, false, sw.sourceLine()));
+            scrutLoad = new Expr.Load(scrutLoc, ValueType.INT);
+        }
+
+        int[] inheritedNonProp = outNonProp.get(blockId);
+        buildSwitchBinaryTree(
+                blockId, prefix, scrutLoad, keys, targets, 0, keys.length,
+                sw.defaultBlockId(), sw.sourceLine(), maxLeafKeys, inheritedNonProp, outBlocks, outNonProp);
+    }
+
+    private static void buildSwitchBinaryTree(
+            int blockId,
+            List<LoweredInst> prefixInsts,
+            Expr scrutLoad,
+            int[] keys,
+            int[] targets,
+            int lo,
+            int hi,
+            int defaultBlockId,
+            int sourceLine,
+            int maxLeafKeys,
+            int[] inheritedNonProp,
+            List<BasicBlock> outBlocks,
+            Map<Integer, int[]> outNonProp
+    ) {
+        if (hi - lo <= maxLeafKeys) {
+            prefixInsts.add(new LoweredInst.SwitchInst(
+                    scrutLoad,
+                    Arrays.copyOfRange(keys, lo, hi),
+                    Arrays.copyOfRange(targets, lo, hi),
+                    defaultBlockId,
+                    sourceLine));
+            outBlocks.set(blockId, new BasicBlock(blockId, prefixInsts));
+            return;
+        }
+        int mid = lo + ((hi - lo) >>> 1);
+        int pivot = keys[mid];
+        int leftId = outBlocks.size();
+        outBlocks.add(null);
+        int rightId = outBlocks.size();
+        outBlocks.add(null);
+        if (inheritedNonProp != null) {
+            outNonProp.put(leftId, inheritedNonProp);
+            outNonProp.put(rightId, inheritedNonProp);
+        }
+        Expr cond = new Expr.Binary(Expr.BinaryOp.LT, scrutLoad, Expr.Const.ofInt(pivot), ValueType.BOOL);
+        prefixInsts.add(new LoweredInst.CondBranch(cond, leftId, rightId, false, sourceLine));
+        outBlocks.set(blockId, new BasicBlock(blockId, prefixInsts));
+
+        buildSwitchBinaryTree(leftId, new ArrayList<>(1), scrutLoad, keys, targets, lo, mid,
+                defaultBlockId, sourceLine, maxLeafKeys, inheritedNonProp, outBlocks, outNonProp);
+        buildSwitchBinaryTree(rightId, new ArrayList<>(1), scrutLoad, keys, targets, mid, hi,
+                defaultBlockId, sourceLine, maxLeafKeys, inheritedNonProp, outBlocks, outNonProp);
+    }
 
     private static ChunkedCfg chunkOversizedBlocks(
             LoweredFunction lf, Map<Integer, int[]> nonPropByBlock, int maxBlockEst
@@ -1960,7 +2123,9 @@ final class CfgMethodOutliner {
         List<LoweredInst> insts = blk.instructions();
         List<int[]> groups = atomicInstGroups(insts);
         if (groups.size() < 2) {
-            return false;
+            return insts.size() == 1
+                    && insts.get(0) instanceof LoweredInst.SwitchInst sw
+                    && sw.keys().length > 2;
         }
         // Splitting [singleGroup, Jump(target)] produces [singleGroup, Jump(cont)] + [Jump(target)],
         // making zero bytecode reduction and spinning the outer split loop indefinitely!
@@ -1977,21 +2142,32 @@ final class CfgMethodOutliner {
         LoweredFunction lf = chunked.lf;
         List<BasicBlock> blocks = new ArrayList<>(lf.blocks());
         Map<Integer, int[]> nonProp = new HashMap<>(chunked.nonPropByBlock);
+        Map<Integer, ValueType> localTypes = new LinkedHashMap<>(lf.localTypes());
+        int[] nextLocalId = { nextFreeLocalId(localTypes) };
         boolean changed = false;
 
         for (int blockId : blockIds) {
             BasicBlock blk = blocks.get(blockId);
-            List<int[]> groups = atomicInstGroups(blk.instructions());
-            if (groups.size() < 2) continue;
+            List<LoweredInst> insts = blk.instructions();
+            List<int[]> groups = atomicInstGroups(insts);
+            if (groups.size() < 2) {
+                if (insts.size() == 1 && insts.get(0) instanceof LoweredInst.SwitchInst sw
+                        && sw.keys().length > 2) {
+                    int halfCap = Math.max(2, sw.keys().length >>> 1);
+                    rewriteOversizedSwitchBlock(blockId, blk, sw, halfCap, localTypes, nextLocalId, blocks, nonProp);
+                    changed = true;
+                }
+                continue;
+            }
 
             int midGroup = groups.size() >>> 1;
             int splitIdx = groups.get(midGroup)[0];
             int contId = blocks.size();
 
-            List<LoweredInst> firstHalf = new ArrayList<>(blk.instructions().subList(0, splitIdx));
+            List<LoweredInst> firstHalf = new ArrayList<>(insts.subList(0, splitIdx));
             int line = firstHalf.isEmpty() ? 0 : firstHalf.get(firstHalf.size() - 1).sourceLine();
             firstHalf.add(new LoweredInst.Jump(contId, line));
-            List<LoweredInst> secondHalf = new ArrayList<>(blk.instructions().subList(splitIdx, blk.instructions().size()));
+            List<LoweredInst> secondHalf = new ArrayList<>(insts.subList(splitIdx, insts.size()));
 
             blocks.set(blockId, new BasicBlock(blockId, firstHalf));
             blocks.add(new BasicBlock(contId, secondHalf));
@@ -2004,7 +2180,7 @@ final class CfgMethodOutliner {
 
         LoweredFunction rebuilt = new LoweredFunction(
                 lf.id(), lf.kind(), lf.params(), lf.sourceFile(),
-                lf.promotedSlots(), lf.localTypes(), lf.ctxSaveSlotCount(),
+                lf.promotedSlots(), localTypes, lf.ctxSaveSlotCount(),
                 lf.forkLoopCount(), lf.loopCount(), lf.liveInCtxMask(),
                 lf.exitBlockId(), blocks, lf.rawTemplateLines(), lf.containsOpaqueBarrier());
         return new ChunkedCfg(rebuilt, nonProp);

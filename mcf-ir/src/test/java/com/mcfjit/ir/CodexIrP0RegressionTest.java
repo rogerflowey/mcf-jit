@@ -11,7 +11,11 @@ import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.ir.pass.IrPassPipeline;
-import com.mcfjit.ir.pass.Mem2RegAndDsePass;
+import com.mcfjit.ir.analysis.ExprFolder;
+import com.mcfjit.ir.lower.LoweredFunction;
+import com.mcfjit.ir.lower.LoweredInst;
+import com.mcfjit.ir.lower.PromotedSlotAnalyzer;
+import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -170,10 +174,10 @@ class CodexIrP0RegressionTest {
         assertEquals(5, w2.getScore("#out", "s"), "@s write MUST invalidate forwarded Alice score");
 
         // Promotion exclusion check: Alice must NOT be promoted in alias_forward, while #fake IS promoted
-        List<ScoreSlot> promoAlias = Mem2RegAndDsePass.analyzePromotableSlots(opt.function(ResourceId.parse("t:alias_forward")), opt);
+        List<ScoreSlot> promoAlias = PromotedSlotAnalyzer.analyzePromotableSlots(opt.function(ResourceId.parse("t:alias_forward")), opt);
         assertFalse(promoAlias.stream().anyMatch(sl -> sl.holder() instanceof ScoreHolder.Named n && n.name().equals("Alice")),
                 "Named player Alice must NOT be register-promoted when function also accesses @s on same objective");
-        List<ScoreSlot> promoFake = Mem2RegAndDsePass.analyzePromotableSlots(raw.function(ResourceId.parse("t:fake_no_alias")), raw);
+        List<ScoreSlot> promoFake = PromotedSlotAnalyzer.analyzePromotableSlots(raw.function(ResourceId.parse("t:fake_no_alias")), raw);
         assertTrue(promoFake.stream().anyMatch(sl -> sl.holder() instanceof ScoreHolder.Named n && n.name().equals("#fake")),
                 "Fake player #fake cannot alias @s and should remain promotable");
     }
@@ -200,26 +204,30 @@ class CodexIrP0RegressionTest {
                         """)
                 .build();
         IrPack opt = IrPassPipeline.allEnabled().run(raw);
+        SemanticToCfgLowerer l2 = new SemanticToCfgLowerer(false, true, true);
 
         // #3: dynamic score tellraw must keep BOTH writes to #x
-        IrFunction scoreFn = opt.function(ResourceId.parse("t:tellraw_score"));
-        long scoreWrites = scoreFn.body().ops().stream()
-                .filter(op -> op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Score)
+        LoweredFunction scoreFn = l2.lower(opt.function(ResourceId.parse("t:tellraw_score")), opt);
+        long scoreWrites = scoreFn.blocks().stream().flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target() instanceof StateLoc.Score)
                 .count();
         assertEquals(2, scoreWrites, "tellraw reading score #x must prevent DSE of first #x write");
 
         // #4: dynamic entity NBT tellraw must keep BOTH entity writes AND BOTH entity.sync fences!
-        IrFunction nbtFn = opt.function(ResourceId.parse("t:tellraw_nbt"));
-        long entityWrites = nbtFn.body().ops().stream()
-                .filter(op -> op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.EntityField)
+        LoweredFunction nbtFn = l2.lower(opt.function(ResourceId.parse("t:tellraw_nbt")), opt);
+        long entityWrites = nbtFn.blocks().stream().flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target() instanceof StateLoc.EntityField)
+                .count();
+        long nbtSyncs = nbtFn.blocks().stream().flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof LoweredInst.IntrinsicInst ii && ii.desc().isFence())
                 .count();
         assertEquals(2, entityWrites, "tellraw reading entity NBT must prevent DSE of first NoGravity write");
-        assertEquals(2, countEntitySync(nbtFn.body()), "tellraw reading entity NBT must preserve entity.sync fence before tellraw");
+        assertEquals(2, nbtSyncs, "tellraw reading entity NBT must preserve entity.sync fence before tellraw");
 
-        // Static tellraw remains AUDIO_VISUAL_ONLY: first write to #x CAN be eliminated by DSE!
-        IrFunction staticFn = opt.function(ResourceId.parse("t:tellraw_static"));
-        long staticScoreWrites = staticFn.body().ops().stream()
-                .filter(op -> op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Score)
+        // Static tellraw remains AUDIO_VISUAL_ONLY: first write to #x CAN be eliminated by Layer-2 CfgDsePass!
+        LoweredFunction staticFn = l2.lower(opt.function(ResourceId.parse("t:tellraw_static")), opt);
+        long staticScoreWrites = staticFn.blocks().stream().flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target() instanceof StateLoc.Score)
                 .count();
         assertEquals(1, staticScoreWrites, "Static tellraw string must remain zero-read non-barrier");
     }
@@ -587,7 +595,7 @@ class CodexIrP0RegressionTest {
     void p0_19_21_modernSnbtHexDepthGuardAndEmptyBlocksList() {
         // #19: Hexadecimal SNBT 0x10 lowers cleanly to 16 == 16 -> folds to Expr.TRUE (NEVER corrupted into string "0x10"!)
         Expr hexExpr = PredicateLowerer.lowerInline("{condition:\"minecraft:value_check\",value:0x10,range:16}").expr();
-        assertEquals(Expr.TRUE, Mem2RegAndDsePass.foldExpr(hexExpr),
+        assertEquals(Expr.TRUE, ExprFolder.foldExpr(hexExpr),
                 "0x10 == 16 must lower cleanly to integer 16 == 16 without string corruption");
 
         // Unlossless SNBT fallback preserves exact raw text verbatim (e.g. builtin SNBT op or unknown syntax)

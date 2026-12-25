@@ -73,11 +73,182 @@ public final class CfgDsePass {
             CfgGraph cfg = (iter == 0 && initialCfg != null) ? initialCfg : CfgGraph.build(current);
             int[] elimThisRound = new int[1];
             LoweredFunction next = runSingleIteration(current, pack, ea, ctxLiveness, cfg, elimThisRound);
+            int idDrop = eliminateIdentityCtxRestores(next, elimThisRound);
+            if (idDrop > 0) {
+                next = applyDropIdentityCtxRestores(next, elimThisRound);
+            }
             totalEliminated += elimThisRound[0];
             current = next;
             if (elimThisRound[0] == 0) break;
         }
         return new DseResult(current, totalEliminated);
+    }
+
+    private static int eliminateIdentityCtxRestores(LoweredFunction fn, int[] unused) {
+        // Quick presence check: any WriteState(Ctx, Load(Local))?
+        for (BasicBlock bb : fn.blocks()) {
+            for (LoweredInst inst : bb.instructions()) {
+                if (inst instanceof LoweredInst.WriteStateInst ws
+                        && ws.target() instanceof StateLoc.Ctx
+                        && ws.value() instanceof Expr.Load ld
+                        && ld.loc() instanceof StateLoc.Local) {
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Eliminates dead identity Ctx save/restore cycles ({@code s = Load(Ctx(S)); ...; Ctx(S) = Load(s)})
+     * where {@code s} has a single definition in the function ({@code WriteState(Local(s), Load(Ctx(S)))})
+     * and ZERO instructions on ANY path from {@code (defBlock, defIdx)} to {@code (useBlock, useIdx)}
+     * write {@code Ctx(S)}. Breaking the self-restore cycle lets the next DSE iteration drop the dead save!
+     */
+    private static LoweredFunction applyDropIdentityCtxRestores(LoweredFunction fn, int[] elimCounter) {
+        int n = fn.blocks().size();
+        // Record every local definition count + single Ctx-save definition site
+        Map<Integer, int[]> singleCtxSaveDef = new HashMap<>(); // localId -> {blockId, instIdx, ctxSlotBit}
+        Set<Integer> multiDefLocals = new HashSet<>();
+
+        for (int b = 0; b < n; b++) {
+            List<LoweredInst> insts = fn.blocks().get(b).instructions();
+            for (int j = 0; j < insts.size(); j++) {
+                LoweredInst inst = insts.get(j);
+                int defId = -1;
+                int savedCtxBit = 0;
+                if (inst instanceof LoweredInst.WriteStateInst ws && ws.target() instanceof StateLoc.Local l) {
+                    defId = l.id();
+                    if (ws.value() instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Ctx c) {
+                        savedCtxBit = ContextLivenessAnalysis.slotBit(c.slot());
+                    }
+                } else if (inst instanceof LoweredInst.IntrinsicInst ii && ii.dstLocal() >= 0) {
+                    defId = ii.dstLocal();
+                } else if (inst instanceof LoweredInst.ForkLoopBegin flb) {
+                    defId = flb.elemLocal();
+                } else if (inst instanceof LoweredInst.ForkLoopNext fln) {
+                    defId = fln.elemLocal();
+                } else if (inst instanceof LoweredInst.ReadLastResult rlr) {
+                    if (rlr.dstSuccessLocal() >= 0) {
+                        multiDefLocals.add(rlr.dstSuccessLocal());
+                        singleCtxSaveDef.remove(rlr.dstSuccessLocal());
+                    }
+                    if (rlr.dstResultLocal() >= 0) {
+                        multiDefLocals.add(rlr.dstResultLocal());
+                        singleCtxSaveDef.remove(rlr.dstResultLocal());
+                    }
+                    continue;
+                }
+                if (defId >= 0) {
+                    if (multiDefLocals.contains(defId)) continue;
+                    if (singleCtxSaveDef.containsKey(defId) || savedCtxBit == 0) {
+                        singleCtxSaveDef.remove(defId);
+                        multiDefLocals.add(defId);
+                    } else {
+                        singleCtxSaveDef.put(defId, new int[]{b, j, savedCtxBit});
+                    }
+                }
+            }
+        }
+        if (singleCtxSaveDef.isEmpty()) return fn;
+
+        CfgGraph cfg = CfgGraph.build(fn);
+        List<BasicBlock> rebuilt = new ArrayList<>(n);
+        int dropped = 0;
+        for (int b = 0; b < n; b++) {
+            BasicBlock bb = fn.blocks().get(b);
+            List<LoweredInst> insts = bb.instructions();
+            boolean[] drop = null;
+            for (int j = 0; j < insts.size(); j++) {
+                if (insts.get(j) instanceof LoweredInst.WriteStateInst ws
+                        && !ws.captureResult()
+                        && ws.target() instanceof StateLoc.Ctx c
+                        && ws.value() instanceof Expr.Load ld
+                        && ld.loc() instanceof StateLoc.Local l) {
+                    int[] def = singleCtxSaveDef.get(l.id());
+                    int slotBit = ContextLivenessAnalysis.slotBit(c.slot());
+                    if (def != null && def[2] == slotBit
+                            && ctxUnmodifiedBetween(fn, cfg, def[0], def[1], b, j, slotBit)) {
+                        if (drop == null) drop = new boolean[insts.size()];
+                        drop[j] = true;
+                        dropped++;
+                    }
+                }
+            }
+            if (drop == null) {
+                rebuilt.add(bb);
+            } else {
+                List<LoweredInst> kept = new ArrayList<>(insts.size());
+                for (int j = 0; j < insts.size(); j++) {
+                    if (!drop[j]) kept.add(insts.get(j));
+                }
+                rebuilt.add(new BasicBlock(b, kept));
+            }
+        }
+        if (dropped == 0) return fn;
+        elimCounter[0] += dropped;
+        return new LoweredFunction(
+                fn.id(), fn.kind(), fn.params(), fn.sourceFile(),
+                fn.promotedSlots(), fn.localTypes(),
+                fn.ctxSaveSlotCount(), fn.forkLoopCount(), fn.loopCount(),
+                fn.liveInCtxMask(), fn.exitBlockId(),
+                rebuilt, fn.rawTemplateLines(), fn.containsOpaqueBarrier());
+    }
+
+    private static boolean ctxUnmodifiedBetween(
+            LoweredFunction fn, CfgGraph cfg, int defBlock, int defIdx, int useBlock, int useIdx, int slotBit
+    ) {
+        if (defBlock == useBlock) {
+            if (defIdx >= useIdx) return false;
+            List<LoweredInst> insts = fn.blocks().get(defBlock).instructions();
+            for (int k = defIdx + 1; k < useIdx; k++) {
+                if (instWritesCtxSlot(insts.get(k), slotBit)) return false;
+            }
+            return true;
+        }
+        // Check prefix of useBlock [0 .. useIdx - 1]
+        List<LoweredInst> useInsts = fn.blocks().get(useBlock).instructions();
+        for (int k = 0; k < useIdx; k++) {
+            if (instWritesCtxSlot(useInsts.get(k), slotBit)) return false;
+        }
+        // Check suffix of defBlock [defIdx + 1 .. end]
+        List<LoweredInst> defInsts = fn.blocks().get(defBlock).instructions();
+        for (int k = defIdx + 1; k < defInsts.size(); k++) {
+            if (instWritesCtxSlot(defInsts.get(k), slotBit)) return false;
+        }
+        // Backward DFS over predecessors from useBlock; every path must terminate at defBlock without hitting entry 0
+        Deque<Integer> stack = new ArrayDeque<>();
+        Set<Integer> visited = new HashSet<>();
+        for (int p : cfg.allPredecessors(useBlock)) {
+            if (p == defBlock) continue;
+            if (visited.add(p)) stack.push(p);
+        }
+        while (!stack.isEmpty()) {
+            int cur = stack.pop();
+            if (cur == 0 && defBlock != 0) return false; // Path bypassed defBlock!
+            if (cur == useBlock) return false; // Loop back-edge around useBlock without passing defBlock
+            List<LoweredInst> curInsts = fn.blocks().get(cur).instructions();
+            for (int k = 0; k < curInsts.size(); k++) {
+                if (instWritesCtxSlot(curInsts.get(k), slotBit)) return false;
+            }
+            int[] preds = cfg.allPredecessors(cur);
+            if (preds.length == 0) return false;
+            for (int p : preds) {
+                if (p == defBlock) continue;
+                if (visited.add(p)) stack.push(p);
+            }
+        }
+        return true;
+    }
+
+    private static boolean instWritesCtxSlot(LoweredInst inst, int slotBit) {
+        if (inst instanceof LoweredInst.WriteStateInst ws && ws.target() instanceof StateLoc.Ctx c) {
+            return ContextLivenessAnalysis.slotBit(c.slot()) == slotBit;
+        }
+        if (inst instanceof LoweredInst.CtxRestore cr) {
+            return (ContextLivenessAnalysis.coarseToFineMask(cr.mask()) & slotBit) != 0;
+        }
+        return false;
     }
 
     private record BailoutSummary(int targetBlockId, long keepMask, long setMask) {}

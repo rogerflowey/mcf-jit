@@ -52,6 +52,7 @@ dependencies {
     include(project(":datapack-turbo:$mcVersion"))
 
     testImplementation(testFixtures(project(":mcf-ir")))
+    testImplementation(testFixtures(project(":mcf-brigadier-frontend")))
     testImplementation(testFixtures(project(":mcf-jit-codegen")))
     testImplementation(project(path = ":datapack-turbo:$mcVersion", configuration = "harnessElements"))
 }

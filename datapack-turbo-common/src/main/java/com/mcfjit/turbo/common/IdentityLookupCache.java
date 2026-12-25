@@ -3,6 +3,7 @@ package com.mcfjit.turbo.common;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * Bounded, lock-free-read identity cache for immutable reload-scoped metadata (such as
@@ -41,8 +42,13 @@ public final class IdentityLookupCache<K, V> {
     public IdentityLookupCache(int initialCapacity, int maxEntries) {
         int cap = tableSizeFor(Math.max(16, initialCapacity));
         this.initialCapacity = cap;
-        this.maxEntries = Math.max(cap, maxEntries);
+        this.maxEntries = maxEntries <= 0 ? Integer.MAX_VALUE : Math.max(cap, maxEntries);
         this.table = new Node[cap];
+    }
+
+    /** Creates an unbounded lock-free-read identity map (never evicts live entries). */
+    public static <K, V> IdentityLookupCache<K, V> unbounded(int initialCapacity) {
+        return new IdentityLookupCache<>(initialCapacity, Integer.MAX_VALUE);
     }
 
     @SuppressWarnings("unchecked")
@@ -96,6 +102,67 @@ public final class IdentityLookupCache<K, V> {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    public synchronized V computeIfAbsent(K key, Supplier<V> factory) {
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(factory, "factory");
+        Node[] t = this.table;
+        int idx = mix(System.identityHashCode(key)) & (t.length - 1);
+        Node head = t[idx];
+        for (Node n = head; n != null; n = n.next) {
+            if (n.key == key) {
+                return (V) n.value;
+            }
+        }
+        V created = Objects.requireNonNull(factory.get(), "factory value");
+        boolean replacedTable = false;
+        if (this.maxEntries != Integer.MAX_VALUE && this.size >= this.maxEntries) {
+            t = new Node[this.initialCapacity];
+            this.size = 0;
+            idx = mix(System.identityHashCode(key)) & (t.length - 1);
+            replacedTable = true;
+        } else if ((this.size + 1) > ((t.length * 3) >>> 2)) {
+            t = resize(t);
+            idx = mix(System.identityHashCode(key)) & (t.length - 1);
+            replacedTable = true;
+        }
+        Node newHead = new Node(key, created, t[idx]);
+        if (replacedTable) {
+            t[idx] = newHead;
+            this.table = t;
+            this.size++;
+        } else {
+            NODE_ARRAY_VH.setRelease(t, idx, newHead);
+            this.size++;
+        }
+        return created;
+    }
+
+    public synchronized void remove(K key) {
+        if (key == null) return;
+        Node[] t = this.table;
+        int idx = mix(System.identityHashCode(key)) & (t.length - 1);
+        Node head = t[idx];
+        boolean found = false;
+        for (Node n = head; n != null; n = n.next) {
+            if (n.key == key) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return;
+        }
+        Node rebuilt = null;
+        for (Node n = head; n != null; n = n.next) {
+            if (n.key != key) {
+                rebuilt = new Node(n.key, n.value, rebuilt);
+            }
+        }
+        NODE_ARRAY_VH.setRelease(t, idx, rebuilt);
+        this.size--;
+    }
+
     public synchronized void clear() {
         if (this.size > 0) {
             this.table = new Node[this.initialCapacity];
@@ -105,6 +172,10 @@ public final class IdentityLookupCache<K, V> {
 
     public int size() {
         return this.size;
+    }
+
+    public boolean isEmpty() {
+        return this.size == 0;
     }
 
     private static Node rebuildReplacing(Node head, Object key, Object newValue) {

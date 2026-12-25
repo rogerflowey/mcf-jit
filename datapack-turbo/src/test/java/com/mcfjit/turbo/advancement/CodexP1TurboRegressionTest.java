@@ -92,7 +92,6 @@ class CodexP1TurboRegressionTest {
     @AfterEach
     void resetActiveContext() {
         TurboServerContext.resetActiveForTests();
-        TurboConfig.syncFieldsFromActive();
     }
 
     @SuppressWarnings("unchecked")
@@ -219,9 +218,9 @@ class CodexP1TurboRegressionTest {
             assertEquals(1, consumeIdx.candidateListenersFor(paB, new ItemStack(Items.APPLE)).size(),
                     "Server B's ConsumeItemTriggerIndex listeners MUST survive Server A shutdown");
 
-            assertTrue(invIdx.candidateListenersFor(paAOnline, new ItemStack(Items.DIAMOND)).isEmpty());
-            assertTrue(invIdx.candidateListenersFor(paADetached, new ItemStack(Items.DIAMOND)).isEmpty());
-            assertEquals(1, invIdx.candidateListenersFor(paB, new ItemStack(Items.DIAMOND)).size(),
+            assertTrue(InventoryChangeTestHelper.candidateListenersFor(invIdx, paAOnline, new ItemStack(Items.DIAMOND)).isEmpty());
+            assertTrue(InventoryChangeTestHelper.candidateListenersFor(invIdx, paADetached, new ItemStack(Items.DIAMOND)).isEmpty());
+            assertEquals(1, InventoryChangeTestHelper.candidateListenersFor(invIdx, paB, new ItemStack(Items.DIAMOND)).size(),
                     "Server B's InventoryChangeTriggerIndex listeners MUST survive Server A shutdown");
 
             // Explicit global reset (server == null) clears remaining buckets
@@ -285,7 +284,6 @@ class CodexP1TurboRegressionTest {
 
         // Bind Server B as the static active fallback context while BOTH servers are live!
         TurboServerContext.bindActive(serverB.turboCtx);
-        TurboConfig.syncFieldsFromActive();
 
         // Disable turbo ONLY on Server A (simulating `/dpturbo disable` on Server A)
         TurboServerAccess.of(serverA).config().setAllEnabled(false);

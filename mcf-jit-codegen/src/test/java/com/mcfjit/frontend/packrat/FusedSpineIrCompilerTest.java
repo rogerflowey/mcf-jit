@@ -28,9 +28,10 @@ import com.mcfjit.frontend.packrat.core.Term;
 import com.mcfjit.frontend.packrat.core.TrackedInput;
 import com.mcfjit.frontend.packrat.core.TrackingStringReader;
 import com.mcfjit.jit.macro.FusedMacroGuardCompiler;
-import com.mcfjit.jit.macro.FusedMacroGuardCompiler.CompiledGuardArtifact;
-import com.mcfjit.jit.macro.FusedMacroGuardCompiler.CompiledInvokerArtifact;
 import com.mcfjit.jit.macro.FusedMacroGuardCompiler.LineSpec;
+import com.mcfjit.jit.macro.FusedMacroTestCompiler;
+import com.mcfjit.jit.macro.FusedMacroTestCompiler.CompiledGuardArtifact;
+import com.mcfjit.jit.macro.FusedMacroTestCompiler.CompiledInvokerArtifact;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroRuntimeHelper;
 import com.mcfjit.jit.macro.IrPhase2Compiler;
@@ -180,12 +181,12 @@ class FusedSpineIrCompilerTest {
     }
 
     private static IrPhase2Compiler capturingPhase2Compiler(List<IrFunction> compiledOut) {
-        return irFn -> {
+        return FusedMacroTestCompiler.phase2Stub(irFn -> {
             if (compiledOut != null) {
                 compiledOut.add(irFn);
             }
             return CAPTURE_PHASE2_MH.bindTo(irFn);
-        };
+        });
     }
 
     private static void verifyBytecode(byte[] bytecode, String label) {
@@ -329,9 +330,9 @@ class FusedSpineIrCompilerTest {
 
         LineSpec sbSpec = LineSpec.identity(sbEx.template(), sbEx.guardPlan());
         CompiledGuardArtifact<TestSource> sbGuard =
-                FusedMacroGuardCompiler.compileGuard(sbSpec, fx.unpacker, engine.maxRedirectDepth());
+                FusedMacroTestCompiler.compileGuard(sbSpec, fx.unpacker, engine.maxRedirectDepth());
         CompiledInvokerArtifact<TestSource> sbInvoker =
-                FusedMacroGuardCompiler.compileInvoker(sbSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
+                FusedMacroTestCompiler.compileInvoker(sbSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(sbGuard.bytecode(), "Mode-1 Scoreboard FusedMacroGuard");
         verifyBytecode(sbInvoker.bytecode(), "Mode-1 Scoreboard FusedMacroInvoker");
         assertTrue(sbGuard.guard().getClass().isHidden());
@@ -350,9 +351,9 @@ class FusedSpineIrCompilerTest {
 
         LineSpec snbtSpec = LineSpec.identity(snbtEx.template(), snbtEx.guardPlan());
         CompiledGuardArtifact<TestSource> snbtGuard =
-                FusedMacroGuardCompiler.compileGuard(snbtSpec, fx.unpacker, engine.maxRedirectDepth());
+                FusedMacroTestCompiler.compileGuard(snbtSpec, fx.unpacker, engine.maxRedirectDepth());
         CompiledInvokerArtifact<TestSource> snbtInvoker =
-                FusedMacroGuardCompiler.compileInvoker(snbtSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
+                FusedMacroTestCompiler.compileInvoker(snbtSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(snbtGuard.bytecode(), "Mode-1 50-key SNBT FusedMacroGuard");
         verifyBytecode(snbtInvoker.bytecode(), "Mode-1 50-key SNBT FusedMacroInvoker");
         assertTrue(snbtGuard.allLinesZeroStringify());
@@ -367,9 +368,9 @@ class FusedSpineIrCompilerTest {
         assertEquals(0, hybridEx.guardPlan().holes().size());
         LineSpec hybridSpec = LineSpec.identity(hybridEx.template(), hybridEx.guardPlan());
         CompiledGuardArtifact<TestSource> hybridGuard =
-                FusedMacroGuardCompiler.compileGuard(hybridSpec, fx.unpacker, engine.maxRedirectDepth());
+                FusedMacroTestCompiler.compileGuard(hybridSpec, fx.unpacker, engine.maxRedirectDepth());
         CompiledInvokerArtifact<TestSource> hybridInvoker =
-                FusedMacroGuardCompiler.compileInvoker(hybridSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
+                FusedMacroTestCompiler.compileInvoker(hybridSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(hybridGuard.bytecode(), "Mode-1 Zero-Hole Hybrid FusedMacroGuard");
         verifyBytecode(hybridInvoker.bytecode(), "Mode-1 Zero-Hole Hybrid FusedMacroInvoker");
         assertEquals(0, hybridInvoker.totalHoles());
@@ -384,9 +385,9 @@ class FusedSpineIrCompilerTest {
                 "Expected Mode-1 zero-stringify for `tp @s $(x) $(y) $(z)`");
         LineSpec tpSpec = LineSpec.identity(tpEx.template(), tpEx.guardPlan());
         CompiledGuardArtifact<TestSource> tpGuard =
-                FusedMacroGuardCompiler.compileGuard(tpSpec, fx.unpacker, engine.maxRedirectDepth());
+                FusedMacroTestCompiler.compileGuard(tpSpec, fx.unpacker, engine.maxRedirectDepth());
         CompiledInvokerArtifact<TestSource> tpInvoker =
-                FusedMacroGuardCompiler.compileInvoker(tpSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
+                FusedMacroTestCompiler.compileInvoker(tpSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(tpGuard.bytecode(), "Mode-1 Unprefixed Coords FusedMacroGuard");
         verifyBytecode(tpInvoker.bytecode(), "Mode-1 Unprefixed Coords FusedMacroInvoker");
         assertTrue(tpGuard.allLinesZeroStringify());
@@ -401,7 +402,7 @@ class FusedSpineIrCompilerTest {
                 "Expected Mode-1 zero-stringify for `tp @s ~$(dx) ~ ~$(dz)`");
         LineSpec tpPreSpec = LineSpec.identity(tpPreEx.template(), tpPreEx.guardPlan());
         verifyBytecode(
-                FusedMacroGuardCompiler.compileInvoker(tpPreSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth()).bytecode(),
+                FusedMacroTestCompiler.compileInvoker(tpPreSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth()).bytecode(),
                 "Mode-1 Prefixed Coords FusedMacroInvoker");
 
         // 1e. Phase 1 Mode-1 Localized EarlierUsableArgGuard: `tp $(target) $(x) $(y) $(z)` now stays in Mode-1!
@@ -416,9 +417,9 @@ class FusedSpineIrCompilerTest {
                 "Expected localized EarlierUsableArgGuard with non-null LocalSpanSpec");
         LineSpec tpDynTargetSpec = LineSpec.identity(tpDynTargetEx.template(), tpDynTargetEx.guardPlan());
         CompiledGuardArtifact<TestSource> tpDynGuard =
-                FusedMacroGuardCompiler.compileGuard(tpDynTargetSpec, fx.unpacker, engine.maxRedirectDepth());
+                FusedMacroTestCompiler.compileGuard(tpDynTargetSpec, fx.unpacker, engine.maxRedirectDepth());
         CompiledInvokerArtifact<TestSource> tpDynInvoker =
-                FusedMacroGuardCompiler.compileInvoker(tpDynTargetSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
+                FusedMacroTestCompiler.compileInvoker(tpDynTargetSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(tpDynGuard.bytecode(), "Mode-1 Localized EarlierUsableArgGuard FusedMacroGuard");
         verifyBytecode(tpDynInvoker.bytecode(), "Mode-1 Localized EarlierUsableArgGuard FusedMacroInvoker");
         assertTrue(tpDynGuard.allLinesZeroStringify());
@@ -435,9 +436,9 @@ class FusedSpineIrCompilerTest {
         );
         LineSpec tpMode2Spec = LineSpec.identity(tpDynTargetEx.template(), forcedMode2Plan);
         CompiledGuardArtifact<TestSource> tpMode2Guard =
-                FusedMacroGuardCompiler.compileGuard(tpMode2Spec, fx.unpacker, engine.maxRedirectDepth());
+                FusedMacroTestCompiler.compileGuard(tpMode2Spec, fx.unpacker, engine.maxRedirectDepth());
         CompiledInvokerArtifact<TestSource> tpMode2Invoker =
-                FusedMacroGuardCompiler.compileInvoker(tpMode2Spec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
+                FusedMacroTestCompiler.compileInvoker(tpMode2Spec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(tpMode2Guard.bytecode(), "Mode-2 Anchored Dynamic-Target Coords FusedMacroGuard");
         verifyBytecode(tpMode2Invoker.bytecode(), "Mode-2 Anchored Dynamic-Target Coords FusedMacroInvoker");
         assertFalse(tpMode2Guard.allLinesZeroStringify());
@@ -467,9 +468,9 @@ class FusedSpineIrCompilerTest {
                 LineSpec.mappedToParams(l2.template(), l2.guardPlan(), fnParams)
         );
         CompiledGuardArtifact<TestSource> multiGuard =
-                FusedMacroGuardCompiler.compileMultiLineGuard(multiSpecs, fx.unpacker, engine.maxRedirectDepth());
+                FusedMacroTestCompiler.compileMultiLineGuard(multiSpecs, fx.unpacker, engine.maxRedirectDepth());
         CompiledInvokerArtifact<TestSource> multiInvoker =
-                FusedMacroGuardCompiler.compileMultiLineInvoker(multiSpecs, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
+                FusedMacroTestCompiler.compileMultiLineInvoker(multiSpecs, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(multiGuard.bytecode(), "Multi-Line Mixed Mode-1+Mode-2 FusedMacroGuard");
         verifyBytecode(multiInvoker.bytecode(), "Multi-Line Mixed Mode-1+Mode-2 FusedMacroInvoker");
         assertTrue(multiGuard.guard().getClass().isHidden());
@@ -931,7 +932,7 @@ class FusedSpineIrCompilerTest {
         ExtractedSpine<TestSource> centerEx = extractSampleSpine(
                 engine, "tp_centered $(x) $(y) $(z)", Map.of("x", "10", "y", "64", "z", "-5"), src, 0);
         assertNotNull(centerEx);
-        CompiledGuardArtifact<TestSource> centerGuard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> centerGuard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.identity(centerEx.template(), centerEx.guardPlan()), customUnpacker, engine.maxRedirectDepth());
         verifyBytecode(centerGuard.bytecode(), "centerCorrect Guard");
         IncrementalParseState<CommandTrackedInput<TestSource>> st = IncrementalParseState.createReusable();
@@ -956,7 +957,7 @@ class FusedSpineIrCompilerTest {
         ExtractedSpine<TestSource> intWorldEx = extractSampleSpine(
                 engine, "setblock_int $(x) $(y) $(z)", Map.of("x", "10", "y", "64", "z", "-5"), src, 0);
         assertNotNull(intWorldEx);
-        CompiledGuardArtifact<TestSource> intWorldGuard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> intWorldGuard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.identity(intWorldEx.template(), intWorldEx.guardPlan()), customUnpacker, engine.maxRedirectDepth());
         verifyBytecode(intWorldGuard.bytecode(), "intCoords World Guard");
         assertTrue(intWorldGuard.guard().validateAndExtract(src, null, new Object[]{"10", "64", "-5"}, holesOut, st));
@@ -977,7 +978,7 @@ class FusedSpineIrCompilerTest {
         ExtractedSpine<TestSource> intLocalEx = extractSampleSpine(
                 engine, "setblock_int ^$(x) ^$(y) ^$(z)", Map.of("x", "1.5", "y", "2", "z", "3.25"), src, 0);
         assertNotNull(intLocalEx);
-        CompiledGuardArtifact<TestSource> intLocalGuard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> intLocalGuard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.identity(intLocalEx.template(), intLocalEx.guardPlan()), customUnpacker, engine.maxRedirectDepth());
         verifyBytecode(intLocalGuard.bytecode(), "intCoords Local Guard");
         assertTrue(intLocalGuard.guard().validateAndExtract(src, null, new Object[]{"1.5", "2.25", "-0.5"}, holesOut, st));
@@ -1053,10 +1054,10 @@ class FusedSpineIrCompilerTest {
                 StringTemplateParser.parse("modcmd $(custom) $(val)"),
                 List.of("custom", "val"),
                 BrigadierToIrLifter.LiftOptions.DEFAULT,
-                ir -> {
+                FusedMacroTestCompiler.phase2Stub(ir -> {
                     phase2Attempts.incrementAndGet();
                     return CAPTURE_PHASE2_MH.bindTo(ir);
-                }
+                })
         );
 
         fx.unknownModArg.parseCalls.set(0);
@@ -1166,9 +1167,13 @@ class FusedSpineIrCompilerTest {
         }
 
         // Lift all 3 lines into ONE unified IrFunction!
-        BrigadierToIrLifter.LiftedSpineIr liftedFn = new BrigadierToIrLifter().liftExtractedSpineFunction(
+        BrigadierToIrLifter.LiftedSpineIr liftedFn = new BrigadierToIrLifter().liftMixedSpineFunction(
                 new ResourceId("test", "atomic_3line"),
-                List.of(ex1, ex2, ex3),
+                List.of(
+                        new BrigadierToIrLifter.MixedFunctionEntry.DynamicSpine<>(ex1, 1),
+                        new BrigadierToIrLifter.MixedFunctionEntry.DynamicSpine<>(ex2, 2),
+                        new BrigadierToIrLifter.MixedFunctionEntry.DynamicSpine<>(ex3, 3)
+                ),
                 globalHoles,
                 fx.unpacker,
                 BrigadierToIrLifter.LiftOptions.DEFAULT
@@ -1188,7 +1193,7 @@ class FusedSpineIrCompilerTest {
                 LineSpec.mappedToParams(ex2.template(), ex2.guardPlan(), fnParams),
                 LineSpec.mappedToParams(ex3.template(), ex3.guardPlan(), fnParams)
         );
-        CompiledInvokerArtifact<TestSource> invArt = FusedMacroGuardCompiler.compileMultiLineInvoker(
+        CompiledInvokerArtifact<TestSource> invArt = FusedMacroTestCompiler.compileMultiLineInvoker(
                 lineSpecs, CAPTURE_PHASE2_MH.bindTo(liftedFn.irFunction()), fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(invArt.bytecode(), "Atomic 3-Line FusedMacroInvoker");
         assertEquals(4, invArt.totalHoles());
@@ -1704,7 +1709,7 @@ class FusedSpineIrCompilerTest {
         // 1. Verify FirstCharSpaceAnalyzer derives exact firstChars from Rule.FirstCharRule universally
         Dictionary<TrackedInput> dict = new Dictionary<>();
         CoordsPackratGrammar.CoordsRules<TrackedInput> cRules = CoordsPackratGrammar.install(dict);
-        SnbtPackratGrammar.SnbtRules<TrackedInput> sRules = SnbtPackratGrammar.install(dict);
+        SnbtPackratGrammar.SnbtRules<TrackedInput> sRules = com.mcfjit.frontend.packrat.grammar.StandaloneSnbtHostOps.installSnbt(dict);
         assertArrayEquals(new char[]{'^'}, FirstCharSpaceAnalyzer.possibleFirstChars(cRules.caretCoordRule()));
         assertEquals(FirstCharSpaceAnalyzer.NEVER_CONTAINS_SPACE, FirstCharSpaceAnalyzer.analyze(cRules.caretCoordRule()));
         assertArrayEquals(new char[]{'"', '\''}, FirstCharSpaceAnalyzer.possibleFirstChars(sRules.quotedStringRule()));
@@ -1802,7 +1807,7 @@ class FusedSpineIrCompilerTest {
         BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
                 fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
         TestSource src = new TestSource("bench", new ArrayList<>());
-        IrPhase2Compiler fastPhase2 = ignoredIr -> BENCH_PHASE2_MH;
+        IrPhase2Compiler fastPhase2 = FusedMacroTestCompiler.phase2Stub(ignoredIr -> BENCH_PHASE2_MH);
 
         String sbTpl = "execute as @e[type=armor_stand] run scoreboard players $(op) @s pts $(val)";
         String snbtTpl = buildFiftyKeySnbtTemplate();
@@ -2053,7 +2058,7 @@ class FusedSpineIrCompilerTest {
         @SuppressWarnings("unchecked")
         ParameterizedChainBlueprint<TestSource> nullBp =
                 (ParameterizedChainBlueprint<TestSource>) ((Expr.Const) nullIntr.args().getFirst()).value();
-        var nullGuard = FusedMacroGuardCompiler.<TestSource>compileGuard(
+        var nullGuard = FusedMacroTestCompiler.<TestSource>compileGuard(
                 FusedMacroGuardCompiler.LineSpec.identity(nullEx.template(), nullEx.guardPlan()),
                 helperFx.unpacker, 16);
         Object[] nullHoles = new Object[1];
@@ -2071,7 +2076,7 @@ class FusedSpineIrCompilerTest {
         ExtractedSpine<TestSource> peekStaticEx = extractSampleSpine(engine, "peekcmd $(t) !end", Map.of("t", "peek1"), src, 0);
         assertNotNull(peekStaticEx);
         assertTrue(peekStaticEx.guardPlan().supportsZeroStringifyFastPath());
-        var peekStaticGuard = FusedMacroGuardCompiler.<TestSource>compileGuard(
+        var peekStaticGuard = FusedMacroTestCompiler.<TestSource>compileGuard(
                 FusedMacroGuardCompiler.LineSpec.identity(peekStaticEx.template(), peekStaticEx.guardPlan()),
                 helperFx.unpacker, 16);
         Object[] peekStaticHoles = new Object[1];
@@ -2084,7 +2089,7 @@ class FusedSpineIrCompilerTest {
                 engine, "peekcmd $(t) $(suf)", Map.of("t", "safe", "suf", "!end"), src, 0);
         assertNotNull(peekDynEx);
         assertTrue(peekDynEx.guardPlan().supportsZeroStringifyFastPath());
-        var peekDynGuard = FusedMacroGuardCompiler.<TestSource>compileGuard(
+        var peekDynGuard = FusedMacroTestCompiler.<TestSource>compileGuard(
                 FusedMacroGuardCompiler.LineSpec.identity(peekDynEx.template(), peekDynEx.guardPlan()),
                 helperFx.unpacker, 16);
         Object[] peekDynHoles = new Object[1];
@@ -2124,7 +2129,7 @@ class FusedSpineIrCompilerTest {
         @SuppressWarnings("unchecked")
         ParameterizedChainBlueprint<TestSource> sumBp =
                 (ParameterizedChainBlueprint<TestSource>) ((Expr.Const) sumIntr.args().getFirst()).value();
-        var sumGuard = FusedMacroGuardCompiler.<TestSource>compileGuard(
+        var sumGuard = FusedMacroTestCompiler.<TestSource>compileGuard(
                 FusedMacroGuardCompiler.LineSpec.identity(sumEx.template(), sumEx.guardPlan()),
                 helperFx.unpacker, 16);
         Object[] sumHoles = new Object[sumEx.guardPlan().holes().size()];
@@ -2150,7 +2155,7 @@ class FusedSpineIrCompilerTest {
         assertNotNull(wholePosEx);
         assertTrue(wholePosEx.guardPlan().supportsZeroStringifyFastPath(),
                 "Single-var delimited whole Vec3 MUST be Mode-1 isolated parse");
-        var wholePosGuard = FusedMacroGuardCompiler.<TestSource>compileGuard(
+        var wholePosGuard = FusedMacroTestCompiler.<TestSource>compileGuard(
                 FusedMacroGuardCompiler.LineSpec.identity(wholePosEx.template(), wholePosEx.guardPlan()),
                 helperFx.unpacker, 16);
         Object[] wholePosHoles = new Object[1];
@@ -2230,7 +2235,7 @@ class FusedSpineIrCompilerTest {
         ParameterizedChainBlueprint<TestSource> bp =
                 (ParameterizedChainBlueprint<TestSource>) ((Expr.Const) intr.args().getFirst()).value();
 
-        var guardArt = FusedMacroGuardCompiler.<TestSource>compileGuard(
+        var guardArt = FusedMacroTestCompiler.<TestSource>compileGuard(
                 FusedMacroGuardCompiler.LineSpec.identity(ex.template(), optimizedPlan),
                 fx.unpacker, 16);
         assertTrue(guardArt.allLinesZeroStringify());
@@ -2292,7 +2297,7 @@ class FusedSpineIrCompilerTest {
         assertNotNull(strEx);
         assertTrue(strEx.guardPlan().supportsZeroStringifyFastPath(),
                 "Partial SNBT string `\"$(mod)\"` MUST run without full-line expansion");
-        var strGuard = FusedMacroGuardCompiler.<TestSource>compileGuard(
+        var strGuard = FusedMacroTestCompiler.<TestSource>compileGuard(
                 FusedMacroGuardCompiler.LineSpec.identity(strEx.template(), strEx.guardPlan()),
                 fx.unpacker, 16);
         Object[] strHoles = new Object[strGuard.totalHoles()];
@@ -2311,7 +2316,7 @@ class FusedSpineIrCompilerTest {
                 fxEngine, sumTpl, Map.of("_", "{a:1}"), src, 0);
         assertNotNull(sumEx);
         assertTrue(sumEx.guardPlan().supportsZeroStringifyFastPath());
-        var sumGuard = FusedMacroGuardCompiler.<TestSource>compileGuard(
+        var sumGuard = FusedMacroTestCompiler.<TestSource>compileGuard(
                 FusedMacroGuardCompiler.LineSpec.identity(sumEx.template(), sumEx.guardPlan()),
                 fx.unpacker, 16);
         Object[] sumHoles = new Object[sumGuard.totalHoles()];
@@ -2379,7 +2384,7 @@ class FusedSpineIrCompilerTest {
                 reg.resolve(dict, StringArgumentType.greedyString(), fx.unpacker);
         assertEquals(FirstCharSpaceAnalyzer.ALWAYS_POSSIBLE, FirstCharSpaceAnalyzer.analyze(greedyRule));
 
-        SnbtPackratGrammar.SnbtRules<CommandTrackedInput<TestSource>> snbt = SnbtPackratGrammar.install(dict);
+        SnbtPackratGrammar.SnbtRules<CommandTrackedInput<TestSource>> snbt = com.mcfjit.frontend.packrat.grammar.StandaloneSnbtHostOps.installSnbt(dict);
         assertArrayEquals(new char[]{'{'}, FirstCharSpaceAnalyzer.possibleFirstChars(snbt.compoundRule()));
         assertArrayEquals(new char[]{'['}, FirstCharSpaceAnalyzer.possibleFirstChars(snbt.listRule()));
         assertArrayEquals(new char[]{'['}, FirstCharSpaceAnalyzer.possibleFirstChars(snbt.typedArrayRule()));
@@ -2709,7 +2714,7 @@ class FusedSpineIrCompilerTest {
         // Compile Mode-1 guard with DynamicIgnoredNodeGuard and verify ASM bytecode with CheckClassAdapter!
         SpineGuardSpec.LineGuardPlan ignPlan = new SpineGuardSpec.LineGuardPlan(
                 List.of(dynIgnGuard), List.of(), new PosAnchor(1, 4, false), false, true);
-        CompiledGuardArtifact<TestSource> ignGuardArt = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> ignGuardArt = FusedMacroTestCompiler.compileGuard(
                 LineSpec.identity(ignTpl, ignPlan), fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(ignGuardArt.bytecode(), "Mode-1 Localized DynamicIgnoredNodeGuard FusedMacroGuard");
         assertTrue(ignGuardArt.allLinesZeroStringify());
@@ -2949,7 +2954,7 @@ class FusedSpineIrCompilerTest {
                 "Expected QUERY_SCORE_MATCHES_DYN with RANGE_MAKE_INT!");
 
         // Verify Phase-1 Mode-1 guard rejects lo > 100 atomically!
-        CompiledGuardArtifact<TestSource> matchGuard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> matchGuard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.identity(matchEx.template(), matchEx.guardPlan()), fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(matchGuard.bytecode(), "Phase2 Partial ScoreRange Guard");
         Object[] holesOut = new Object[matchGuard.totalHoles()];
@@ -2965,7 +2970,7 @@ class FusedSpineIrCompilerTest {
                 engine, twoBoundTpl, Map.of("lo", "5", "hi", "20"), src, 0);
         assertNotNull(twoBoundEx);
         assertTrue(twoBoundEx.guardPlan().supportsZeroStringifyFastPath());
-        CompiledGuardArtifact<TestSource> twoBoundGuard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> twoBoundGuard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.identity(twoBoundEx.template(), twoBoundEx.guardPlan()), fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(twoBoundGuard.bytecode(), "Phase2 Two-Dynamic ScoreRange RangeOrderGuard");
         Object[] tbOut = new Object[twoBoundGuard.totalHoles()];
@@ -2989,7 +2994,7 @@ class FusedSpineIrCompilerTest {
         assertTrue(dynFnLifted.fullyNative(), "Dynamic `$function myns:$(fn)` MUST lift natively!");
         assertTrue(containsOp(dynFnLifted.irFunction().body(),
                 op -> op instanceof IrOp.Intrinsic intr && intr.desc().equals(OpRegistry.FN_INVOKE_RESOLVED)));
-        CompiledGuardArtifact<TestSource> dynFnGuard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> dynFnGuard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.identity(dynFnEx.template(), dynFnEx.guardPlan()), fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(dynFnGuard.bytecode(), "Phase2 Partial ResourceId Guard");
         Object[] fnOut = new Object[dynFnGuard.totalHoles()];
@@ -3084,7 +3089,7 @@ class FusedSpineIrCompilerTest {
         assertTrue(containsOp(getLifted.irFunction().body(),
                 op -> op instanceof IrOp.Intrinsic intr && intr.desc().equals(OpRegistry.NBT_TAG_TO_SCALED_INT)),
                 "Expected NBT_TAG_TO_SCALED_INT over chained NBT_STORAGE_ROOT / NBT_GET_KEY!");
-        CompiledGuardArtifact<TestSource> getGuard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> getGuard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.identity(getEx.template(), getEx.guardPlan()), fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(getGuard.bytecode(), "Phase3 Dynamic NBT_PATH_KEY Guard");
         Object[] gOut = new Object[getGuard.totalHoles()];
@@ -3246,7 +3251,7 @@ class FusedSpineIrCompilerTest {
         assertTrue(boneHole.directFastPath(), "UUID sample MUST enable directFastPath on ENTITY_TARGET_TEXT!");
         assertTrue(boneHole.usesDirectScalarUnbox(), "Direct-fast-path ENTITY_TARGET_TEXT MUST use unboxed direct extraction!");
 
-        CompiledGuardArtifact<TestSource> boneGuard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> boneGuard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.identity(uuidEx.template(), uuidEx.guardPlan()), fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(boneGuard.bytecode(), "B2 Direct UUID EntityTargetText Guard");
 
@@ -3285,7 +3290,7 @@ class FusedSpineIrCompilerTest {
         assertTrue(shHole.directFastPath());
         assertTrue(shHole.usesDirectScalarUnbox());
 
-        CompiledGuardArtifact<TestSource> shGuard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> shGuard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.identity(shEx.template(), shEx.guardPlan()), fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(shGuard.bytecode(), "B2 Direct ScoreHolderText Guard");
         FusedMacroRuntimeHelper.resetLocalHoleCacheStats();
@@ -3532,7 +3537,7 @@ class FusedSpineIrCompilerTest {
                 LineSpec.mappedToParams(sbEx2.template(), sbEx2.guardPlan(), sbParams),
                 LineSpec.mappedToParams(sbEx3.template(), sbEx3.guardPlan(), sbParams)
         );
-        CompiledGuardArtifact<TestSource> sbGuard = FusedMacroGuardCompiler.compileMultiLineGuard(
+        CompiledGuardArtifact<TestSource> sbGuard = FusedMacroTestCompiler.compileMultiLineGuard(
                 sbSpecs, fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(sbGuard.bytecode(), "Dedup 3-Line Scoreboard Guard");
 
@@ -3574,7 +3579,7 @@ class FusedSpineIrCompilerTest {
                 LineSpec.mappedToParams(pEx2.template(), pEx2.guardPlan(), pathParams),
                 LineSpec.mappedToParams(pEx3.template(), pEx3.guardPlan(), pathParams)
         );
-        CompiledGuardArtifact<TestSource> pathGuard = FusedMacroGuardCompiler.compileMultiLineGuard(
+        CompiledGuardArtifact<TestSource> pathGuard = FusedMacroTestCompiler.compileMultiLineGuard(
                 pathSpecs, fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(pathGuard.bytecode(), "Dedup 3-Line NBT Path Key Guard");
 
@@ -3599,7 +3604,7 @@ class FusedSpineIrCompilerTest {
                 LineSpec.mappedToParams(nEx1.template(), nEx1.guardPlan(), nbtParams),
                 LineSpec.mappedToParams(nEx2.template(), nEx2.guardPlan(), nbtParams)
         );
-        CompiledGuardArtifact<TestSource> nbtGuard = FusedMacroGuardCompiler.compileMultiLineGuard(
+        CompiledGuardArtifact<TestSource> nbtGuard = FusedMacroTestCompiler.compileMultiLineGuard(
                 nbtSpecs, fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(nbtGuard.bytecode(), "Non-Dedup Mutable NBT Compound Guard");
         Map<String, Integer> nbtHelperCalls = countHelperInvocations(nbtGuard.bytecode());
@@ -3698,7 +3703,7 @@ class FusedSpineIrCompilerTest {
             assertFalse(h.needsLocalCacheSlot(), "Hole " + h + " must NOT use LocalHoleCache");
         }
 
-        CompiledGuardArtifact<TestSource> guard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> guard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.mappedToParams(ex.template(), ex.guardPlan(), params), fx.unpacker, engine.maxRedirectDepth());
         verifyBytecode(guard.bytecode(), "Direct SNBT Quoted + Suffixed Number Guard");
         Map<String, Integer> calls = countHelperInvocations(guard.bytecode());
@@ -3780,7 +3785,7 @@ class FusedSpineIrCompilerTest {
         long openPermGuards = openEx.guardPlan().guards().stream()
                 .filter(g -> g instanceof SpineGuardSpec.NodePermissionGuard).count();
         assertEquals(0L, openPermGuards, "Default s->true Brigadier nodes must be pruned from NodePermissionGuards");
-        CompiledGuardArtifact<TestSource> openGuard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> openGuard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.mappedToParams(openEx.template(), openEx.guardPlan(), List.of("val")),
                 fx.unpacker, engine.maxRedirectDepth());
         assertEquals(0, countHelperInvocations(openGuard.bytecode()).getOrDefault("canUse", 0));
@@ -3791,7 +3796,7 @@ class FusedSpineIrCompilerTest {
         long resPermGuards = resEx.guardPlan().guards().stream()
                 .filter(g -> g instanceof SpineGuardSpec.NodePermissionGuard).count();
         assertEquals(1L, resPermGuards, "Custom .requires(...) node MUST retain its NodePermissionGuard!");
-        CompiledGuardArtifact<TestSource> resGuard = FusedMacroGuardCompiler.compileGuard(
+        CompiledGuardArtifact<TestSource> resGuard = FusedMacroTestCompiler.compileGuard(
                 LineSpec.mappedToParams(resEx.template(), resEx.guardPlan(), List.of("val")),
                 fx.unpacker, engine.maxRedirectDepth());
         Object[] out = new Object[1];
@@ -3861,7 +3866,7 @@ class FusedSpineIrCompilerTest {
         // Use STANDALONE_LEGACY (MC < 1.21.5 homogeneous lists!)
         BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
                 fx.dispatcher,
-                TestPackratArgumentBindings.createFixtureRegistry(fx, com.mcfjit.frontend.packrat.grammar.SnbtHostOps.STANDALONE_LEGACY),
+                TestPackratArgumentBindings.createFixtureRegistry(fx, com.mcfjit.frontend.packrat.grammar.StandaloneSnbtHostOps.STANDALONE_LEGACY),
                 legacyUnpacker);
         TestSource src = new TestSource("runner", new ArrayList<>());
 
@@ -3879,7 +3884,7 @@ class FusedSpineIrCompilerTest {
                 new ResourceId("test", "legacy_list_atomic"), exMixed, 1, legacyUnpacker,
                 BrigadierToIrLifter.LiftOptions.DEFAULT);
         assertNotNull(liftedMixed);
-        CompiledInvokerArtifact<TestSource> art = FusedMacroGuardCompiler.compileMultiLineInvoker(
+        CompiledInvokerArtifact<TestSource> art = FusedMacroTestCompiler.compileMultiLineInvoker(
                 List.of(LineSpec.mappedToParams(exMixed.template(), exMixed.guardPlan(), List.of("v"))),
                 CAPTURE_PHASE2_MH.bindTo(liftedMixed.irFunction()),
                 legacyUnpacker,

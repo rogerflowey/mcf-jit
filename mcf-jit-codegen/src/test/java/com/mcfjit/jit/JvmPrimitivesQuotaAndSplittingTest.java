@@ -164,9 +164,10 @@ class JvmPrimitivesQuotaAndSplittingTest {
 
     @Test
     void hugeFunctionAutomaticallySplitsUnder6000BytesEmitsDebugInfoAndHasZeroMcRefs() {
-        // Build a large 500-line .mcfunction that would exceed HotSpot C2's HugeMethodLimit if unsplit!
+        // Build a large 500-line .mcfunction whose branches depend on runtime #sum (so SCCP can't fold them away)
+        // and would exceed HotSpot C2's HugeMethodLimit if unsplit!
         StringBuilder sb = new StringBuilder();
-        sb.append("scoreboard players set #sum big 0\n");
+        sb.append("scoreboard players add #sum big 0\n");
         for (int i = 1; i <= 500; i++) {
             sb.append("execute if score #sum big matches -100000..100000 run scoreboard players add #sum big ").append((i % 7) + 1).append("\n");
         }
@@ -266,14 +267,8 @@ class JvmPrimitivesQuotaAndSplittingTest {
         jit.compileNow(findId);
         jit.compileNow(ResourceId.parse("demo:replace_bell"));
 
-        // Verify optimized IR contains ZERO dangling post-Return Local references
-        IrFunction optFn = jit.currentPack().function(findId);
-        for (IrOp op : optFn.body().ops()) {
-            if (op instanceof IrOp.If g) {
-                var ops = g.thenBody().ops();
-                assertInstanceOf(IrOp.Return.class, ops.get(ops.size() - 1));
-            }
-        }
+        // Verify Layer-2 lowered CFG verifies cleanly with zero dangling locals
+        com.mcfjit.ir.verify.IrVerifier.assertValid(jit.compiledArtifact(findId).lowered());
 
         McfBytecodeCompiler.CompiledArtifact art = jit.compiledArtifact(findId);
         HiddenClassLoader.verifyBytecode(art.bytecode());

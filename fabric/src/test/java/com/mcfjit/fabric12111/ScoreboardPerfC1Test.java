@@ -992,7 +992,9 @@ class ScoreboardPerfC1Test {
             var rawMeta = com.mcfjit.jit.abi.ShadowSpillMeta.create(List.of(ps), 1L, 1L);
             var linkedMeta = (com.mcfjit.jit.abi.ShadowSpillMeta) ScoreRuntimeOps.linkConstPoolEntry(rawMeta);
             assertNotSame(rawMeta, linkedMeta);
-            assertNull(rawMeta.linkedFlushSlots);
+            assertNotNull(rawMeta.linkedFlushSlots);
+            assertEquals(1, rawMeta.linkedFlushSlots.length);
+            assertTrue(rawMeta.linkedFlushSlots[0] instanceof com.mcfjit.jit.abi.NamedScoreRef);
             assertNotNull(linkedMeta.linkedFlushSlots);
             assertEquals(1, linkedMeta.linkedFlushSlots.length);
             assertTrue(linkedMeta.linkedFlushSlots[0] instanceof ScoreRuntimeOps.LinkedNamedScoreSlot);

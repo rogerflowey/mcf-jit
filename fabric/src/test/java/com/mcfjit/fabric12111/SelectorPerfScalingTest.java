@@ -61,7 +61,6 @@ class SelectorPerfScalingTest {
         serversToClean.clear();
         ServerJitManager.shutdown(null);
         TurboServerContext.resetActiveForTests();
-        TurboConfig.syncFieldsFromActive();
     }
 
     @SuppressWarnings("unchecked")

@@ -97,7 +97,6 @@ final class Wave2BFrontendLevelTest {
         assertTrue(containsOp(netherRes.expr(), OpRegistry.LEVEL_MATCHES_DIM));
         assertTrue(containsOp(netherRes.expr(), OpRegistry.BLOCK_MATCHES));
         assertTrue(containsOp(netherRes.expr(), OpRegistry.PRED_CAN_SEE_SKY));
-        assertFalse(containsOp(netherRes.expr(), OpRegistry.LEVEL_CHUNK_LOADED));
         assertFalse(containsOp(netherRes.expr(), OpRegistry.POS_LOADED_IN_BOUNDS));
         assertFalse(containsOp(callerRes.expr(), OpRegistry.ENTITY_LEVEL),
                 "location_check MUST evaluate against caller level, NOT ENTITY_LEVEL");

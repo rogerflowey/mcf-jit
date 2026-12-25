@@ -54,7 +54,8 @@ public final class ShadowSpillMeta {
             String[] allObjectives,
             long flushMask,
             long reloadMask,
-            boolean staticHasNonDummy
+            boolean staticHasNonDummy,
+            Object[] defaultLinkedFlushSlots
     ) {
         this.flushSlots = flushSlots;
         this.flushSlotIndices = flushSlotIndices;
@@ -62,6 +63,7 @@ public final class ShadowSpillMeta {
         this.flushMask = flushMask;
         this.reloadMask = reloadMask;
         this.staticHasNonDummy = staticHasNonDummy;
+        this.linkedFlushSlots = defaultLinkedFlushSlots;
         int h = Long.hashCode(flushMask);
         h = 31 * h + Long.hashCode(reloadMask);
         h = 31 * h + Boolean.hashCode(staticHasNonDummy);
@@ -114,13 +116,19 @@ public final class ShadowSpillMeta {
             }
         }
 
+        Object[] defaultLinked = new Object[flushCount];
+        for (int i = 0; i < flushCount; i++) {
+            defaultLinked[i] = new NamedScoreRef(flushSlots[i].holderName(), flushSlots[i].objective());
+        }
+
         return new ShadowSpillMeta(
                 flushSlots,
                 flushIndices,
                 objSet.toArray(new String[0]),
                 flushMask,
                 reloadMask,
-                nonDummy
+                nonDummy,
+                defaultLinked
         );
     }
 
@@ -167,7 +175,8 @@ public final class ShadowSpillMeta {
      */
     public ShadowSpillMeta copyForLinking() {
         return new ShadowSpillMeta(
-                flushSlots, flushSlotIndices, allObjectives, flushMask, reloadMask, staticHasNonDummy);
+                flushSlots, flushSlotIndices, allObjectives, flushMask, reloadMask, staticHasNonDummy,
+                linkedFlushSlots);
     }
 
     @Override

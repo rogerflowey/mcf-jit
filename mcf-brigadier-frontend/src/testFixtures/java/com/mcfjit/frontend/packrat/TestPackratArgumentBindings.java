@@ -79,7 +79,7 @@ public final class TestPackratArgumentBindings {
      * fine-grained declarative Packrat rules for {@link TestBrigadierFixture}'s custom argument types.
      */
     public static ArgumentGrammarRegistry createFixtureRegistry(TestBrigadierFixture fx) {
-        return createFixtureRegistry(fx, SnbtHostOps.STANDALONE_COMPAT);
+        return createFixtureRegistry(fx, com.mcfjit.frontend.packrat.grammar.StandaloneSnbtHostOps.STANDALONE_COMPAT);
     }
 
     /**

@@ -7,7 +7,7 @@ import com.mcfjit.ir.interp.VanillaReferenceInterpreter;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.pass.ConditionCostReorderPass;
-import com.mcfjit.ir.pass.Mem2RegAndDsePass;
+import com.mcfjit.ir.lower.PromotedSlotAnalyzer;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -92,7 +92,7 @@ class CodexF546fc9RegressionTest {
         assertTrue(pack.isDummyObjective("known_dummy"));
         assertFalse(pack.isDummyObjective("missing_obj"), "Unknown objective in authoritative snapshot must NOT be dummy/promotable");
 
-        List<ScoreSlot> promoted = Mem2RegAndDsePass.analyzePromotableSlots(fn, pack);
+        List<ScoreSlot> promoted = PromotedSlotAnalyzer.analyzePromotableSlots(fn, pack);
         assertEquals(1, promoted.size());
         assertEquals("known_dummy", promoted.get(0).objective());
     }
@@ -119,39 +119,21 @@ class CodexF546fc9RegressionTest {
     }
 
     @Test
-    void partC_macroTemplateSlotPreSplitsClassifiesAndSubstitutesSinglePass() {
+    void partC_macroTemplateSlotPreSplitsAndSubstitutesSinglePass() {
         List<String> fnParams = List.of("a", "b", "c");
 
         MacroTemplateSlot fnSlot = new MacroTemplateSlot("  /function demo:$(a) with storage demo:s $(b) ", fnParams);
-        assertEquals(MacroTemplateSlot.TemplateKind.FUNCTION_CALL, fnSlot.kind());
         assertEquals(2, fnSlot.paramCount());
-        assertEquals(0, fnSlot.paramSlot(0));
-        assertEquals(1, fnSlot.paramSlot(1));
-        assertTrue(fnSlot.allParamsResolved());
         // Single-pass substitution: value of $(a) containing "$(b)" must NOT be re-substituted!
         assertEquals("function demo:$(b) with storage demo:s real_b",
                 fnSlot.expand(new Object[]{"$(b)", "real_b", "c"}, String::valueOf));
 
         MacroTemplateSlot stSlot = new MacroTemplateSlot("data modify storage demo:s arr[$(a)] set value $(b)", fnParams);
-        assertEquals(MacroTemplateSlot.TemplateKind.DATA_STORAGE, stSlot.kind());
         assertEquals("data modify storage demo:s arr[5] set value 99",
                 stSlot.expand(new Object[]{5, 99, 0}, String::valueOf));
 
-        MacroTemplateSlot scSlot = new MacroTemplateSlot("scoreboard players set $(a) obj $(b)", fnParams);
-        assertEquals(MacroTemplateSlot.TemplateKind.SCOREBOARD_PLAYERS, scSlot.kind());
-
-        MacroTemplateSlot dgSlot = new MacroTemplateSlot("data get entity @s $(a) 1", fnParams);
-        assertEquals(MacroTemplateSlot.TemplateKind.DATA_GET_ENTITY, dgSlot.kind());
-
-        MacroTemplateSlot genSlot = new MacroTemplateSlot("particle minecraft:flame $(a) $(b) $(c)", fnParams);
-        assertEquals(MacroTemplateSlot.TemplateKind.GENERAL_COMMAND, genSlot.kind());
-
-        MacroTemplateSlot dynSlot = new MacroTemplateSlot("$(a)", fnParams);
-        assertEquals(MacroTemplateSlot.TemplateKind.DYNAMIC_HEAD, dynSlot.kind());
-
         // Missing/null arg preserves literal $(name) token cleanly
         MacroTemplateSlot missingSlot = new MacroTemplateSlot("say $(a) $(unknown)", fnParams);
-        assertFalse(missingSlot.allParamsResolved());
         assertEquals("say hi $(unknown)", missingSlot.expand(new Object[]{"hi", null, null}, String::valueOf));
     }
 }

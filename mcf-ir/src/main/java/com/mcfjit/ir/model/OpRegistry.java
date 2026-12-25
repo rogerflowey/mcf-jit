@@ -507,21 +507,6 @@ public final class OpRegistry {
             .build());
 
     /**
-     * Explicit-level in-bounds loaded check ({@code level.isLoaded(pos)}) used by
-     * {@code entity_properties.predicate.location} ({@code can_see_sky}) so vertical build bounds
-     * and chunk presence are queried against {@code entity.level()} instead of caller's {@code L_LEVEL}.
-     * {@code args = [level (LEVEL), x (DOUBLE), y (DOUBLE), z (DOUBLE)] -> BOOL}.
-     */
-    public static final OpDesc LEVEL_CHUNK_LOADED = register(OpDesc.builder("query.level_chunk_loaded", "isPosLoaded")
-            .category(OpCategory.QUERY)
-            .returnType(ValueType.BOOL)
-            .argKinds(ArgKind.LEVEL, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
-            .needsLevel(false).countsQuota(false).queryCost(10)
-            .effect(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                    true, false, false, false))
-            .build());
-
-    /**
      * {@code BlockPosArgument.getLoadedBlockPos} guard ({@code level.isLoaded(pos)} = in world bounds &amp;&amp; chunk present)
      * used by {@code execute unless block} and {@code execute unless biome}.
      */
@@ -1969,19 +1954,6 @@ public final class OpRegistry {
             .category(OpCategory.PURE_FUNC)
             .returnType(ValueType.OBJECT)
             .argKinds(ArgKind.INT, ArgKind.BOOL, ArgKind.INT, ArgKind.BOOL)
-            .countsQuota(false).producesResult(false).queryCost(1)
-            .pure()
-            .build());
-
-    /**
-     * Pure constructor for {@link DoubleRange} from dynamic double bounds (returns {@code null} on
-     * empty bounds, non-finite values, or {@code lo > hi}).
-     * {@code args = [lo (DOUBLE), hasLo (BOOL), hi (DOUBLE), hasHi (BOOL)] -> OBJECT}.
-     */
-    public static final OpDesc RANGE_MAKE_DOUBLE = register(OpDesc.builder("range.make_double", "makeDoubleRange")
-            .category(OpCategory.PURE_FUNC)
-            .returnType(ValueType.OBJECT)
-            .argKinds(ArgKind.DOUBLE, ArgKind.BOOL, ArgKind.DOUBLE, ArgKind.BOOL)
             .countsQuota(false).producesResult(false).queryCost(1)
             .pure()
             .build());

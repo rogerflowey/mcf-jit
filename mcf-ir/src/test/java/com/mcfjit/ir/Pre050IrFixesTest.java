@@ -331,8 +331,6 @@ class Pre050IrFixesTest {
             assertTrue(exprContainsQuery(res.expr(), OpRegistry.PRED_CAN_SEE_SKY));
             assertFalse(exprContainsQuery(res.expr(), OpRegistry.POS_LOADED_IN_BOUNDS),
                     "can_see_sky MUST NOT be wrapped in POS_LOADED_IN_BOUNDS: " + json);
-            assertFalse(exprContainsQuery(res.expr(), OpRegistry.LEVEL_CHUNK_LOADED),
-                    "can_see_sky MUST NOT be wrapped in LEVEL_CHUNK_LOADED: " + json);
         }
 
         // (c) ScoreboardValue with scale == 1.0f preserves float rounding (|score| > 2^24 parity!)

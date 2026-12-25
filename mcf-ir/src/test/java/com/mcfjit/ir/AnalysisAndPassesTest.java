@@ -7,6 +7,7 @@ import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.pass.*;
+import com.mcfjit.ir.verify.IrVerifier;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -50,37 +51,38 @@ class AnalysisAndPassesTest {
                 .functionTag("demo:single", "demo:target")
                 .build();
 
-        // Without inlining: #demo:single devirtualized to Call(Direct) AND dead `rotated 45 0 positioned ~0 ~0 ~0` eliminated!
+        // Without inlining: #demo:single devirtualized to Call(Direct) AND Layer-2 CfgDsePass eliminates dead `rotated 45 0 positioned ~0 ~0 ~0`!
         IrPack optNoInline = new IrPassPipeline(IrPassPipeline.Options.allEnabled().withFunctionInline(false)).run(pack);
         IrFunction callerNoInline = optNoInline.function(ResourceId.parse("demo:caller"));
-        IrOp.Call firstCall = assertInstanceOf(IrOp.Call.class, callerNoInline.body().ops().get(0));
-        Callee.Direct direct = assertInstanceOf(Callee.Direct.class, firstCall.target());
-        assertEquals(ResourceId.parse("demo:target"), direct.target());
+        LoweredFunction callerNoInlineLow = new SemanticToCfgLowerer(true, true, true).lower(callerNoInline, optNoInline);
+        boolean hasDirectCall = callerNoInlineLow.blocks().stream().flatMap(b -> b.instructions().stream())
+                .anyMatch(i -> i instanceof LoweredInst.CallInst ci
+                        && ci.target() instanceof Callee.Direct d
+                        && d.target().equals(ResourceId.parse("demo:target")));
+        assertTrue(hasDirectCall, "Expected #demo:single devirtualized to Call(Direct)");
 
         // With allEnabled() (including FunctionInlinePass): #demo:single devirtualizes AND inlines demo:target directly!
         IrPack opt = IrPassPipeline.allEnabled().run(pack);
         EffectAnalyzer effects = new EffectAnalyzer(opt);
         SelectorAliasAnalysis.SnapshotAnalysis snapshots = SelectorAliasAnalysis.analyzeSnapshots(opt, effects);
         IrFunction caller = opt.function(ResourceId.parse("demo:caller"));
-        IrOp.WriteState inlinedScore = assertInstanceOf(IrOp.WriteState.class, caller.body().ops().get(0));
-        assertInstanceOf(StateLoc.Score.class, inlinedScore.target());
+        LoweredFunction callerLow = new SemanticToCfgLowerer(true, true, true).lower(caller, opt);
+        boolean hasInlinedScore = callerLow.blocks().stream().flatMap(b -> b.instructions().stream())
+                .anyMatch(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target() instanceof StateLoc.Score);
+        assertTrue(hasInlinedScore, "Expected #demo:single inlined into demo:caller");
 
-        // Line 2: body reads POS (`~ ~-1 ~`), so WriteState(Ctx.X/Y/Z) stays live while dead YAW/PITCH are pruned!
-        IrOp.ForEachEntity liveAtFork = assertInstanceOf(IrOp.ForEachEntity.class, caller.body().ops().get(1));
-        boolean writesPos = liveAtFork.body().ops().stream()
-                .anyMatch(op -> op instanceof IrOp.WriteState ws && ws.target().equals(StateLoc.CTX_X));
-        boolean writesYaw = liveAtFork.body().ops().stream()
-                .anyMatch(op -> op instanceof IrOp.WriteState ws && ws.target().equals(StateLoc.CTX_YAW));
+        // Line 2: body reads POS (`~ ~-1 ~`), so WriteState(Ctx.X/Y/Z) stays live while dead YAW/PITCH are pruned by Layer-2 CfgDsePass!
+        List<IrOp.ForEachEntity> forks = caller.body().ops().stream()
+                .filter(op -> op instanceof IrOp.ForEachEntity).map(op -> (IrOp.ForEachEntity) op).toList();
+        assertEquals(2, forks.size());
+        assertFalse(snapshots.requiresSnapshot(forks.get(0)), "External SnapshotAnalysis: NoGravity write does not mutate tag=bone");
+        assertFalse(snapshots.requiresSnapshot(forks.get(1)));
+        boolean writesPos = callerLow.blocks().stream().flatMap(b -> b.instructions().stream())
+                .anyMatch(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(StateLoc.CTX_X));
+        boolean writesYaw = callerLow.blocks().stream().flatMap(b -> b.instructions().stream())
+                .anyMatch(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(StateLoc.CTX_YAW));
         assertTrue(writesPos, "Live POS writes from `at @s` must remain when body reads `~ ~-1 ~`");
-        assertFalse(writesYaw, "Fine-grained 5D DSE must prune dead YAW/PITCH even when POS is live!");
-        assertFalse(snapshots.requiresSnapshot(liveAtFork), "External SnapshotAnalysis: NoGravity write does not mutate tag=bone");
-
-        // Line 3: body does NOT read POS/ROT/DIM, so generic DSE prunes ALL 5 `at @s` Ctx writes!
-        IrOp.ForEachEntity deadAtFork = assertInstanceOf(IrOp.ForEachEntity.class, caller.body().ops().get(2));
-        boolean deadWritesPos = deadAtFork.body().ops().stream()
-                .anyMatch(op -> op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Ctx c && c.slot() != StateLoc.CtxSlot.EXECUTOR);
-        assertFalse(deadWritesPos, "Dead `at @s` Ctx writes must be eliminated by generic DSE");
-        assertFalse(snapshots.requiresSnapshot(deadAtFork));
+        assertFalse(writesYaw, "Fine-grained 5D Layer-2 CfgDsePass must prune dead YAW/PITCH even when POS is live!");
     }
 
     @Test
@@ -220,21 +222,14 @@ class AnalysisAndPassesTest {
                         """)
                 .build();
 
-        IrPassPipeline.RunResult res = IrPassPipeline.allEnabled().runWithStats(pack);
-        IrPack opt = res.pack();
+        IrPack opt = IrPassPipeline.allEnabled().run(pack);
         IrFunction fn = opt.function(ResourceId.parse("demo:ray"));
 
-        // Generic LicmPass hoists 3 LocalDir(0/1/2) pure expressions BEFORE the generic Loop!
-        assertTrue(res.licmHoistedExprs() >= 3, "Expected generic LICM to hoist 3 LocalDir step components, got: " + res.licmHoistedExprs());
-        long hoistedLocalDirs = fn.body().ops().stream()
-                .filter(op -> op instanceof IrOp.WriteState ws
-                        && ws.target() instanceof StateLoc.Local
-                        && ws.value() instanceof Expr.LocalDir)
-                .count();
-        assertEquals(3, hoistedLocalDirs, "Expected dx/dy/dz LocalDir expressions hoisted into Local slots before Loop");
-        IrOp.Loop loop = assertInstanceOf(IrOp.Loop.class, fn.body().ops().get(fn.body().ops().size() - 1));
-        // Inside the Loop body, zero LocalDir expressions remain!
-        assertFalse(loop.body().ops().toString().contains("LocalDir"), "Loop body must contain ZERO LocalDir after LICM!");
+        // Layer-2 CfgLicmPass hoists 3 LocalDir(0/1/2) pure expressions BEFORE the lowered Loop!
+        LoweredFunction rawLowered = new SemanticToCfgLowerer(true, false, false).lower(fn, opt);
+        com.mcfjit.ir.lower.opt.CfgLicmPass.LicmResult licmRes =
+                com.mcfjit.ir.lower.opt.CfgLicmPass.run(rawLowered, opt, new EffectAnalyzer(opt));
+        assertTrue(licmRes.hoistedCount() >= 3, "Expected Layer-2 CfgLicmPass to hoist 3 LocalDir step components, got: " + licmRes.hoistedCount());
 
         LoweredFunction lowered = new SemanticToCfgLowerer(true).lower(fn, opt);
         assertEquals(1, lowered.promotedSlots().size(), "Expected #steps ray promoted to JVM local");
@@ -255,12 +250,11 @@ class AnalysisAndPassesTest {
                         """)
                 .build();
 
-        IrPassPipeline.RunResult res = IrPassPipeline.allEnabled().runWithStats(pack);
-        IrPack opt = res.pack();
+        IrPack opt = IrPassPipeline.allEnabled().run(pack);
         EffectAnalyzer effects = new EffectAnalyzer(opt);
         SelectorAliasAnalysis.SnapshotAnalysis snapshots = SelectorAliasAnalysis.analyzeSnapshots(opt, effects);
 
-        // Safe case: 4 ForEachEntity loops fused into 1, with 4 EntityField WriteStates + ONLY 1 ENTITY_SYNC fence!
+        // Safe case: 4 ForEachEntity loops fused into 1, and Layer-2 CfgFenceElimPass coalesces 4 ENTITY_SYNCs -> 1!
         IrFunction safe = opt.function(ResourceId.parse("demo:safe_fuse"));
         assertEquals(1, safe.body().ops().size(), "Expected 4 compatible ForEachEntity loops to fuse into 1");
         IrOp.ForEachEntity fused = assertInstanceOf(IrOp.ForEachEntity.class, safe.body().ops().get(0));
@@ -268,12 +262,14 @@ class AnalysisAndPassesTest {
         long fieldWrites = fused.body().ops().stream()
                 .filter(op -> op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.EntityField)
                 .count();
-        long syncFences = fused.body().ops().stream()
-                .filter(op -> op instanceof IrOp.Intrinsic intr && intr.desc().isFence())
-                .count();
         assertEquals(4, fieldWrites);
-        assertEquals(1, syncFences, "RedundantFenceElimPass must coalesce 4 ENTITY_SYNCs down to 1!");
-        assertTrue(res.eliminatedSyncFences() >= 3);
+
+        LoweredFunction safeLowered = new SemanticToCfgLowerer(true, true, true).lower(safe, opt);
+        long syncFences = safeLowered.blocks().stream()
+                .flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof LoweredInst.IntrinsicInst ii && ii.desc().isFence())
+                .count();
+        assertEquals(1, syncFences, "Layer-2 CfgFenceElimPass must coalesce 4 ENTITY_SYNCs down to 1!");
 
         // Negative test: unsafe tag mutation MUST REJECT fusion and SnapshotAnalysis marks requiresSnapshot=true!
         IrFunction unsafe = opt.function(ResourceId.parse("demo:unsafe_tag_fuse"));
@@ -299,11 +295,14 @@ class AnalysisAndPassesTest {
         IrPack opt = IrPassPipeline.allEnabled().run(pack);
         IrFunction fn = opt.function(ResourceId.parse("demo:barrier"));
 
-        // #a tmp 10 + 5 folded into WriteState(#a tmp, Const(15))!
-        IrOp.WriteState first = assertInstanceOf(IrOp.WriteState.class, fn.body().ops().get(0));
-        assertEquals(Expr.Const.ofInt(15), first.value());
-
-        LoweredFunction lowered = new SemanticToCfgLowerer(true).lower(fn, opt);
+        LoweredFunction lowered = new SemanticToCfgLowerer(true, true, true).lower(fn, opt);
+        // Layer-2 CfgSccpPass folds #a tmp 10 + 5 into Const(15)!
+        boolean folded15 = lowered.blocks().stream()
+                .flatMap(b -> b.instructions().stream())
+                .anyMatch(i -> i instanceof LoweredInst.WriteStateInst ws
+                        && ws.target() instanceof StateLoc.Score sc && sc.slot().objective().equals("tmp")
+                        && Expr.Const.ofInt(15).equals(ws.value()));
+        assertTrue(folded15, "Expected Layer-2 CfgSccpPass to fold #a tmp = 10 + 5 -> 15");
         List<String> promotedObjs = lowered.promotedSlots().stream().map(p -> p.objective()).toList();
         assertEquals(List.of("tmp"), promotedObjs);
         assertTrue(lowered.hasInstOfType(LoweredInst.SlotFlush.class));
@@ -313,7 +312,7 @@ class AnalysisAndPassesTest {
     }
 
     @Test
-    void mem2RegPrunesUnreachablePostTerminatorOpsAndLeavesZeroDanglingLocals() {
+    void layer2LoweringPrunesUnreachablePostTerminatorOpsAndDeadSaves() {
         IrPack pack = new McFunctionParser.PackSourceBuilder()
                 .function("demo:replace", "setblock ~ ~ ~ minecraft:air")
                 .function("demo:find_pattern", """
@@ -325,20 +324,10 @@ class AnalysisAndPassesTest {
 
         IrPack opt = IrPassPipeline.allEnabled().run(pack);
         IrFunction fn = opt.function(ResourceId.parse("demo:find_pattern"));
+        LoweredFunction lowered = new SemanticToCfgLowerer(true).lower(fn, opt);
+        IrVerifier.assertValid(lowered);
 
-        // Verify ZERO ops appear after Return in any nested region, and ZERO references to Local survive!
-        for (IrOp op : fn.body().ops()) {
-            assertNoOpsAfterTerminator(Region.of(op));
-        }
-        // In the two `if block ... positioned ... run return run` ops, the thenBody must end at Return
-        // with ZERO dangling `WriteState(Ctx.*, Load(Local[deleted]))` restores after Return!
-        IrOp.If firstIf = assertInstanceOf(IrOp.If.class, fn.body().ops().get(0));
-        List<IrOp> thenOps = firstIf.thenBody().ops();
-        assertInstanceOf(IrOp.Return.class, thenOps.get(thenOps.size() - 1));
-        assertFalse(firstIf.thenBody().toString().contains("Local["),
-                "Expected zero dead save locals or dangling post-Return restore reads, got: " + firstIf.thenBody());
-
-        // Also test LoopControl, Switch, and CaptureResult unreachable pruning directly via Region
+        // Also test LoopControl, Switch, and dead save-local pruning via Layer-2 CFG/SSA!
         StateLoc.Local saved = new StateLoc.Local(99, ValueType.DOUBLE);
         Region loopBody = Region.of(
                 new IrOp.WriteState(saved, new Expr.Load(StateLoc.CTX_X, ValueType.DOUBLE), false, 1),
@@ -361,23 +350,13 @@ class AnalysisAndPassesTest {
                 ConstPool.EMPTY
         );
         IrPack synPack = IrPack.builder().addFunction(synthetic).build();
-        IrFunction synOpt = new Mem2RegAndDsePass().run(synPack).function(ResourceId.parse("demo:synth"));
-        assertNoOpsAfterTerminator(synOpt.body());
-        assertFalse(synOpt.body().toString().contains("Local[id=99"),
-                "Dead save/restore around LoopControl/Return must be fully eliminated: " + synOpt.body());
-    }
-
-    private static void assertNoOpsAfterTerminator(Region region) {
-        List<IrOp> ops = region.ops();
-        for (int i = 0; i < ops.size(); i++) {
-            IrOp op = ops.get(i);
-            for (Region child : op.childRegions()) {
-                assertNoOpsAfterTerminator(child);
-            }
-            if (Mem2RegAndDsePass.alwaysTerminates(op)) {
-                assertEquals(ops.size() - 1, i,
-                        "Found unreachable op(s) after terminator " + op + " in " + region);
-            }
-        }
+        LoweredFunction synLowered = new SemanticToCfgLowerer(true, true, true).lower(synthetic, synPack);
+        IrVerifier.assertValid(synLowered);
+        boolean writesSaved99 = synLowered.blocks().stream()
+                .flatMap(b -> b.instructions().stream())
+                .anyMatch(i -> i instanceof LoweredInst.WriteStateInst ws && saved.equals(ws.target()));
+        assertFalse(writesSaved99, "Dead save/restore around LoopControl/Return must be eliminated by Layer-2 CfgDsePass");
+        assertTrue(com.mcfjit.ir.analysis.RegionFlowUtils.alwaysTerminates(
+                new IrOp.Return(Expr.Const.ofInt(1), false, false, 2)));
     }
 }

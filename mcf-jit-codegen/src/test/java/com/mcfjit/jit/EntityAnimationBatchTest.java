@@ -66,23 +66,26 @@ class EntityAnimationBatchTest {
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
 
-        // Confirm IR fused 4 ForEachEntity -> 1 ForEachEntity (snapshot=false via SnapshotAnalysis) + 4 writes + 1 ENTITY_SYNC,
-        // AND dead `at @s` Ctx writes were pruned by generic Mem2RegAndDsePass!
+        // Confirm IR fused 4 ForEachEntity -> 1 ForEachEntity (snapshot=false via SnapshotAnalysis) + 4 writes,
+        // AND Layer-2 CfgFenceElimPass + CfgDsePass coalesced 4 ENTITY_SYNCs -> 1 and pruned dead `at @s` Ctx writes!
         IrFunction optFn = jit.currentPack().function(fnId);
         assertEquals(1, optFn.body().ops().size());
         IrOp.ForEachEntity fork = assertInstanceOf(IrOp.ForEachEntity.class, optFn.body().ops().get(0));
         assertFalse(jit.snapshotAnalysis().requiresSnapshot(fork));
-        boolean hasDeadPos = fork.body().ops().stream()
-                .anyMatch(op -> op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Ctx c && c.slot() != StateLoc.CtxSlot.EXECUTOR);
-        assertFalse(hasDeadPos, "5D liveness + generic DSE must prune dead `at @s` when writes don't read POS/ROT/DIM");
-        long fieldWrites = fork.body().ops().stream()
-                .filter(op -> op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.EntityField)
+        com.mcfjit.ir.lower.LoweredFunction lowered = jit.compiledArtifact(fnId).lowered();
+        boolean hasDeadPos = lowered.blocks().stream().flatMap(b -> b.instructions().stream())
+                .anyMatch(i -> i instanceof com.mcfjit.ir.lower.LoweredInst.WriteStateInst ws
+                        && ws.target() instanceof StateLoc.Ctx c && c.slot() != StateLoc.CtxSlot.EXECUTOR);
+        assertFalse(hasDeadPos, "5D liveness + Layer-2 CfgDsePass must prune dead `at @s` when writes don't read POS/ROT/DIM");
+        long fieldWrites = lowered.blocks().stream().flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof com.mcfjit.ir.lower.LoweredInst.WriteStateInst ws
+                        && ws.target() instanceof StateLoc.EntityField)
                 .count();
-        long syncs = fork.body().ops().stream()
-                .filter(op -> op instanceof IrOp.Intrinsic intr && intr.desc().isFence())
+        long syncs = lowered.blocks().stream().flatMap(b -> b.instructions().stream())
+                .filter(i -> i instanceof com.mcfjit.ir.lower.LoweredInst.IntrinsicInst intr && intr.desc().isFence())
                 .count();
         assertEquals(4, fieldWrites);
-        assertEquals(1, syncs, "RedundantFenceElimPass must reduce 4 ENTITY_SYNCs to 1!");
+        assertEquals(1, syncs, "Layer-2 CfgFenceElimPass must reduce 4 ENTITY_SYNCs to 1!");
 
         jitWorld.resetPerfCounters();
         JitExecState state = new JitExecState();

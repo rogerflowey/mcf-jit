@@ -3,7 +3,6 @@ package com.mcfjit.runtime;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.BiFunction;
 
 /**
  * Pure-Java, zero-Minecraft-dependency O(1) direct-mapped score &amp; objective slot table
@@ -28,11 +27,11 @@ import java.util.function.BiFunction;
  */
 public final class ScoreSlotTable<SB, H, O, S> {
 
-    public static final int CAPACITY = 4096;
+    public static final int CAPACITY = 512;
     private static final int MASK = CAPACITY - 1;
     private static final int MAX_PROBE = 4;
 
-    public static final int OBJECTIVE_CAPACITY = 2048;
+    public static final int OBJECTIVE_CAPACITY = 256;
     private static final int OBJ_MASK = OBJECTIVE_CAPACITY - 1;
     private static final int OBJ_MAX_PROBE = 4;
     public static final int GEN_BUMPS_BEFORE_SCRUB = 512;
@@ -147,22 +146,6 @@ public final class ScoreSlotTable<SB, H, O, S> {
         this.epoch = 0L;
     }
 
-    /** Looks up a generation-valid cached objective without invoking any loader. */
-    @SuppressWarnings("unchecked")
-    public O getCachedObjective(String objName) {
-        int base = mix(objName.hashCode());
-        long curGen = this.lastGen;
-        for (int p = 0; p < OBJ_MAX_PROBE; p++) {
-            int idx = (base + p) & OBJ_MASK;
-            if (objSlotGen[idx] != curGen) continue;
-            String k = objCacheNames[idx];
-            if (k != null && (k == objName || k.equals(objName))) {
-                return (objCacheFlags[idx] & OBJ_FLAG_ABSENT) != 0 ? null : (O) objCacheVals[idx];
-            }
-        }
-        return null;
-    }
-
     /** Caches a non-null objective at the current generation, preserving valid metadata if identical. */
     public void putObjective(String objName, O obj) {
         if (obj != null) {
@@ -223,10 +206,6 @@ public final class ScoreSlotTable<SB, H, O, S> {
         this.lastObjIdx = target;
     }
 
-    private int findObjectiveInsertSlot(String objName) {
-        return findObjectiveInsertSlot(objName, objName.hashCode());
-    }
-
     private int findObjectiveInsertSlot(String objName, int rawHash) {
         int base = mix(rawHash);
         long curGen = this.lastGen;
@@ -243,15 +222,6 @@ public final class ScoreSlotTable<SB, H, O, S> {
             }
         }
         return firstEmpty >= 0 ? firstEmpty : (base & OBJ_MASK);
-    }
-
-    /**
-     * Looks up a generation-valid cached objective WITH valid {@code tracked}/{@code readOnly}
-     * metadata, returning its slot index or {@code -1} on miss (or absent).
-     */
-    public int findObjectiveMetaSlot(String objName) {
-        int r = findObjectiveSlotOrAbsent(objName);
-        return r >= 0 ? r : -1;
     }
 
     /**
@@ -302,38 +272,6 @@ public final class ScoreSlotTable<SB, H, O, S> {
 
     public boolean isObjectiveReadOnlyAt(int objIdx) {
         return (objCacheFlags[objIdx] & OBJ_FLAG_READ_ONLY) != 0;
-    }
-
-    /**
-     * 4-way linear-probed O(1) objective lookup using a non-capturing {@code loader}
-     * (e.g. {@code ServerScoreboard::getObjective}) on cache miss.
-     */
-    @SuppressWarnings("unchecked")
-    public O getObjectiveFast(SB sb, String objName, BiFunction<SB, String, O> loader) {
-        int base = mix(objName.hashCode());
-        long curGen = this.lastGen;
-        for (int p = 0; p < OBJ_MAX_PROBE; p++) {
-            int idx = (base + p) & OBJ_MASK;
-            if (objSlotGen[idx] != curGen) continue;
-            String k = objCacheNames[idx];
-            if (k != null && (k == objName || k.equals(objName))) {
-                if ((objCacheFlags[idx] & OBJ_FLAG_ABSENT) != 0) {
-                    return null;
-                }
-                Object cached = objCacheVals[idx];
-                if (cached != null) {
-                    return (O) cached;
-                }
-                break;
-            }
-        }
-        O obj = loader.apply(sb, objName);
-        if (obj != null) {
-            putObjective(objName, obj);
-        } else {
-            putAbsentObjective(objName);
-        }
-        return obj;
     }
 
     /**

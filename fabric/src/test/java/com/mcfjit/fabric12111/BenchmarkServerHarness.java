@@ -358,16 +358,13 @@ final class BenchmarkServerHarness {
             case "vanilla" -> {
                 mgr.setEnabled(false);
                 turboCfg.setAllEnabled(false);
-                TurboConfig.syncFieldsFromActive();
             }
             case "turbo" -> {
                 mgr.setEnabled(false);
                 turboCfg.setAllEnabled(true);
-                TurboConfig.syncFieldsFromActive();
             }
             case "jit" -> {
                 turboCfg.setAllEnabled(true);
-                TurboConfig.syncFieldsFromActive();
                 mgr.setEnabled(true);
             }
             default -> throw new IllegalArgumentException("Unknown mode: " + mode);

@@ -14,8 +14,7 @@ import com.mcfjit.ir.lower.opt.CfgGraph;
 import com.mcfjit.ir.lower.opt.CfgLicmPass;
 import com.mcfjit.ir.lower.opt.DominatorTree;
 import com.mcfjit.ir.model.*;
-import com.mcfjit.ir.pass.LicmPass;
-import com.mcfjit.ir.pass.Mem2RegAndDsePass;
+import com.mcfjit.ir.lower.PromotedSlotAnalyzer;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -129,22 +128,9 @@ class Wave2AFundamentalFix3IrTest {
         Set<String> assumed = IrTraversal.collectAssumedDummyObjectives(authPack, fn.id());
         assertEquals(Set.of("real_dummy"), assumed);
 
-        // Layer-1 Mem2RegAndDsePass MUST NOT eliminate overwritten writes to hp or removed_obj,
-        // and MUST NOT promote them; it MAY eliminate/promote real_dummy!
-        List<ScoreSlot> promotable = Mem2RegAndDsePass.analyzePromotableSlots(fn, authPack);
+        // PromotedSlotAnalyzer MUST NOT promote hp or removed_obj; it MAY promote real_dummy!
+        List<ScoreSlot> promotable = PromotedSlotAnalyzer.analyzePromotableSlots(fn, authPack);
         assertEquals(List.of(bakedDummy), promotable);
-
-        IrPack afterL1 = new Mem2RegAndDsePass().run(authPack);
-        IrFunction l1Fn = afterL1.function(fn.id());
-        long hpWritesL1 = l1Fn.body().ops().stream()
-                .filter(op -> op instanceof IrOp.WriteState ws && ws.target().equals(critLoc)).count();
-        long missingWritesL1 = l1Fn.body().ops().stream()
-                .filter(op -> op instanceof IrOp.WriteState ws && ws.target().equals(missingLoc)).count();
-        long dummyWritesL1 = l1Fn.body().ops().stream()
-                .filter(op -> op instanceof IrOp.WriteState ws && ws.target().equals(dummyLoc)).count();
-        assertEquals(3, hpWritesL1, "Criterion objective hp must NOT be DSE'd in Layer-1");
-        assertEquals(3, missingWritesL1, "Missing objective in authoritative snapshot must NOT be DSE'd in Layer-1");
-        assertEquals(1, dummyWritesL1, "Confirmed dummy objective may be DSE'd under strictQuota=false");
 
         // Layer-2 CfgDsePass MUST preserve all writes to hp and removed_obj, while eliminating dead real_dummy!
         LoweredFunction lowered = new SemanticToCfgLowerer(true, true, false, false).lower(fn, authPack);
@@ -177,8 +163,6 @@ class Wave2AFundamentalFix3IrTest {
                 .criterionObjective("hp")
                 .addFunction(loopFn)
                 .build();
-        assertEquals(0, new LicmPass().runWithStats(loopPack, new com.mcfjit.ir.analysis.AnalysisManager()).hoistedExprs(),
-                "Layer-1 LicmPass must NOT hoist baked-true criterion objective");
         LoweredFunction loopLow = new SemanticToCfgLowerer(false, true, false, false).lower(loopFn, loopPack);
         assertEquals(0, CfgLicmPass.run(loopLow, loopPack, new EffectAnalyzer(loopPack)).hoistedCount(),
                 "Layer-2 CfgLicmPass must NOT hoist baked-true criterion objective");

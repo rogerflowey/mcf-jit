@@ -235,12 +235,6 @@ class EntityIndexTest {
         idx.onEntityRemoved(pig);
         assertEquals(0, idx.countEntitiesExcludingTypes(et -> et == EntityType.MARKER, e -> true, 10));
         idx.onEntityAdded(pig);
-
-        // type=#tag lookup via smallestCandidateBucket(null, positiveTypeTags, requiredTags)
-        var arrowTag = net.minecraft.tags.EntityTypeTags.ARROWS;
-        Collection<Entity> emptyTypeTagBucket = idx.smallestCandidateBucket(null, List.of(arrowTag), Set.of("common"));
-        assertNotNull(emptyTypeTagBucket);
-        assertTrue(emptyTypeTagBucket.isEmpty(), "Empty type=#tag group must short-circuit in O(1)");
     }
 
     @Test
@@ -421,34 +415,26 @@ class EntityIndexTest {
     }
 
     @Test
-    @SuppressWarnings("deprecation")
-    void testServerContextIsolationAndLegacyCompatFieldSync() {
+    void testServerContextIsolation() {
         TurboServerContext ctxA = new TurboServerContext();
         TurboServerContext ctxB = new TurboServerContext();
         try {
             TurboServerContext.bindActive(ctxA);
             TurboConfig.setNbtFilterEnabled(false);
             assertFalse(TurboConfig.isNbtFilterEnabled());
-            assertFalse(TurboConfig.nbtFilterEnabled);
 
             // World switch to ctxB MUST NOT leak ctxA's disabled flag!
             TurboServerContext.bindActive(ctxB);
             assertTrue(TurboConfig.isNbtFilterEnabled(), "New server context must start with default enabled flags");
-            TurboConfig.syncFieldsFromActive();
-            assertTrue(TurboConfig.nbtFilterEnabled);
 
-            // Mutations via TurboConfig setters keep deprecated compat fields in sync without hot-path polling
             TurboConfig.setNbtFilterEnabled(false);
             assertFalse(TurboConfig.isNbtFilterEnabled());
-            assertFalse(TurboConfig.nbtFilterEnabled);
             TurboConfig.setNbtFilterEnabled(true);
             assertTrue(TurboConfig.isNbtFilterEnabled());
-            assertTrue(TurboConfig.nbtFilterEnabled);
         } finally {
             ctxA.close();
             ctxB.close();
             TurboServerContext.resetActiveForTests();
-            TurboConfig.syncFieldsFromActive();
         }
     }
 
@@ -671,7 +657,6 @@ class EntityIndexTest {
                     "ORDER_NEAREST with aabb must break equal-distance ties in exact Vanilla onTrackingStart order");
         } finally {
             TurboServerContext.resetActiveForTests();
-            TurboConfig.syncFieldsFromActive();
         }
     }
 
@@ -816,33 +801,33 @@ class EntityIndexTest {
             }
         }
 
-        assertEquals(45, idx.typeBucketSize(EntityType.MARKER));
-        assertEquals(45, idx.tagBucketSize("big_tag"));
-        assertEquals(8, idx.tagBucketSize("small_tag"));
-        assertEquals(0, idx.tagBucketSize("missing_tag"));
+        assertEquals(45, idx.entitiesByType(EntityType.MARKER).size());
+        assertEquals(45, idx.smallestTagBucket("big_tag", null, false).size());
+        assertEquals(8, idx.smallestTagBucket("small_tag", null, false).size());
+        assertEquals(0, idx.smallestTagBucket("missing_tag", null, false).size());
 
         Entity[] typeArr = idx.rawTypeBucketArray(EntityType.MARKER);
         assertNotNull(typeArr);
         assertEquals(all, List.of(typeArr));
 
         // Unordered array skips sorting; ordered array returns exact ascending trackingOrder
-        Entity[] unorderedBig = idx.tagBucketArray("big_tag", false);
+        Entity[] unorderedBig = idx.smallestTagBucketArray(Set.of("big_tag"), false);
         assertNotNull(unorderedBig);
         assertSame(all.get(44), unorderedBig[0], "Unordered array must skip tracking-order sort");
 
-        Entity[] orderedSmall = idx.tagBucketArray("small_tag", true);
+        Entity[] orderedSmall = idx.smallestTagBucketArray(Set.of("small_tag"), true);
         assertNotNull(orderedSmall);
         assertEquals(all.subList(0, 8), List.of(orderedSmall), "Insertion-sort path (<=32) must match trackingOrder");
 
-        Entity[] orderedBig = idx.tagBucketArray("big_tag", true);
+        Entity[] orderedBig = idx.smallestTagBucketArray(Set.of("big_tag"), true);
         assertNotNull(orderedBig);
         assertEquals(all, List.of(orderedBig), "Merge-sort path (>32) must match trackingOrder");
 
         // Cache invalidates cleanly on entity removal and tag removal
         idx.onEntityRemoved(all.get(10));
-        assertEquals(44, idx.typeBucketSize(EntityType.MARKER));
-        assertEquals(44, idx.tagBucketSize("big_tag"));
-        Entity[] orderedAfterRemove = idx.tagBucketArray("big_tag", true);
+        assertEquals(44, idx.entitiesByType(EntityType.MARKER).size());
+        assertEquals(44, idx.entitiesByTag("big_tag").size());
+        Entity[] orderedAfterRemove = idx.smallestTagBucketArray(Set.of("big_tag"), true);
         assertNotNull(orderedAfterRemove);
         assertEquals(44, orderedAfterRemove.length);
         assertFalse(List.of(orderedAfterRemove).contains(all.get(10)));

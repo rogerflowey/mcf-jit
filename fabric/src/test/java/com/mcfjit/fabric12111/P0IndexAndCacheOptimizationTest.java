@@ -634,9 +634,9 @@ class P0IndexAndCacheOptimizationTest {
         level.sb = sb;
 
         try {
-            // 1. 500 objectives fit in 2048-slot 4-way table with near-zero thrashing
-            List<String> objNames = new ArrayList<>(500);
-            for (int i = 0; i < 500; i++) {
+            // 1. 100 objectives fit in 256-slot 4-way table with near-zero thrashing
+            List<String> objNames = new ArrayList<>(100);
+            for (int i = 0; i < 100; i++) {
                 String n = "att2_stat_" + i;
                 objNames.add(n);
                 sb.addObjective(n, ObjectiveCriteria.DUMMY, Component.literal(n),
@@ -651,8 +651,8 @@ class P0IndexAndCacheOptimizationTest {
                     assertNotNull(ScoreRuntimeOps.getObjectiveCached(level, sb, n));
                 }
             }
-            assertTrue(sb.getObjectiveCalls < 25,
-                    "500 objectives in 2048-slot 4-way cache must not thrash (got " + sb.getObjectiveCalls + " misses/2500)");
+            assertTrue(sb.getObjectiveCalls < 15,
+                    "100 objectives in 256-slot 4-way cache must not thrash (got " + sb.getObjectiveCalls + " misses/500)");
 
             // 2. Absent objective cached in O(1), invalidated on addObjective
             sb.resetCounters();

@@ -3564,7 +3564,7 @@ public final class CommandDispatchRuntimeOps {
         if (parseSrc == null) return null;
         Object permKey = Mc26ArgUnpacker.DEFAULT.permissionCacheKey(parseSrc);
         ServerRuntimeCaches caches = ServerRuntimeCaches.forServer(server);
-        var map = useMacroCache ? caches.macroCommands : caches.opaqueCommands;
+        var map = caches.opaqueCommands;
         CachedCommandEntry head = map.get(cmd);
         int depth = 0;
         for (CachedCommandEntry cur = head; cur != null; cur = cur.nextPerm) {

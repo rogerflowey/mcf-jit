@@ -150,23 +150,31 @@ class Wave2AFabricFix3Test {
         ResourceId fnId = ResourceId.parse("w2a:lead_e_fn");
         var mcId = McIds.toMcId(fnId);
 
-        // Register a function whose fallback lines write to objective `foo`
-        FunctionSourceCapture.record(mcId, List.of(
+        // Register a real Vanilla PlainTextFunction whose lines write to objective `foo`
+        List<String> fnLines = List.of(
                 "scoreboard players set #a foo 1",
                 "scoreboard players set #a foo 2"
-        ));
+        );
+        FunctionSourceCapture.record(mcId, fnLines);
+        CommandDispatcher<CommandSourceStack> fnDisp = new CommandDispatcher<>();
+        //? if >=1.20.5 {
+        var buildCtx = Commands.createValidationContext(
+                net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(net.minecraft.core.registries.BuiltInRegistries.REGISTRY));
+        net.minecraft.server.commands.ScoreboardCommand.register(fnDisp, buildCtx);
+        //? } else {
+        //net.minecraft.server.commands.ScoreboardCommand.register(fnDisp);
+        //? }
+        CommandSourceStack gls = new CommandSourceStack(
+                CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, null,
+                //? if >=1.21.11 {
+                LevelBasedPermissionSet.GAMEMASTER,
+                //? } else {
+                //2,
+                //? }
+                "test", Component.literal("test"), srv, null);
+        CommandFunction<CommandSourceStack> realFn = CommandFunction.fromLines(mcId, fnDisp, gls, fnLines);
         ServerFunctionLibrary lib = alloc(ServerFunctionLibrary.class);
-        CommandFunction<CommandSourceStack> stubFn = new CommandFunction<>() {
-            @Override public net.minecraft.resources.Identifier id() { return mcId; }
-            //? if >=1.20.5 {
-            @Override public InstantiatedFunction<CommandSourceStack> instantiate(
-                    CompoundTag args, CommandDispatcher<CommandSourceStack> d) { return null; }
-            //? } else {
-            //@Override public InstantiatedFunction<CommandSourceStack> instantiate(
-            //        CompoundTag args, CommandDispatcher<CommandSourceStack> d, CommandSourceStack s) { return null; }
-            //? }
-        };
-        setField(lib, ServerFunctionLibrary.class, "functions", Map.of(mcId, stubFn));
+        setField(lib, ServerFunctionLibrary.class, "functions", Map.of(mcId, realFn));
         setField(lib, ServerFunctionLibrary.class, "tags", Map.of());
         mgr.onReload(lib);
 

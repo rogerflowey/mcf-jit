@@ -256,7 +256,6 @@ public final class AdvancementBenchmarkRunner {
             cfg.setEnabled(prevEnabled);
             cfg.setAdvancementIndexEnabled(prevAdvEnabled);
             if (ctx.isActive()) {
-                TurboConfig.syncFieldsFromActive();
             }
         }
         return report.toString();

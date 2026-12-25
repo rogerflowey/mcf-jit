@@ -889,13 +889,6 @@ public final class VanillaReferenceInterpreter {
                 double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
                 yield world != null && world.isLoaded(bx, by, bz);
             }
-            case "query.level_chunk_loaded" -> {
-                MockWorld lvl = (MockWorld) evalExpr(args.get(0), world, ctx, macroArgs);
-                double bx = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
-                double by = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
-                double bz = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
-                yield lvl != null && lvl.isLoaded(bx, by, bz);
-            }
             case "query.pos_loaded" -> {
                 double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
                 double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));

@@ -1,13 +1,11 @@
 package com.mcfjit.turbo.api;
 
-import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Collection;
 import java.util.Collections;
-import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
 
@@ -48,20 +46,6 @@ public interface EntityIndexAccess {
             @Nullable EntityType<?> positiveType,
             @Nullable Set<String> requiredTags,
             boolean requireTrackingOrder
-    ) {
-        return smallestCandidateBucket(positiveType, requiredTags);
-    }
-
-    /**
-     * Extended candidate lookup supporting positive {@code type=#tag} entity type tags alongside
-     * optional {@code positiveType} and {@code requiredTags}. Returns an empty collection when
-     * any positive constraint has zero live entities, or {@code null} if inactive/unconstrained.
-     */
-    @Nullable
-    default Collection<Entity> smallestCandidateBucket(
-            @Nullable EntityType<?> positiveType,
-            @Nullable List<TagKey<EntityType<?>>> positiveTypeTags,
-            @Nullable Set<String> requiredTags
     ) {
         return smallestCandidateBucket(positiveType, requiredTags);
     }
@@ -209,20 +193,6 @@ public interface EntityIndexAccess {
      * Returns the number of distinct non-empty entity tags currently indexed.
      */
     int indexedTagCount();
-
-    /**
-     * Returns a cached contiguous {@link Entity} array snapshot of the smallest live candidate bucket
-     * for {@code positiveType} / {@code requiredTags}, {@code EMPTY} if any positive constraint is empty,
-     * or {@code null} if inactive or unsupported. Callers MUST NOT mutate the returned array.
-     */
-    @Nullable
-    default Entity[] smallestCandidateBucketArray(
-            @Nullable EntityType<?> positiveType,
-            @Nullable Set<String> requiredTags,
-            boolean requireTrackingOrder
-    ) {
-        return null;
-    }
 
     /**
      * Returns a cached contiguous {@link Entity} array snapshot of the smallest live tag bucket

@@ -126,73 +126,6 @@ class TurboCommonTest {
         );
     }
 
-    @Test
-    void holderSetBucketLazyBindingDedupRemovalAndFallback() {
-        HolderSetBucket<String, String> bucket = HolderSetBucket.equalityKeyed();
-        AtomicBoolean boundFlag = new AtomicBoolean(false);
-
-        HolderSetBucket.KeySource<String> lazySource = new HolderSetBucket.KeySource<>() {
-            @Override
-            public boolean isBound() {
-                return boundFlag.get();
-            }
-
-            @Override
-            public boolean extractKeys(java.util.function.Consumer<String> sink) {
-                sink.accept("diamond");
-                sink.accept("diamond"); // duplicate key must be deduplicated
-                sink.accept("emerald");
-                return true;
-            }
-        };
-
-        assertEquals(HolderSetBucket.AddResult.PENDING, bucket.add("L_tag", lazySource));
-        assertEquals(1, bucket.pendingCount());
-        assertEquals(0, bucket.indexedCount());
-
-        // While pending, every key query receives pending listener
-        List<String> cands = new ArrayList<>();
-        bucket.collectInto("dirt", cands);
-        assertEquals(List.of("L_tag"), cands);
-
-        // Bind tag and resolve
-        boundFlag.set(true);
-        AtomicInteger boundNotified = new AtomicInteger();
-        bucket.tryResolvePending(l -> boundNotified.incrementAndGet(), l -> fail("unexpected fallback"));
-        assertEquals(1, boundNotified.get());
-        assertEquals(0, bucket.pendingCount());
-        assertEquals(1, bucket.indexedCount());
-
-        cands.clear();
-        bucket.collectInto("dirt", cands);
-        assertTrue(cands.isEmpty());
-
-        cands.clear();
-        bucket.collectInto("diamond", cands);
-        assertEquals(List.of("L_tag"), cands);
-
-        cands.clear();
-        bucket.collectInto("emerald", cands);
-        assertEquals(List.of("L_tag"), cands);
-
-        // Pending source that resolves to unindexable falls back cleanly
-        AtomicBoolean fallbackReady = new AtomicBoolean(false);
-        assertEquals(HolderSetBucket.AddResult.PENDING, bucket.add("L_bad", new HolderSetBucket.KeySource<>() {
-            @Override public boolean isBound() { return fallbackReady.get(); }
-            @Override public boolean extractKeys(java.util.function.Consumer<String> sink) { return false; }
-        }));
-        fallbackReady.set(true);
-        List<String> fallenBack = new ArrayList<>();
-        bucket.tryResolvePending(null, fallenBack::add);
-        assertEquals(List.of("L_bad"), fallenBack);
-        assertFalse(bucket.contains("L_bad"));
-
-        // Removal cleans up empty key buckets
-        assertTrue(bucket.remove("L_tag"));
-        assertTrue(bucket.isEmpty());
-        assertFalse(bucket.hasIndexedKeys());
-    }
-
     private static final class OwnerWithBucket {
         final Map<Object, Object> buckets = new IdentityHashMap<>();
     }
@@ -211,41 +144,59 @@ class TurboCommonTest {
             Bucket b = getBucket(owner);
             if (b == null) return List.of();
             List<String> out = new ArrayList<>();
-            b.keys.collectInto(key, out);
-            var wild = b.wildcardListenersOrNull();
-            if (wild != null) out.addAll(wild);
+            List<String> byKey = b.byKey.get(key);
+            if (byKey != null) out.addAll(byKey);
+            out.addAll(b.wildcards);
             return out;
         }
 
         static final class Bucket extends PlayerBucketBase<String> {
-            final HolderSetBucket<String, String> keys = HolderSetBucket.equalityKeyed();
+            final Map<String, List<String>> byKey = new java.util.HashMap<>();
+            final List<String> wildcards = new ArrayList<>();
+            int indexed;
 
             @Override
             public boolean add(String listener) {
                 if (listener.startsWith("wild:")) {
-                    return addWildcardListener(listener);
+                    if (wildcards.contains(listener)) return false;
+                    return wildcards.add(listener);
                 }
-                return keys.addDirectKey(listener, listener.split(":")[0]) == HolderSetBucket.AddResult.BOUND;
+                String k = listener.split(":")[0];
+                List<String> list = byKey.computeIfAbsent(k, ignored -> new ArrayList<>());
+                if (list.contains(listener)) return false;
+                list.add(listener);
+                indexed++;
+                return true;
             }
 
             @Override
             public boolean remove(String listener) {
-                return keys.remove(listener) || removeWildcardListener(listener);
+                if (wildcards.remove(listener)) return true;
+                String k = listener.split(":")[0];
+                List<String> list = byKey.get(k);
+                if (list != null && list.remove(listener)) {
+                    indexed--;
+                    if (list.isEmpty()) byKey.remove(k);
+                    return true;
+                }
+                return false;
             }
 
-            @Override public int totalCount() { return keys.totalCount() + wildcardCount(); }
-            @Override public int indexedCount() { return keys.indexedCount(); }
+            @Override public int totalCount() { return indexed + wildcards.size(); }
+            @Override public int indexedCount() { return indexed; }
+            @Override public int wildcardCount() { return wildcards.size(); }
 
             @Override
             public void clear() {
-                keys.clear();
-                super.clear();
+                byKey.clear();
+                wildcards.clear();
+                indexed = 0;
             }
         }
     }
 
     @Test
-    void abstractTriggerIndexSupportsOwnerScopedStorageTwoPhaseOrderAndGcEligibility() {
+    void abstractTriggerIndexSupportsOwnerScopedStorageAndGcEligibility() {
         AbstractTriggerIndex.PlayerBucketStore<OwnerWithBucket> ownerStore =
                 new AbstractTriggerIndex.PlayerBucketStore<>() {
                     @Override public Object get(OwnerWithBucket p, Object k) { return p.buckets.get(k); }
@@ -265,19 +216,7 @@ class TurboCommonTest {
         assertEquals(3, snap.totalListeners());
         assertEquals(2, snap.indexedListeners());
         assertEquals(1, snap.wildcardListeners());
-
-        // Phase-1 / Phase-2 deterministic execution
-        List<String> cands = idx.candidates(owner, "apple");
-        List<String> phase1Seen = new ArrayList<>();
-        List<String> phase2Executed = new ArrayList<>();
-        List<String> matched = AbstractTriggerIndex.collectMatches(cands, l -> {
-            phase1Seen.add(l);
-            return !l.endsWith(":2");
-        });
-        int ran = AbstractTriggerIndex.runMatches(matched, phase2Executed::add);
-        assertEquals(2, ran);
-        assertEquals(List.of("apple:1", "apple:2", "wild:all"), phase1Seen);
-        assertEquals(List.of("apple:1", "wild:all"), phase2Executed);
+        assertEquals(List.of("apple:1", "apple:2", "wild:all"), idx.candidates(owner, "apple"));
 
         // Verify GC eligibility when owner is dropped (index holds ONLY weak references!)
         WeakReference<OwnerWithBucket> weakOwner = new WeakReference<>(owner);
@@ -330,9 +269,9 @@ class TurboCommonTest {
             SimpleStringTriggerIndex.Bucket b = getBucket(owner);
             if (b == null) return List.of();
             List<String> out = new ArrayList<>();
-            b.keys.collectInto(key, out);
-            var wild = b.wildcardListenersOrNull();
-            if (wild != null) out.addAll(wild);
+            List<String> byKey = b.byKey.get(key);
+            if (byKey != null) out.addAll(byKey);
+            out.addAll(b.wildcards);
             return out;
         }
     }
@@ -816,38 +755,6 @@ class TurboCommonTest {
         assertTrue(shared.isBound(2));
         assertFalse(shared.hasPending());
         assertEquals(0, shared.pendingCount());
-
-        // 2. HolderSetBucket exception & re-entrancy safety
-        HolderSetBucket<String, String> bucket = HolderSetBucket.equalityKeyed();
-        AtomicBoolean bBound = new AtomicBoolean(false);
-        AtomicBoolean bThrow = new AtomicBoolean(true);
-        assertEquals(HolderSetBucket.AddResult.PENDING, bucket.add("L0", new HolderSetBucket.KeySource<>() {
-            @Override public boolean isBound() { return bBound.get(); }
-            @Override public boolean extractKeys(java.util.function.Consumer<String> sink) {
-                if (bThrow.get()) throw new IllegalStateException("boom");
-                sink.accept("gold");
-                return true;
-            }
-        }));
-        assertEquals(HolderSetBucket.AddResult.PENDING, bucket.add("L1", new HolderSetBucket.KeySource<>() {
-            @Override public boolean isBound() { return false; }
-            @Override public boolean extractKeys(java.util.function.Consumer<String> sink) { return true; }
-        }));
-        bBound.set(true);
-        assertThrows(IllegalStateException.class, () -> bucket.tryResolvePending(l -> {}, l -> {}));
-        assertTrue(bucket.isPending("L0"), "Throwing extractKeys must not orphan listener out of pending");
-        assertEquals(2, bucket.pendingCount());
-        assertEquals(2, bucket.totalCount());
-
-        bThrow.set(false);
-        assertDoesNotThrow(() -> bucket.tryResolvePending(l -> {
-            // Re-entrant mutation of pending during callback must NOT throw ConcurrentModificationException
-            bucket.remove("L1");
-            bucket.addDirectKey("L2", "iron");
-        }, l -> fail("unexpected fallback")));
-        assertEquals(0, bucket.pendingCount());
-        assertEquals(2, bucket.indexedCount());
-        assertEquals(2, bucket.totalCount());
     }
 
     @Test
