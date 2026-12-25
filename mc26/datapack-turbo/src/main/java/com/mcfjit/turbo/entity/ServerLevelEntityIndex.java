@@ -76,12 +76,17 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     };
 
     @Nullable
-    private static String resolveUniqueZeroArgMethod(Class<?> owner, Class<?> returnType) {
+    static String resolveUniqueZeroArgMethod(Class<?> owner, Class<?> returnType) {
         String matched = null;
         int count = 0;
         for (Method m : owner.getDeclaredMethods()) {
             int mods = m.getModifiers();
             if (!Modifier.isPublic(mods) || Modifier.isStatic(mods) || m.isSynthetic() || m.isBridge()) {
+                continue;
+            }
+            // Skip Mixin-injected helper methods (e.g. mcfjit$getCachedTeam, dpturbo$...);
+            // Vanilla Mojmap and Intermediary method names never contain '$'.
+            if (m.getName().indexOf('$') >= 0) {
                 continue;
             }
             if (m.getParameterCount() == 0 && m.getReturnType() == returnType) {
@@ -108,21 +113,141 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         return OVERRIDES_NON_PLAYER_SCOREBOARD_NAME.get(entityClass);
     }
 
+    private static void sortEntitiesByTrackingOrder(
+            Entity[] arr,
+            Reference2LongOpenHashMap<Entity> trackingOrder
+    ) {
+        int n = arr.length;
+        if (n <= 1) return;
+        long[] seqs = new long[n];
+        long prev = trackingOrder.getLong(arr[0]);
+        seqs[0] = prev;
+        boolean sorted = true;
+        for (int i = 1; i < n; i++) {
+            long s = trackingOrder.getLong(arr[i]);
+            seqs[i] = s;
+            if (s < prev) sorted = false;
+            prev = s;
+        }
+        if (sorted) return;
+        if (n <= 32) {
+            for (int i = 1; i < n; i++) {
+                Entity ke = arr[i];
+                long ks = seqs[i];
+                int j = i - 1;
+                while (j >= 0 && ks < seqs[j]) {
+                    arr[j + 1] = arr[j];
+                    seqs[j + 1] = seqs[j];
+                    j--;
+                }
+                arr[j + 1] = ke;
+                seqs[j + 1] = ks;
+            }
+            return;
+        }
+        Entity[] srcE = arr.clone();
+        long[] srcS = seqs.clone();
+        mergeSortEntitiesBySeq(srcE, srcS, arr, seqs, 0, n);
+    }
+
+    private static void mergeSortEntitiesBySeq(
+            Entity[] srcE, long[] srcS,
+            Entity[] dstE, long[] dstS,
+            int low, int high
+    ) {
+        int len = high - low;
+        if (len <= 16) {
+            for (int i = low + 1; i < high; i++) {
+                Entity ke = dstE[i];
+                long ks = dstS[i];
+                int j = i - 1;
+                while (j >= low && ks < dstS[j]) {
+                    dstE[j + 1] = dstE[j];
+                    dstS[j + 1] = dstS[j];
+                    j--;
+                }
+                dstE[j + 1] = ke;
+                dstS[j + 1] = ks;
+            }
+            return;
+        }
+        int mid = (low + high) >>> 1;
+        mergeSortEntitiesBySeq(dstE, dstS, srcE, srcS, low, mid);
+        mergeSortEntitiesBySeq(dstE, dstS, srcE, srcS, mid, high);
+        if (srcS[mid - 1] <= srcS[mid]) {
+            System.arraycopy(srcE, low, dstE, low, len);
+            System.arraycopy(srcS, low, dstS, low, len);
+            return;
+        }
+        int p = low, q = mid;
+        for (int i = low; i < high; i++) {
+            if (q >= high || (p < mid && srcS[p] <= srcS[q])) {
+                dstE[i] = srcE[p];
+                dstS[i] = srcS[p++];
+            } else {
+                dstE[i] = srcE[q];
+                dstS[i] = srcS[q++];
+            }
+        }
+    }
+
     /**
-     * Per-tag entity bucket tracking whether its {@link LinkedHashSet} is already in exact Vanilla
-     * {@code onTrackingStart} order (zero-cost fast path) or needs one-time lazy re-sorting after
+     * Per-{@link EntityType} entity bucket with lazy flat {@link Entity}[] array cache
+     * (always in exact {@code onTrackingStart} order because entities are inserted monotonically).
+     */
+    private static final class TypeEntry {
+        final LinkedHashSet<Entity> entities = new LinkedHashSet<>();
+        @Nullable
+        Entity[] cachedArray;
+
+        void add(Entity entity) {
+            if (entities.add(entity)) {
+                cachedArray = null;
+            }
+        }
+
+        boolean remove(Entity entity) {
+            if (entities.remove(entity)) {
+                cachedArray = null;
+                return true;
+            }
+            return false;
+        }
+
+        int size() {
+            return entities.size();
+        }
+
+        boolean isEmpty() {
+            return entities.isEmpty();
+        }
+
+        Entity[] array() {
+            Entity[] arr = this.cachedArray;
+            if (arr != null) return arr;
+            arr = entities.isEmpty() ? EMPTY_ENTITIES : entities.toArray(EMPTY_ENTITIES);
+            this.cachedArray = arr;
+            return arr;
+        }
+    }
+
+    /**
+     * Per-tag entity bucket tracking whether its {@link LinkedHashSet} / cached array is already in
+     * exact Vanilla {@code onTrackingStart} order (zero-cost fast path) or needs lazy sorting after
      * an older entity received this tag dynamically (P1-46).
      */
     private static final class TagBucket {
         final LinkedHashSet<Entity> entities = new LinkedHashSet<>();
         long maxSeq = -1L;
         boolean inTrackingOrder = true;
+        boolean arrayInTrackingOrder = true;
         @Nullable
         Entity[] cachedArray;
 
         void add(Entity entity, long seq) {
             if (entities.add(entity)) {
                 cachedArray = null;
+                arrayInTrackingOrder = false;
                 if (seq < maxSeq) {
                     inTrackingOrder = false;
                 } else {
@@ -134,6 +259,7 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         void remove(Entity entity, Reference2LongOpenHashMap<Entity> trackingOrder) {
             if (entities.remove(entity)) {
                 cachedArray = null;
+                arrayInTrackingOrder = false;
                 int sz = entities.size();
                 if (sz == 0) {
                     maxSeq = -1L;
@@ -163,36 +289,34 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             if (arr != null) return arr;
             arr = entities.isEmpty() ? EMPTY_ENTITIES : entities.toArray(EMPTY_ENTITIES);
             this.cachedArray = arr;
+            this.arrayInTrackingOrder = inTrackingOrder;
             return arr;
         }
 
         Entity[] orderedEntitiesArray(Reference2LongOpenHashMap<Entity> trackingOrder) {
-            if (!inTrackingOrder && entities.size() > 1) {
-                Entity[] arr = entities.toArray(EMPTY_ENTITIES);
-                Arrays.sort(arr, (a, b) -> Long.compare(trackingOrder.getLong(a), trackingOrder.getLong(b)));
-                entities.clear();
-                for (int i = 0; i < arr.length; i++) {
-                    entities.add(arr[i]);
-                }
-                maxSeq = trackingOrder.getLong(arr[arr.length - 1]);
-                inTrackingOrder = true;
-                cachedArray = arr;
+            Entity[] arr = this.cachedArray;
+            if (arr != null && (this.arrayInTrackingOrder || arr.length <= 1)) {
                 return arr;
             }
-            return rawEntitiesArray();
+            if (inTrackingOrder || entities.size() <= 1) {
+                return rawEntitiesArray();
+            }
+            arr = (arr == null) ? entities.toArray(EMPTY_ENTITIES) : arr.clone();
+            sortEntitiesByTrackingOrder(arr, trackingOrder);
+            this.cachedArray = arr;
+            this.arrayInTrackingOrder = true;
+            return arr;
         }
 
         LinkedHashSet<Entity> orderedEntities(Reference2LongOpenHashMap<Entity> trackingOrder) {
             if (!inTrackingOrder && entities.size() > 1) {
-                Entity[] arr = entities.toArray(EMPTY_ENTITIES);
-                Arrays.sort(arr, (a, b) -> Long.compare(trackingOrder.getLong(a), trackingOrder.getLong(b)));
+                Entity[] arr = orderedEntitiesArray(trackingOrder);
                 entities.clear();
                 for (int i = 0; i < arr.length; i++) {
                     entities.add(arr[i]);
                 }
                 maxSeq = trackingOrder.getLong(arr[arr.length - 1]);
                 inTrackingOrder = true;
-                cachedArray = arr;
             }
             return entities;
         }
@@ -202,7 +326,7 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     private final Map<String, Integer> tagIds = new HashMap<>();
     private int nextTagId = 0;
     private int tagRegistryGen = 1;
-    private final Map<EntityType<?>, LinkedHashSet<Entity>> byType = new IdentityHashMap<>();
+    private final Map<EntityType<?>, TypeEntry> byType = new IdentityHashMap<>();
     private final Reference2LongOpenHashMap<Entity> trackingOrder = new Reference2LongOpenHashMap<>();
     private final LinkedHashSet<Entity> customTeamEntities = new LinkedHashSet<>();
     private final LinkedHashSet<Entity> customScoreboardNameEntities = new LinkedHashSet<>();
@@ -257,13 +381,13 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             customScoreboardNameEntities.add(entity);
         }
         EntityType<?> type = entity.getType();
-        LinkedHashSet<Entity> typeSet = byType.get(type);
-        if (typeSet == null) {
-            typeSet = new LinkedHashSet<>();
-            byType.put(type, typeSet);
+        TypeEntry typeEntry = byType.get(type);
+        if (typeEntry == null) {
+            typeEntry = new TypeEntry();
+            byType.put(type, typeEntry);
             typeBucketsCache = null;
         }
-        typeSet.add(entity);
+        typeEntry.add(entity);
         Set<String> tags = entity.entityTags();
         if (tags instanceof ObservingTagSet obs) {
             obs.attachIndex(this);
@@ -287,10 +411,10 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             customScoreboardNameEntities.remove(entity);
         }
         EntityType<?> type = entity.getType();
-        LinkedHashSet<Entity> typeSet = byType.get(type);
-        if (typeSet != null) {
-            typeSet.remove(entity);
-            if (typeSet.isEmpty()) {
+        TypeEntry typeEntry = byType.get(type);
+        if (typeEntry != null) {
+            typeEntry.remove(entity);
+            if (typeEntry.isEmpty()) {
                 byType.remove(type);
                 typeBucketsCache = null;
             }
@@ -433,14 +557,16 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             boolean requireTrackingOrder
     ) {
         if (!active) return null;
+        TypeEntry bestType = null;
         TagBucket bestTag = null;
         int bestSize = Integer.MAX_VALUE;
         if (positiveType != null) {
-            LinkedHashSet<Entity> s = byType.get(positiveType);
-            if (s == null || s.isEmpty()) {
+            TypeEntry te = byType.get(positiveType);
+            if (te == null || te.isEmpty()) {
                 return EMPTY_ENTITIES;
             }
-            bestSize = s.size();
+            bestType = te;
+            bestSize = te.size();
         }
         if (requiredTags != null && !requiredTags.isEmpty()) {
             for (String tag : requiredTags) {
@@ -450,6 +576,7 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
                 }
                 if (tb.size() < bestSize) {
                     bestTag = tb;
+                    bestType = null;
                     bestSize = tb.size();
                 }
             }
@@ -457,7 +584,42 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         if (bestTag != null) {
             return requireTrackingOrder ? bestTag.orderedEntitiesArray(trackingOrder) : bestTag.rawEntitiesArray();
         }
-        return null;
+        return bestType != null ? bestType.array() : null;
+    }
+
+    /**
+     * Direct flat-array access for a single {@link EntityType} bucket (always in exact tracking order).
+     * Returns {@code null} if inactive or {@code type == null}, or {@link #EMPTY_ENTITIES} if empty.
+     */
+    @Nullable
+    public Entity[] rawTypeBucketArray(@Nullable EntityType<?> type) {
+        if (!active || type == null) return null;
+        TypeEntry te = byType.get(type);
+        return (te == null || te.isEmpty()) ? EMPTY_ENTITIES : te.array();
+    }
+
+    /**
+     * Direct flat-array access for a single tag bucket.
+     * Returns {@code null} if inactive or {@code tag == null}, or {@link #EMPTY_ENTITIES} if empty.
+     */
+    @Nullable
+    public Entity[] tagBucketArray(@Nullable String tag, boolean requireTrackingOrder) {
+        if (!active || tag == null) return null;
+        TagBucket tb = byTag.get(tag);
+        if (tb == null || tb.isEmpty()) return EMPTY_ENTITIES;
+        return requireTrackingOrder ? tb.orderedEntitiesArray(trackingOrder) : tb.rawEntitiesArray();
+    }
+
+    public int typeBucketSize(@Nullable EntityType<?> type) {
+        if (!active || type == null) return -1;
+        TypeEntry te = byType.get(type);
+        return te == null ? 0 : te.size();
+    }
+
+    public int tagBucketSize(@Nullable String tag) {
+        if (!active || tag == null) return -1;
+        TagBucket tb = byTag.get(tag);
+        return tb == null ? 0 : tb.size();
     }
 
     @Override
@@ -485,9 +647,9 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
 
     public boolean hasEnderDragons() {
         //? if >=26.3 {
-        LinkedHashSet<Entity> dragons = byType.get(EntityTypes.ENDER_DRAGON);
+        TypeEntry dragons = byType.get(EntityTypes.ENDER_DRAGON);
         //? } else {
-        //LinkedHashSet<Entity> dragons = byType.get(EntityType.ENDER_DRAGON);
+        //TypeEntry dragons = byType.get(EntityType.ENDER_DRAGON);
         //? }
         return dragons != null && !dragons.isEmpty();
     }
@@ -512,8 +674,8 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         if (!active) return null;
         if (singleRequiredTag == null) {
             if (positiveType == null) return null;
-            LinkedHashSet<Entity> s = byType.get(positiveType);
-            return (s == null || s.isEmpty()) ? Collections.emptyList() : s;
+            TypeEntry te = byType.get(positiveType);
+            return (te == null || te.isEmpty()) ? Collections.emptyList() : te.entities;
         }
         TagBucket tagBucket = byTag.get(singleRequiredTag);
         if (tagBucket == null || tagBucket.isEmpty()) {
@@ -522,12 +684,12 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         if (positiveType == null) {
             return requireTrackingOrder ? tagBucket.orderedEntities(trackingOrder) : tagBucket.rawEntities();
         }
-        LinkedHashSet<Entity> typeSet = byType.get(positiveType);
-        if (typeSet == null || typeSet.isEmpty()) {
+        TypeEntry typeEntry = byType.get(positiveType);
+        if (typeEntry == null || typeEntry.isEmpty()) {
             return Collections.emptyList();
         }
-        return typeSet.size() <= tagBucket.size()
-                ? typeSet
+        return typeEntry.size() <= tagBucket.size()
+                ? typeEntry.entities
                 : (requireTrackingOrder ? tagBucket.orderedEntities(trackingOrder) : tagBucket.rawEntities());
     }
 
@@ -553,12 +715,12 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         int bestSize = Integer.MAX_VALUE;
 
         if (positiveType != null) {
-            LinkedHashSet<Entity> s = byType.get(positiveType);
-            if (s == null || s.isEmpty()) {
+            TypeEntry te = byType.get(positiveType);
+            if (te == null || te.isEmpty()) {
                 return Collections.emptyList();
             }
-            bestType = s;
-            bestSize = s.size();
+            bestType = te.entities;
+            bestSize = te.size();
         }
         if (requiredTags != null && !requiredTags.isEmpty()) {
             for (String tag : requiredTags) {
@@ -845,8 +1007,8 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     @Nullable
     public Collection<Entity> rawTypeBucket(@Nullable EntityType<?> type) {
         if (!active || type == null) return null;
-        LinkedHashSet<Entity> s = byType.get(type);
-        return (s == null || s.isEmpty()) ? null : s;
+        TypeEntry te = byType.get(type);
+        return (te == null || te.isEmpty()) ? null : te.entities;
     }
 
     @Override
@@ -862,7 +1024,7 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         TypeBucket[] arr = new TypeBucket[byType.size()];
         int i = 0;
         for (var entry : byType.entrySet()) {
-            arr[i++] = new TypeBucket(entry.getKey(), entry.getValue());
+            arr[i++] = new TypeBucket(entry.getKey(), entry.getValue().entities);
         }
         this.typeBucketsCache = arr;
         return arr;
@@ -876,7 +1038,7 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     ) {
         if (!active) return false;
         if (requireSingleBucket) {
-            LinkedHashSet<Entity> singleBucket = null;
+            TypeEntry singleBucket = null;
             int nonExcluded = 0;
             for (var entry : byType.entrySet()) {
                 if (!typeExcluded.test(entry.getKey())) {
@@ -888,17 +1050,19 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
                     }
                 }
             }
-            if (nonExcluded == 1) {
-                for (Entity e : singleBucket) {
-                    if (!visitor.test(e)) break;
+            if (nonExcluded == 1 && singleBucket != null) {
+                Entity[] arr = singleBucket.array();
+                for (int i = 0; i < arr.length; i++) {
+                    if (!visitor.test(arr[i])) break;
                 }
             }
             return true;
         }
         for (var entry : byType.entrySet()) {
             if (typeExcluded.test(entry.getKey())) continue;
-            for (Entity e : entry.getValue()) {
-                if (!visitor.test(e)) return true;
+            Entity[] arr = entry.getValue().array();
+            for (int i = 0; i < arr.length; i++) {
+                if (!visitor.test(arr[i])) return true;
             }
         }
         return true;
@@ -915,8 +1079,9 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         int found = 0;
         for (var entry : byType.entrySet()) {
             if (typeExcluded.test(entry.getKey())) continue;
-            for (Entity e : entry.getValue()) {
-                if (matcher.test(e) && ++found >= limit) {
+            Entity[] arr = entry.getValue().array();
+            for (int i = 0; i < arr.length; i++) {
+                if (matcher.test(arr[i]) && ++found >= limit) {
                     return found;
                 }
             }
@@ -929,8 +1094,8 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         if (!active || types == null || types.length == 0) return 0;
         int total = 0;
         for (int i = 0; i < types.length; i++) {
-            LinkedHashSet<Entity> s = byType.get(types[i]);
-            if (s != null) total += s.size();
+            TypeEntry te = byType.get(types[i]);
+            if (te != null) total += te.size();
         }
         return total;
     }
@@ -945,8 +1110,8 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     @Override
     public Collection<Entity> entitiesByType(EntityType<?> type) {
         if (type == null) return Collections.emptyList();
-        LinkedHashSet<Entity> s = byType.get(type);
-        return s == null ? Collections.emptyList() : Collections.unmodifiableSet(s);
+        TypeEntry te = byType.get(type);
+        return te == null ? Collections.emptyList() : Collections.unmodifiableSet(te.entities);
     }
 
     @Override
