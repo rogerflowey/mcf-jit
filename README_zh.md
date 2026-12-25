@@ -44,8 +44,8 @@
 
 | Minecraft 版本 | Java 版本 | 加载器与前置 | 维护分支 |
 |---|:---:|---|---|
-| **`1.20.4`**、**`1.21.1`**、**`1.21.4`**、**`1.21.8`**、**`1.21.11`** | **Java 21+** | Fabric Loader `>=0.18.0` + Fabric API | `main`（`v0.5.x`） |
-| **`26.1.2`**、**`26.3`**、**`26.4.1`** | **Java 25+** | Fabric Loader `>=0.19.0` + Fabric API | `main`（`v0.5.x`） |
+| **`1.20.4`**、**`1.21.1`**、**`1.21.4`**、**`1.21.8`**、**`1.21.11`** | **Java 21+** | Fabric Loader `>=0.18.0` + Fabric API | `main`（`v0.5.x`，10 个活跃 JAR） |
+| **`26.1.2`**、**`26.3`**、**`26.4.1`** *（冻结维护）* | **Java 25+** | Fabric Loader `>=0.19.0` + Fabric API | [`freeze/mc-26`](https://github.com/rogerflowey/mcf-jit/tree/freeze/mc-26)（`v0.5.x`） |
 | **`1.20.1`** *（长期维护）* | **Java 17+** | Fabric Loader `>=0.18.0` + Fabric API | [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1)（`v0.3.0-alpha.1`） |
 
 ### 3. 安装步骤
@@ -93,7 +93,7 @@
 ## 兼容性与安全性
 
 - **零 `@Overwrite` / `@Redirect` Mixin**：实测与 **`Lithium 0.21.4` + `Moonrise 0.9.0-beta.4` + `FerriteCore 8.2.0` + `Krypton 0.2.10`** 零冲突共存，高强度跨区块实机游玩后 **23/23 实体索引 0 漂移**，且在全家桶基础上再降 **-11.9% MSPT**（较原版 **-18.8%**，呈 **1.75× 超线性协同**，将 Moonrise 下无索引 `@e` 扫描压低 **-92.6%**）。
-- **`/reload` 与关服零泄漏**：编译产物采用可卸载 JVM `HiddenClass` + `SwitchPoint`；在 `/reload`、世界卸载和关服时，旧字节码、实体索引、NBT 过滤缓存与执行态对象池均会确定性释放，不撑爆 Metaspace。
+- **`/reload` 与关服零泄漏**：编译产物采用可卸载 JVM `HiddenClass`，通过 `PlainCallSlot` 与代际隔离调用点链接；在 `/reload`、世界卸载和关服时，旧字节码、实体索引、NBT 过滤缓存与执行态对象池均会确定性释放，不撑爆 Metaspace。
 - **后台异步编译不卡服**：超长函数与 Tier-4 宏在独立后台线程编译，就绪前无缝走原版执行，避免重载瞬时掉帧。
 - **模组命令透明兜底**：遇到暂未原生编译或第三方模组自定义命令时，自动回退至缓存的 Brigadier 分发路径，确保语义完全一致。
 - **生产产物纯净门禁**：每次 CI 均自动校验 5 个共享核心零 `net.minecraft.*` 依赖、独立 `datapack-turbo` JAR 零 JIT 类、且任何测试夹具与压测 Harness 均不会打入生产 JAR。
@@ -131,13 +131,13 @@
   Orthogonal IR v2 与统一前端   ──  零 MC / 零 ASM 的 Brigadier/Packrat 前端 + 10 原语 IR + Layer-2 CFG/SSA
         │
         ▼
-  JVM 字节码 JIT 与运行时       ──  可卸载 HiddenClass、Tier-4 解析+IR 单类融合、Shadow Spill、ScoreSlotTable
+  JVM 字节码 JIT 与运行时       ──  可卸载 HiddenClass、Tier-4 解析+IR 单类融合、PlainCallSlot + Tier-2 Call-Cluster、ScoreSlotTable
         │
         ▼
   Fabric 与 Datapack Turbo 适配 ──  零 @Overwrite Mixin、实体/成就二级索引、全版本通用按需实体 NBT 序列化
 ```
 
-全部 8 个活跃目标版本（JDK 21 `1.20.4`、`1.21.1`–`1.21.11` 与 JDK 25 `26.1.2`–`26.4.1`）共享同一套零 `net.minecraft.*` 依赖的 Java 21 核心。
+主干全部 5 个活跃目标版本（JDK 21 `1.20.4`、`1.21.1`–`1.21.11`）以及冻结分支 [`freeze/mc-26`](https://github.com/rogerflowey/mcf-jit/tree/freeze/mc-26) 的 `26.1.2`–`26.4.1`（JDK 25）共享同一套零 `net.minecraft.*` 依赖的 Java 21 核心。
 
 → **查看完整系统架构图、模块划分与版本矩阵：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
 
@@ -156,11 +156,9 @@
 
 # 运行仓库自带的真 Mixin 端到端一致性套件（开启 -Dmcfjit.verify=true 严格校验）
 ./scripts/run-conformance.sh 1.21.11
-./scripts/run-conformance.sh 26.4.1
 
 # 运行可复现三组消融评测（Vanilla vs Turbo vs MCF-JIT+Turbo）并对比基线
 ./scripts/run-eval.sh 1.21.11 --compare-baseline evaluation/baselines/1.21.11.json
-./scripts/run-eval.sh 26.4.1 --compare-baseline evaluation/baselines/26.4.1.json
 ```
 
 </details>
@@ -178,14 +176,7 @@
 ./gradlew :datapack-turbo:chiseledRemapJar :fabric:chiseledRemapJar
 ```
 
-#### MC `26.1.2` / `26.3` / `26.4.1`（`mc26/` Gradle 9 + JDK 25）
-
-```bash
-cd mc26
-./gradlew :mcf-ir:test :mcf-brigadier-frontend:test :mcf-jit-codegen:test :mcf-jit-runtime:test :datapack-turbo-common:test :datapack-turbo:chiseledTest :fabric:chiseledTest :datapack-turbo:chiseledJar :fabric:chiseledJar
-```
-
-MC `1.20.1`（JDK 17）请检出 [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1) 分支。产物 JAR 路径见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#automated-verification--building-from-source)。
+MC `26.1.2`–`26.4.1`（JDK 25）请检出 [`freeze/mc-26`](https://github.com/rogerflowey/mcf-jit/tree/freeze/mc-26) 分支；MC `1.20.1`（JDK 17）请检出 [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1) 分支。产物 JAR 路径见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#automated-verification--building-from-source)。
 
 </details>
 

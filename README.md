@@ -44,8 +44,8 @@ Heavy datapacks — large RPG/CTM adventure maps, Animated Java rigs, massive ad
 
 | Minecraft Versions | Java | Loader & Dependencies | Branch / Release Line |
 |---|:---:|---|---|
-| **`1.20.4`**, **`1.21.1`**, **`1.21.4`**, **`1.21.8`**, **`1.21.11`** | **Java 21+** | Fabric Loader `>=0.18.0` + Fabric API | `main` (`v0.5.x`) |
-| **`26.1.2`**, **`26.3`**, **`26.4.1`** | **Java 25+** | Fabric Loader `>=0.19.0` + Fabric API | `main` (`v0.5.x`) |
+| **`1.20.4`**, **`1.21.1`**, **`1.21.4`**, **`1.21.8`**, **`1.21.11`** | **Java 21+** | Fabric Loader `>=0.18.0` + Fabric API | `main` (`v0.5.x`, 10 active JARs) |
+| **`26.1.2`**, **`26.3`**, **`26.4.1`** *(frozen)* | **Java 25+** | Fabric Loader `>=0.19.0` + Fabric API | [`freeze/mc-26`](https://github.com/rogerflowey/mcf-jit/tree/freeze/mc-26) (`v0.5.x`) |
 | **`1.20.1`** *(legacy)* | **Java 17+** | Fabric Loader `>=0.18.0` + Fabric API | [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1) (`v0.3.0-alpha.1`) |
 
 ### 3. Install
@@ -93,7 +93,7 @@ All `v0.5.1` measurements come from real headless Fabric Dedicated Servers (`AC`
 ## Compatibility & Safety
 
 - **Zero `@Overwrite` / `@Redirect` Mixins**: Tested conflict-free alongside **Lithium `0.21.4` + Moonrise `0.9.0-beta.4` + FerriteCore `8.2.0` + Krypton `0.2.10`**, with **23/23 exact entity-index parity** under Moonrise and **1.75× super-additive** MSPT gains (collapsing Moonrise's heavier unindexed `@e` scans by **-92.6%**).
-- **Zero Memory or Metaspace Leaks**: Compiled code uses non-`STRONG` unloadable JVM `HiddenClass`es linked via `SwitchPoint`. `/reload`, world close, and server shutdown deterministically detach old bytecode and clear entity indices, NBT filter caches, and execution state pools.
+- **Zero Memory or Metaspace Leaks**: Compiled code uses non-`STRONG` unloadable JVM `HiddenClass`es linked via `PlainCallSlot` and generation-scoped call sites. `/reload`, world close, and server shutdown deterministically detach old bytecode and clear entity indices, NBT filter caches, and execution state pools.
 - **No Reload Lag Spikes**: Large functions and Tier-4 macros compile asynchronously off the tick thread while Vanilla handles initial calls seamlessly.
 - **Graceful Modded Command Fallback**: Any unsupported or third-party modded command transparently falls back to cached Vanilla Brigadier dispatch with exact semantics.
 - **Clean Production Artifacts**: CI verifies on every push that all 5 core modules have zero `net.minecraft.*` imports, standalone `datapack-turbo` JARs contain zero JIT classes, and no test fixtures or dev harnesses leak into release JARs.
@@ -131,13 +131,13 @@ Both mods expose live telemetry, built-in runtime self-audits, and instant kill-
   Orthogonal IR v2 + Frontend   ──  Zero-MC, zero-ASM Brigadier/Packrat frontend + 10-op IR + Layer-2 CFG/SSA
         │
         ▼
-  JVM Bytecode JIT + Runtime    ──  Unloadable HiddenClasses, Tier-4 Parse+IR macro fusion, Shadow Spill, ScoreSlotTable
+  JVM Bytecode JIT + Runtime    ──  Unloadable HiddenClasses, Tier-4 Parse+IR macro fusion, PlainCallSlot + Tier-2 Call-Cluster, ScoreSlotTable
         │
         ▼
   Fabric + Datapack Turbo       ──  Zero-@Overwrite Mixins, live entity & advancement indices, selective entity NBT
 ```
 
-All 8 active Minecraft targets (`1.20.4`, `1.21.1`–`1.21.11` on JDK 21 and `26.1.2`–`26.4.1` on JDK 25) share one version-independent Java 21 core with zero `net.minecraft.*` imports.
+All 5 active trunk Minecraft targets (`1.20.4`, `1.21.1`–`1.21.11` on JDK 21) — as well as frozen `26.1.2`–`26.4.1` on [`freeze/mc-26`](https://github.com/rogerflowey/mcf-jit/tree/freeze/mc-26) (JDK 25) — share one version-independent Java 21 core with zero `net.minecraft.*` imports.
 
 → **Deep dive into modules, IR passes & version matrix: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
 
@@ -156,11 +156,9 @@ You can differentially test **any** `.zip` or directory datapack (plus optional 
 
 # Run the built-in real-Mixin conformance suite (-Dmcfjit.verify=true + failFast)
 ./scripts/run-conformance.sh 1.21.11
-./scripts/run-conformance.sh 26.4.1
 
 # Run the reproducible 3-way ablation benchmark (Vanilla vs Turbo vs MCF-JIT+Turbo)
 ./scripts/run-eval.sh 1.21.11 --compare-baseline evaluation/baselines/1.21.11.json
-./scripts/run-eval.sh 26.4.1 --compare-baseline evaluation/baselines/26.4.1.json
 ```
 
 </details>
@@ -178,14 +176,7 @@ You can differentially test **any** `.zip` or directory datapack (plus optional 
 ./gradlew :datapack-turbo:chiseledRemapJar :fabric:chiseledRemapJar
 ```
 
-#### MC `26.1.2` / `26.3` / `26.4.1` (`mc26/` Gradle 9 + JDK 25)
-
-```bash
-cd mc26
-./gradlew :mcf-ir:test :mcf-brigadier-frontend:test :mcf-jit-codegen:test :mcf-jit-runtime:test :datapack-turbo-common:test :datapack-turbo:chiseledTest :fabric:chiseledTest :datapack-turbo:chiseledJar :fabric:chiseledJar
-```
-
-For MC `1.20.1` (JDK 17), check out [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#automated-verification--building-from-source) for output JAR paths.
+For MC `26.1.2`–`26.4.1` (JDK 25), check out [`freeze/mc-26`](https://github.com/rogerflowey/mcf-jit/tree/freeze/mc-26). For MC `1.20.1` (JDK 17), check out [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#automated-verification--building-from-source) for output JAR paths.
 
 </details>
 
