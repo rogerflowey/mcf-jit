@@ -46,10 +46,8 @@ case "$MC_VER" in
     REQUIRED_JAVA_MAJOR=21
     ;;
   26.1.2|26.3|26.4.1)
-    GRADLE_ROOT="$ROOT_DIR/mc26"
-    RUN_DIR="$ROOT_DIR/mc26/fabric/versions/$MC_VER/run"
-    PACK_META='{"pack":{"pack_format":101,"min_format":94,"max_format":999,"description":"MCF-JIT Semantic Conformance Suite"}}'
-    REQUIRED_JAVA_MAJOR=25
+    echo "MC $MC_VER is frozen on branch freeze/mc-26; checkout freeze/mc-26 to run it." >&2
+    exit 2
     ;;
   *)
     echo "Unsupported MC version: $MC_VER" >&2
