@@ -405,7 +405,7 @@ class NbtHotPathsTurboTest {
         //? if >=1.21.5 {
         CompoundTag wantName = parseSnbt("{CustomName:\"Ithax\"}");
         //? } else {
-        //CompoundTag wantName = parseSnbt("{CustomName:'{\"text\":\"Ithax\"}'}");
+        //CompoundTag wantName = parseSnbt("{CustomName:'\"Ithax\"'}");
         //? }
         NbtPredicate namePred = new NbtPredicate(wantName);
         CompoundTag vanillaFullNoName = vanillaSaveFullMetadata(barrel);
@@ -424,12 +424,17 @@ class NbtHotPathsTurboTest {
         CompoundTag vanillaFullWithName = vanillaSaveFullMetadata(barrel);
         CompoundTag filteredWithName = EntityNbtFilterBridge.saveBlockEntityFilteredForNbtPredicate(
                 LEVEL, barrel, LEVEL.registryAccess(), namePred);
+        //? if >=1.21.6 {
+        assertNotNull(filteredWithName, "Filtered CustomName read on >=1.21.6 must not fall back");
         assertEquals(NbtUtils.compareNbt(wantName, vanillaFullWithName, true),
                 NbtUtils.compareNbt(wantName, filteredWithName, true));
         assertTrue(NbtUtils.compareNbt(wantName, filteredWithName, true));
-        //? if >=1.21.6 {
         assertFalse(filteredWithName.contains("Items"),
                 "Filtered CustomName read on >=1.21.6 must skip heavy Items serialization");
+        //? } else {
+        //assertNull(filteredWithName,
+        //        "Present CustomName on <1.21.6 cleanly returns null to fall back to Vanilla saveWithFullMetadata");
+        //assertTrue(NbtUtils.compareNbt(wantName, vanillaFullWithName, true));
         //? }
 
         // 4. LootTable direct read (absent and present)
@@ -459,7 +464,13 @@ class NbtHotPathsTurboTest {
         NbtPredicate bothPred = new NbtPredicate(wantBoth);
         CompoundTag filteredBoth = EntityNbtFilterBridge.saveBlockEntityFilteredForNbtPredicate(
                 LEVEL, barrel, LEVEL.registryAccess(), bothPred);
+        //? if >=1.21.6 {
+        assertNotNull(filteredBoth);
         assertTrue(NbtUtils.compareNbt(wantBoth, filteredBoth, true));
+        //? } else {
+        //assertNull(filteredBoth,
+        //        "Multi-key BlockEntity predicate on <1.21.6 cleanly returns null to fall back to Vanilla");
+        //? }
         //? }
 
         // 6. TurboConfig disabled fallback returns null (delegates to Vanilla saveWithFullMetadata)

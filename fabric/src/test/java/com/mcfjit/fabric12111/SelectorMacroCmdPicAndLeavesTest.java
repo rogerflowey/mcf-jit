@@ -376,6 +376,7 @@ class SelectorMacroCmdPicAndLeavesTest {
         @Override public Iterable<Entity> getAllEntities() { return allEntities; }
         @Override public Entity getEntity(UUID uuid) { return byUuid.get(uuid); }
         @Override public List<ServerPlayer> players() { return levelPlayers; }
+        @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() { return net.minecraft.world.flag.FeatureFlags.VANILLA_SET; }
     }
 
     private static final class TestMarker extends Marker {

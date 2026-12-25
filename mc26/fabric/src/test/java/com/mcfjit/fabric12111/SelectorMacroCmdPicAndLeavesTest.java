@@ -859,7 +859,8 @@ class SelectorMacroCmdPicAndLeavesTest {
         ClearInventoryCommands.register(disp);
         EffectCommands.register(disp);
         //? } else {
-        //var buildCtx = Commands.createValidationContext(VanillaRegistries.createLookup());
+        //var buildCtx = Commands.createValidationContext(
+        //        net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(net.minecraft.core.registries.BuiltInRegistries.REGISTRY));
         //AttributeCommand.register(disp, buildCtx);
         //ClearInventoryCommands.register(disp, buildCtx);
         //EffectCommands.register(disp, buildCtx);
