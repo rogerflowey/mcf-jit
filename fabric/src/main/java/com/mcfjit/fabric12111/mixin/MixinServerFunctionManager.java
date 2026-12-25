@@ -21,6 +21,8 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.util.Collection;
+
 @Mixin(ServerFunctionManager.class)
 public abstract class MixinServerFunctionManager {
 
@@ -28,9 +30,38 @@ public abstract class MixinServerFunctionManager {
     @Final
     private MinecraftServer server;
 
+    @Shadow
+    public abstract CommandSourceStack getGameLoopSender();
+
+    @Shadow
+    public abstract void execute(CommandFunction<CommandSourceStack> function, CommandSourceStack source);
+
     @Inject(method = "postReload", at = @At("TAIL"))
     private void mcfjit$onPostReload(ServerFunctionLibrary library, CallbackInfo ci) {
         ServerJitManager.getOrCreate(this.server).onReload(library);
+    }
+
+    @Inject(method = "executeTagFunctions", at = @At("HEAD"), cancellable = true)
+    private void mcfjit$interceptExecuteTagFunctions(
+            Collection<CommandFunction<CommandSourceStack>> functions,
+            net.minecraft.resources.Identifier tagId,
+            CallbackInfo ci
+    ) {
+        if (functions == null || functions.size() < 2 || this.server == null) {
+            return;
+        }
+        ServerJitManager mgr = ServerJitManager.getOrCreate(this.server);
+        if (!mgr.isEnabled()) {
+            return;
+        }
+        //? if >=1.21.2 {
+        ProfilerFiller profiler = Profiler.get();
+        //? } else {
+        //ProfilerFiller profiler = this.server.getProfiler();
+        //? }
+        if (mgr.tryExecuteTagBatch(functions, this::getGameLoopSender, this::execute, profiler, tagId.toString())) {
+            ci.cancel();
+        }
     }
 
     @Inject(method = "execute", at = @At("HEAD"), cancellable = true)
@@ -61,7 +92,7 @@ public abstract class MixinServerFunctionManager {
         }
 
         ServerJitManager mgr = ServerJitManager.getOrCreate(this.server);
-        if (!mgr.isEnabled()) {
+        if (!mgr.isEnabled() || mgr.consumeBypassVanillaExecute(function)) {
             return;
         }
 

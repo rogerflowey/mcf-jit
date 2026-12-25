@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * Wave R4 Whole-Function Atomic Tier-4 Macro Function controller.
@@ -111,6 +112,16 @@ public final class Tier4FusedMacroFunction<S>
     ) {
     }
 
+    /**
+     * Snapshot of up to 2 zero-stringify, guard-state-free {@link FusedMacroInvoker}s for a
+     * permission scope, suitable for direct monomorphic/bimorphic {@link java.lang.invoke.MutableCallSite} binding.
+     */
+    public record DirectShapeSnapshot<S>(
+            Object permKey,
+            List<FusedMacroInvoker<S>> invokers
+    ) {
+    }
+
     private static final class DynamicLineSlot<S> {
         final int functionLineIndex;
         final FunctionLine.DynamicLine<S> line;
@@ -172,6 +183,7 @@ public final class Tier4FusedMacroFunction<S>
     private final List<DynamicLineSlot<S>> dynamicSlots;
     private final Map<String, Integer> callerParamIndex;
     private final boolean canFuse;
+    private volatile Consumer<Object> onShapePublished;
 
     public Tier4FusedMacroFunction(
             ResourceId functionId,
@@ -288,6 +300,40 @@ public final class Tier4FusedMacroFunction<S>
         return executeFusedHotPath(
                 source, permKey, rawMacroArgs,
                 execState, level, executor, x, y, z, yaw, pitch, ctxFlags);
+    }
+
+    /** Registers a callback notified (outside {@code writeLock}) whenever a shape is published for a scope cache key. */
+    public void setOnShapePublished(Consumer<Object> listener) {
+        this.onShapePublished = listener;
+    }
+
+    /**
+     * Returns a monomorphic or bimorphic snapshot of zero-stringify, guard-state-free compiled shapes
+     * for {@code scopeCacheKey}, or {@code null} if the scope is ineligible for direct callsite binding.
+     */
+    public DirectShapeSnapshot<S> directZeroStringifySnapshot(Object scopeCacheKey) {
+        if (!canFuse || scopeCacheKey == null) {
+            return null;
+        }
+        synchronized (writeLock) {
+            FnScopeState<S> scope = scopes.get(scopeCacheKey);
+            if (scope == null || scope.evicted || scope.megamorphic) {
+                return null;
+            }
+            CompiledShape<S>[] arr = scope.shapes;
+            if (arr.length == 0 || arr.length > 2) {
+                return null;
+            }
+            List<FusedMacroInvoker<S>> invokers = new ArrayList<>(arr.length);
+            for (CompiledShape<S> cs : arr) {
+                if (!cs.zeroStringify() || cs.needsGuardState() || cs.invoker() == null) {
+                    return null;
+                }
+                invokers.add(cs.invoker());
+            }
+            Object permKey = (scopeCacheKey == NULL_SCOPE_SENTINEL) ? null : scopeCacheKey;
+            return new DirectShapeSnapshot<>(permKey, List.copyOf(invokers));
+        }
     }
 
     /** Fast lock-free check whether {@code source}'s permission scope is still learning shapes. */
@@ -411,6 +457,7 @@ public final class Tier4FusedMacroFunction<S>
 
     private void observeDiscoveryFailure(S source, Object cacheKey) {
         boolean shouldReleaseFallback = false;
+        Object publishedSyncCacheKey = null;
         synchronized (writeLock) {
             PackratEngineConfig cfg = engine.config();
             FnScopeState<S> scope = getOrCreateScopeLocked(cacheKey);
@@ -439,6 +486,7 @@ public final class Tier4FusedMacroFunction<S>
             boolean[] wasExactCacheHit
     ) {
         boolean shouldReleaseFallback = false;
+        Object publishedSyncCacheKey = null;
         synchronized (writeLock) {
             PackratEngineConfig cfg = engine.config();
             FnScopeState<S> scope = getOrCreateScopeLocked(cacheKey);
@@ -500,8 +548,10 @@ public final class Tier4FusedMacroFunction<S>
                             }
                         } else {
                             scope.fnShapeObservations.remove(fnFp);
-                            compileAndPublishWholeFunctionLocked(
-                                    source, permKey, scope, fnFp, rawMacroArgs, snapshots, expandedTexts);
+                            if (compileAndPublishWholeFunctionLocked(
+                                    source, permKey, scope, fnFp, rawMacroArgs, snapshots, expandedTexts)) {
+                                publishedSyncCacheKey = scope.cacheKey;
+                            }
                         }
                     }
                     if (!scope.needsDiscovery(cfg.maxShapesPerLine())
@@ -511,6 +561,12 @@ public final class Tier4FusedMacroFunction<S>
                         shouldReleaseFallback = true;
                     }
                 }
+            }
+        }
+        if (publishedSyncCacheKey != null) {
+            Consumer<Object> cb = this.onShapePublished;
+            if (cb != null) {
+                cb.accept(publishedSyncCacheKey);
             }
         }
         if (shouldReleaseFallback) {
@@ -524,7 +580,7 @@ public final class Tier4FusedMacroFunction<S>
         }
     }
 
-    private void compileAndPublishWholeFunctionLocked(
+    private boolean compileAndPublishWholeFunctionLocked(
             S source,
             Object permKey,
             FnScopeState<S> scope,
@@ -555,7 +611,7 @@ public final class Tier4FusedMacroFunction<S>
                         eb, rawMacroArgs, dSlot.varToCallerSlot, unpacker);
                 if (exp == null || !exp.expandedText().equals(expandedTexts[d])) {
                     declineFnShape(scope, fnFp);
-                    return;
+                    return false;
                 }
                 CommandTrackedInput<S> input = new CommandTrackedInput<>(
                         exp.expandedText(), source, permKey, engine.maxRedirectDepth());
@@ -566,7 +622,7 @@ public final class Tier4FusedMacroFunction<S>
                 DerivationNode trace = ts.trace();
                 if (parsed == null || trace == null) {
                     declineFnShape(scope, fnFp);
-                    return;
+                    return false;
                 }
                 SpineIr.SpinePlan plan = SpineIrBuilder.build(grammar, trace, memo, exp, cfg.maxSpineNodes());
                 snap = new TracedLineSnapshot<>(exp, plan, 0L);
@@ -575,13 +631,13 @@ public final class Tier4FusedMacroFunction<S>
             SpineIr.SpinePlan spinePlan = snap.spinePlan();
             if (spinePlan == null) {
                 declineFnShape(scope, fnFp);
-                return;
+                return false;
             }
             SpineStageExtractor.ExtractedSpine<S> extracted = SpineStageExtractor.extract(
                     spinePlan, dSlot.line.template(), snap.exp(), unpacker, source, holeOffset);
             if (extracted == null) {
                 declineFnShape(scope, fnFp);
-                return;
+                return false;
             }
             extractedLines.add(extracted);
             globalHoles.addAll(extracted.guardPlan().holes());
@@ -609,16 +665,17 @@ public final class Tier4FusedMacroFunction<S>
                     fnFp, immutableExtracted, immutableHoles, immutableEntries, unpacker);
             if (compiled == null) {
                 declineFnShape(scope, fnFp);
-                return;
+                return false;
             }
             if (!publishCompiledShapeLocked(scope, compiled)) {
                 engine.releaseGlobalCompiledSpineSlot();
+                return false;
             }
-            return;
+            return true;
         }
 
         if (generationValid != null && !generationValid.getAsBoolean()) {
-            return;
+            return false;
         }
         scope.pendingFnShapes.add(fnFp);
         pendingAsyncCompiles.incrementAndGet();
@@ -664,6 +721,12 @@ public final class Tier4FusedMacroFunction<S>
                     if (compiled != null && !publishedToScope) {
                         engine.releaseGlobalCompiledSpineSlot();
                     }
+                    if (publishedToScope) {
+                        Consumer<Object> cb = this.onShapePublished;
+                        if (cb != null) {
+                            cb.accept(scope.cacheKey);
+                        }
+                    }
                     if (shouldReleaseFallback) {
                         releaseScopeLinesUnlocked(source);
                     }
@@ -673,6 +736,7 @@ public final class Tier4FusedMacroFunction<S>
             scope.pendingFnShapes.remove(fnFp);
             pendingAsyncCompiles.decrementAndGet();
         }
+        return false;
     }
 
     /**

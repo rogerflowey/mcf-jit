@@ -387,9 +387,16 @@ public final class Mc26FunctionLifter {
      */
     @Nullable
     public static CommandDispatcher<?> extractLiveDispatcher(@Nullable MinecraftServer server) {
-        if (server == null || server.getCommands() == null) return null;
+        if (server == null) return null;
+        net.minecraft.commands.Commands commands;
+        try {
+            commands = server.getCommands();
+        } catch (NullPointerException ignored) {
+            return null;
+        }
+        if (commands == null) return null;
         //? if >=26.4 {
-        var parseBox = server.getCommands().parseBox();
+        var parseBox = commands.parseBox();
         if (parseBox == null) return null;
         if (parseBox instanceof AccessorCommandBox acc) {
             return acc.mcfjit$getDispatcher();

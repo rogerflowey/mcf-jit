@@ -111,6 +111,9 @@ public final class CfgGvnCsePass {
                     localDefCounts.merge(flb.elemLocal(), 1, Integer::sum);
                 } else if (inst instanceof LoweredInst.ForkLoopNext fln) {
                     localDefCounts.merge(fln.elemLocal(), 1, Integer::sum);
+                } else if (inst instanceof LoweredInst.ReadLastResult rlr) {
+                    if (rlr.dstSuccessLocal() >= 0) localDefCounts.merge(rlr.dstSuccessLocal(), 1, Integer::sum);
+                    if (rlr.dstResultLocal() >= 0) localDefCounts.merge(rlr.dstResultLocal(), 1, Integer::sum);
                 }
             }
             blockEffs[b] = bAcc.build();

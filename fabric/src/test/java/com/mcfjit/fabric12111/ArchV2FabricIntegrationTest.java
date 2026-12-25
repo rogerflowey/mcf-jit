@@ -921,4 +921,93 @@ class ArchV2FabricIntegrationTest {
         assertFalse(PredicateRuntimeBridge.isNonRecursiveLeaf(spyLeaf),
                 "Unknown/custom LootItemCondition subclasses must conservatively remain visited-tracked in evalPredicateById");
     }
+
+    private static final class StubTagBatchLevel extends FabricAuditFixesRegressionTest.UnloadedGuardServerLevel {
+        net.minecraft.world.level.gamerules.GameRules rules;
+
+        @Override
+        public net.minecraft.world.level.gamerules.GameRules getGameRules() {
+            return rules;
+        }
+    }
+
+    @Test
+    void tryExecuteTagBatchReusesSingleStateAndSenderWhileIsolatingReturnsAndFallback() {
+        MinecraftServer srv = newStubServer();
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+
+        ServerScoreboard sb = new ServerScoreboard(srv);
+        sb.addObjective("t", ObjectiveCriteria.DUMMY, Component.literal("t"),
+                ObjectiveCriteria.RenderType.INTEGER, true, null);
+        StubTagBatchLevel level = alloc(StubTagBatchLevel.class);
+        level.stubServer = srv;
+        level.stubScoreboard = sb;
+        //? if >=1.21.4 {
+        level.rules = new net.minecraft.world.level.gamerules.GameRules(
+                net.minecraft.world.flag.FeatureFlags.VANILLA_SET);
+        //? } else {
+        //level.rules = new net.minecraft.world.level.gamerules.GameRules();
+        //? }
+
+        ResourceId idA = ResourceId.parse("tickbatch:a");
+        ResourceId idCold = ResourceId.parse("tickbatch:cold");
+        ResourceId idC = ResourceId.parse("tickbatch:c");
+        IrPack pack = new com.mcfjit.ir.parser.McFunctionParser.PackSourceBuilder()
+                .dummyObjective("t")
+                .function("tickbatch:a", """
+                        scoreboard players add #a t 10
+                        return 99
+                        """)
+                .function("tickbatch:c", """
+                        scoreboard players add #c t 20
+                        """)
+                .build();
+
+        mgr.runtime().reload(
+                com.mcfjit.runtime.LazyFunctionProvider.fromStaticPack(pack),
+                (id, isMacro, st, lv, ex, x, y, z, yaw, pitch, flags, args) -> {}
+        );
+        mgr.runtime().compileNow(idA, false);
+        mgr.runtime().compileNow(idC, false);
+
+        CommandFunction<CommandSourceStack> fnA = new net.minecraft.commands.functions.PlainTextFunction<>(
+                McIds.parse("tickbatch:a"), List.of());
+        CommandFunction<CommandSourceStack> fnCold = new net.minecraft.commands.functions.PlainTextFunction<>(
+                McIds.parse("tickbatch:cold"), List.of());
+        CommandFunction<CommandSourceStack> fnC = new net.minecraft.commands.functions.PlainTextFunction<>(
+                McIds.parse("tickbatch:c"), List.of());
+
+        CommandSourceStack sender = makeSource(level, srv, CommandSource.NULL, true);
+        AtomicInteger senderCalls = new AtomicInteger();
+        List<ResourceId> vanillaFallbacks = new ArrayList<>();
+        AtomicBoolean bypassConsumedDuringFallback = new AtomicBoolean(false);
+
+        boolean handled = mgr.tryExecuteTagBatch(
+                List.of(fnA, fnCold, fnC),
+                () -> {
+                    senderCalls.incrementAndGet();
+                    return sender;
+                },
+                (fn, src) -> {
+                    vanillaFallbacks.add(McIds.toResourceId(fn.id()));
+                    bypassConsumedDuringFallback.set(mgr.consumeBypassVanillaExecute(fn));
+                },
+                net.minecraft.util.profiling.InactiveProfiler.INSTANCE,
+                "minecraft:tick"
+        );
+
+        assertTrue(handled, "Batch of >=2 tag members must be handled by tryExecuteTagBatch");
+        assertEquals(1, senderCalls.get(),
+                "Immutable CommandSourceStack must be obtained ONCE when world spawn is unchanged");
+        assertEquals(10, ScoreRuntimeOps.getNamedScore(level, "#a", "t"),
+                "First compiled tick member must execute");
+        assertEquals(20, ScoreRuntimeOps.getNamedScore(level, "#c", "t"),
+                "Third compiled tick member must still execute after member 1 returned 99");
+        assertEquals(List.of(idCold), vanillaFallbacks,
+                "Uncompiled middle member must fall back cleanly to Vanilla without double-executing JIT members");
+        assertTrue(bypassConsumedDuringFallback.get(),
+                "Surgical one-shot bypass must be active for the Vanilla fallback member");
+        assertFalse(mgr.consumeBypassVanillaExecute(fnCold),
+                "Surgical one-shot bypass must clear immediately after consumption");
+    }
 }

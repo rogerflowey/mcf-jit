@@ -46,6 +46,7 @@ import net.minecraft.commands.execution.tasks.CallFunction;
 import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.commands.functions.InstantiatedFunction;
 import net.minecraft.commands.functions.MacroFunction;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderGetter;
 import net.minecraft.core.registries.Registries;
@@ -55,6 +56,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerFunctionLibrary;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.profiling.ProfilerFiller;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.gamerules.GameRules;
 //? if <1.20.5 {
@@ -84,7 +86,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /**
  * Server-scoped Minecraft 1.21.1–1.21.11 JIT lifecycle manager (ADR-1 through ADR-8).
@@ -109,7 +113,7 @@ public final class ServerJitManager implements AutoCloseable {
     public static final int DEFAULT_ASYNC_COMPILE_OP_THRESHOLD = 16;
 
     /** Maximum static call-graph closure lifted lazily per compilation unit. */
-    private static final int CLOSURE_MAX_FNS = 96;
+    private static final int CLOSURE_MAX_FNS = 192;
 
     /** Multi-owner domain-partitioned runtime bridge mapping (ADR-4). */
     public static final Map<BridgeDomain, Class<?>> DOMAIN_CLASSES = Map.of(
@@ -458,6 +462,8 @@ public final class ServerJitManager implements AutoCloseable {
     private final Set<CompiledKey> compiledSlotKeys = ConcurrentHashMap.newKeySet();
 
     private final ThreadLocal<ArrayDeque<ActiveFrame>> activeStack = ThreadLocal.withInitial(ArrayDeque::new);
+    @Nullable
+    private CommandFunction<?> bypassVanillaExecuteFn;
 
     // Telemetry (hot counters use LongAdder to avoid LOCK XADD stalls on tight recursive macro loops)
     private final LongAdder totalEntryInvocations = new LongAdder();
@@ -966,8 +972,16 @@ public final class ServerJitManager implements AutoCloseable {
         if (cached != null) {
             return cached.orElse(null);
         }
-        CommandDispatcher<CommandSourceStack> dispatcher = server != null && server.getCommands() != null
-                ? server.getCommands().getDispatcher() : null;
+        CommandDispatcher<CommandSourceStack> dispatcher = null;
+        if (server != null) {
+            try {
+                if (server.getCommands() != null) {
+                    dispatcher = server.getCommands().getDispatcher();
+                }
+            } catch (NullPointerException ignored) {
+                dispatcher = null;
+            }
+        }
         if (dispatcher == null) {
             return null;
         }
@@ -1126,7 +1140,8 @@ public final class ServerJitManager implements AutoCloseable {
                     FusedMacroGuardCompiler.preparePhase1Emitter(lines, unpacker, maxRedirectDepth, writeBackLastResultToState);
             EffectAnalyzer effects = new EffectAnalyzer(optPack);
             ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(optPack, effects);
-            SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true);
+            SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true)
+                    .withCfgInlining(!runtime.config().strictQuota());
             McfBytecodeCompiler compiler = new McfBytecodeCompiler(ABI, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES);
             McfBytecodeCompiler.CompiledFusedArtifact art =
                     compiler.compileFusedMacro(optFn, optPack, lowerer, effects, liveness, runtime, prologueSpec);
@@ -1217,7 +1232,8 @@ public final class ServerJitManager implements AutoCloseable {
 
             EffectAnalyzer effects = new EffectAnalyzer(optPack);
             ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(optPack, effects);
-            SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true);
+            SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true)
+                    .withCfgInlining(!runtime.config().strictQuota());
             McfBytecodeCompiler compiler = new McfBytecodeCompiler(ABI, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES);
             McfBytecodeCompiler.CompiledArtifact art = compiler.compileFunction(
                     optFn, optPack, lowerer, effects, liveness, runtime);
@@ -1462,6 +1478,214 @@ public final class ServerJitManager implements AutoCloseable {
     // =========================================================================
 
     /**
+     * Surgical one-shot bypass consumed by {@code MixinServerFunctionManager.mcfjit$interceptExecute}
+     * when {@link #tryExecuteTagBatch} delegates a single uncompiled/macro member back to Vanilla.
+     */
+    public boolean consumeBypassVanillaExecute(@Nullable CommandFunction<?> fn) {
+        if (fn != null && fn == this.bypassVanillaExecuteFn) {
+            this.bypassVanillaExecuteFn = null;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Batch top-level dispatch for {@code ServerFunctionManager.executeTagFunctions} (e.g.
+     * {@code #minecraft:tick} / {@code #minecraft:load} with &ge;2 functions): reuses a single
+     * borrowed {@link JitExecState} and immutable {@link CommandSourceStack} across consecutive
+     * top-level members while giving each member its own independent Vanilla quota, fork cap,
+     * profiler scope, and fault isolation (zero cross-datapack coupling!).
+     *
+     * @return {@code true} iff this method executed all members and the Mixin should cancel Vanilla.
+     */
+    public boolean tryExecuteTagBatch(
+            @Nullable Collection<CommandFunction<CommandSourceStack>> functions,
+            Supplier<CommandSourceStack> gameLoopSenderSupplier,
+            BiConsumer<CommandFunction<CommandSourceStack>, CommandSourceStack> vanillaExecuteFallback,
+            ProfilerFiller profiler,
+            String tagLabel
+    ) {
+        if (functions == null || functions.size() < 2
+                || !isEnabled() || isClosed() || isAtSafeStackDepth()
+                || currentVanillaExecutionContext() != null) {
+            return false;
+        }
+        CommandSourceStack sender = gameLoopSenderSupplier.get();
+        if (sender == null) {
+            return false;
+        }
+        ServerLevel level = sender.getLevel();
+        if (level == null) {
+            return false;
+        }
+        ScoreRuntimeOps.drainIfActive(level.getScoreboard());
+
+        ServerLevel cachedRespawnLevel = currentRespawnLevel(this.server);
+        BlockPos cachedSpawnPos = currentSpawnPos(this.server, cachedRespawnLevel != null ? cachedRespawnLevel : level);
+        Vec3 pos = sender.getPosition();
+        Vec2 rot = sender.getRotation();
+        int ctxFlags = sender.getAnchor() == EntityAnchorArgument.Anchor.EYES
+                ? AnchorKind.EYES.flagBit() : AnchorKind.FEET.flagBit();
+
+        JitExecState state = borrowState(level, null, sender);
+        ArrayDeque<ActiveFrame> stack = activeStack.get();
+        ActiveFrame batchFrame = stack.peek();
+
+        profiler.push(() -> tagLabel);
+        try {
+            boolean first = true;
+            for (CommandFunction<CommandSourceStack> fn : functions) {
+                if (fn == null) {
+                    continue;
+                }
+                if (!first) {
+                    if (state.spillDepth > 0) {
+                        ScoreRuntimeOps.drainPendingSpillsForState(state);
+                    }
+                    if (batchFrame != null && batchFrame.ownedSharedCtx != null) {
+                        ExecutionContext<CommandSourceStack> owned = batchFrame.ownedSharedCtx;
+                        batchFrame.ownedSharedCtx = null;
+                        try {
+                            CommandDispatchRuntimeOps.drainResidualOwnedContext(owned, state);
+                        } finally {
+                            owned.close();
+                        }
+                    }
+                    // Refresh sender only if /setworldspawn or respawn dimension changed mid-tick!
+                    ServerLevel curLevel = currentRespawnLevel(this.server);
+                    BlockPos curSpawnPos = currentSpawnPos(this.server, curLevel != null ? curLevel : level);
+                    if (curLevel != cachedRespawnLevel || !Objects.equals(curSpawnPos, cachedSpawnPos)) {
+                        CommandSourceStack refreshed = gameLoopSenderSupplier.get();
+                        if (refreshed != null && refreshed.getLevel() != null) {
+                            sender = refreshed;
+                            level = refreshed.getLevel();
+                            cachedRespawnLevel = curLevel;
+                            cachedSpawnPos = curSpawnPos;
+                            pos = sender.getPosition();
+                            rot = sender.getRotation();
+                            ctxFlags = sender.getAnchor() == EntityAnchorArgument.Anchor.EYES
+                                    ? AnchorKind.EYES.flagBit() : AnchorKind.FEET.flagBit();
+                        }
+                    }
+                }
+                first = false;
+
+                if (fn instanceof MacroFunction<?> || !isEnabled() || isClosed()
+                        || currentVanillaExecutionContext() != null) {
+                    runBatchMemberVanillaFallback(stack, batchFrame, fn, sender, vanillaExecuteFallback);
+                    continue;
+                }
+
+                totalEntryInvocations.increment();
+                ResourceId fnId = McIds.toResourceId(fn.id());
+                TieredCallSiteRuntime.Tier tier = runtime.tierOf(fnId, false);
+                if (tier == TieredCallSiteRuntime.Tier.FAILED_FALLBACK
+                        || tier == TieredCallSiteRuntime.Tier.TIER_1_COMPILING) {
+                    tier0VanillaInvocations.increment();
+                    runBatchMemberVanillaFallback(stack, batchFrame, fn, sender, vanillaExecuteFallback);
+                    continue;
+                }
+
+                int quota;
+                int forks;
+                var rules = level.getGameRules();
+                if (rules != null) {
+                    //? if >=1.21.11 {
+                    quota = rules.get(GameRules.MAX_COMMAND_SEQUENCE_LENGTH);
+                    forks = rules.get(GameRules.MAX_COMMAND_FORKS);
+                    //? } else {
+                    //quota = rules.getInt(GameRules.RULE_MAX_COMMAND_CHAIN_LENGTH);
+                    //forks = rules.getInt(GameRules.RULE_MAX_COMMAND_FORK_COUNT);
+                    //? }
+                } else {
+                    quota = 65536;
+                    forks = 65536;
+                }
+                state.resetForNextBatchMember(quota, forks, sender);
+
+                profiler.push(() -> "function " + fn.id());
+                ExecOutcome outcome;
+                try {
+                    if (state.remainingQuota <= 0) {
+                        outcome = ExecOutcome.EXECUTED_OK;
+                    } else {
+                        state.remainingQuota--;
+                        outcome = runtime.tryExecute(
+                                fnId, state, level, sender.getEntity(),
+                                pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags);
+                    }
+                } finally {
+                    profiler.pop();
+                }
+
+                if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
+                    tier0VanillaInvocations.increment();
+                    runBatchMemberVanillaFallback(stack, batchFrame, fn, sender, vanillaExecuteFallback);
+                } else {
+                    jitEntryInvocations.increment();
+                }
+            }
+            return true;
+        } finally {
+            profiler.pop();
+            releaseState(state, null);
+        }
+    }
+
+    private void runBatchMemberVanillaFallback(
+            ArrayDeque<ActiveFrame> stack,
+            @Nullable ActiveFrame batchFrame,
+            CommandFunction<CommandSourceStack> fn,
+            CommandSourceStack sender,
+            BiConsumer<CommandFunction<CommandSourceStack>, CommandSourceStack> vanillaExecuteFallback
+    ) {
+        boolean popped = false;
+        if (batchFrame != null && stack.peek() == batchFrame) {
+            stack.pop();
+            popped = true;
+        }
+        CommandFunction<?> prevBypass = this.bypassVanillaExecuteFn;
+        this.bypassVanillaExecuteFn = fn;
+        try {
+            vanillaExecuteFallback.accept(fn, sender);
+        } finally {
+            this.bypassVanillaExecuteFn = prevBypass;
+            if (popped) {
+                stack.push(batchFrame);
+            }
+        }
+    }
+
+    @Nullable
+    private static ServerLevel currentRespawnLevel(@Nullable MinecraftServer srv) {
+        if (srv == null) return null;
+        try {
+            //? if >=1.21.11 {
+            return srv.findRespawnDimension();
+            //? } else {
+            //return srv.overworld();
+            //? }
+        } catch (NullPointerException ignored) {
+            return null;
+        }
+    }
+
+    @Nullable
+    private static BlockPos currentSpawnPos(@Nullable MinecraftServer srv, @Nullable ServerLevel level) {
+        try {
+            //? if >=1.21.11 {
+            if (srv == null) return null;
+            var rd = srv.getRespawnData();
+            return rd != null ? rd.pos() : null;
+            //? } else {
+            //return level != null ? level.getSharedSpawnPos() : null;
+            //? }
+        } catch (NullPointerException ignored) {
+            return null;
+        }
+    }
+
+    /**
      * Entrypoint invoked by {@code MixinServerFunctionManager} for top-level {@code ServerFunctionManager.execute}.
      */
     public ExecOutcome tryExecuteEntry(
@@ -1656,11 +1880,18 @@ public final class ServerJitManager implements AutoCloseable {
         if (fnTier4 == null) {
             return null;
         }
-        CommandSourceStack effPermSource =
-                CommandDispatchRuntimeOps.resolveEffectiveCommandParseSource(state, server, caches);
-        CommandSourceStack tier4Source = effPermSource != null ? effPermSource : fallbackPermSource;
-        if (tier4Source == null && state.baseSource instanceof CommandSourceStack base) {
-            tier4Source = base;
+        CommandSourceStack tier4Source;
+        if (fallbackPermSource == null
+                && state.cachedPermBaseRef == state.baseSource
+                && state.cachedEffectivePermSource instanceof CommandSourceStack cachedEff) {
+            tier4Source = cachedEff;
+        } else {
+            CommandSourceStack effPermSource =
+                    CommandDispatchRuntimeOps.resolveEffectiveCommandParseSource(state, server, caches);
+            tier4Source = effPermSource != null ? effPermSource : fallbackPermSource;
+            if (tier4Source == null && state.baseSource instanceof CommandSourceStack base) {
+                tier4Source = base;
+            }
         }
         if (tier4Source == null) {
             return null;
@@ -2304,8 +2535,7 @@ public final class ServerJitManager implements AutoCloseable {
                 } else {
                     state.callDepth++;
                     try {
-                        MethodHandle targetMh = runtime.dynamicInvoker(target, false);
-                        targetMh.invoke(state, level, exec, x, y, z, yaw, pitch, ctxFlags);
+                        runtime.invokePlainDirect(target, state, level, exec, x, y, z, yaw, pitch, ctxFlags);
                     } finally {
                         state.callDepth--;
                     }

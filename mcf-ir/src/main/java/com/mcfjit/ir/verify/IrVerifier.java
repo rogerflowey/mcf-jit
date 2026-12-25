@@ -684,6 +684,13 @@ public final class IrVerifier {
                     checkLoweredLocalType(ii.dstLocal(), ii.desc().returnType(), fn, scope, violations);
                 }
                 for (Expr a : ii.args()) checkLoweredExprLocals(a, fn, scope, violations);
+                if (ii.explicitReturnCheck()) {
+                    List<LoweredInst> blkInsts = fn.blocks().get(blockId).instructions();
+                    if (blkInsts.isEmpty() || !(blkInsts.get(blkInsts.size() - 1) instanceof LoweredInst.BranchIfCalleeReturned)) {
+                        violations.add(new Violation(scope, "IntrinsicInst(" + ii.desc().name()
+                                + ") with explicitReturnCheck=true must terminate block with BranchIfCalleeReturned"));
+                    }
+                }
             }
             case LoweredInst.StoreCommit sc -> {
                 if (sc.promotedIdx() >= 0) {
@@ -700,6 +707,21 @@ public final class IrVerifier {
                 }
             }
             case LoweredInst.SetLastResult ignored -> {}
+            case LoweredInst.ReadLastResult rlr -> {
+                if (rlr.dstSuccessLocal() < 0 && rlr.dstResultLocal() < 0) {
+                    violations.add(new Violation(scope, "ReadLastResult must bind at least one destination local"));
+                }
+                if (rlr.dstSuccessLocal() >= 0) {
+                    checkLoweredLocalType(rlr.dstSuccessLocal(), ValueType.BOOL, fn, scope, violations);
+                }
+                if (rlr.dstResultLocal() >= 0) {
+                    checkLoweredLocalType(rlr.dstResultLocal(), ValueType.INT, fn, scope, violations);
+                }
+            }
+            case LoweredInst.WriteLastResult wlr -> {
+                checkLoweredExprLocals(wlr.success(), fn, scope, violations);
+                checkLoweredExprLocals(wlr.result(), fn, scope, violations);
+            }
             case LoweredInst.CondBranch cb -> {
                 checkBlockTarget(cb.trueBlockId(), blockCount, scope, "CondBranch.true", violations);
                 checkBlockTarget(cb.falseBlockId(), blockCount, scope, "CondBranch.false", violations);
@@ -870,6 +892,15 @@ public final class IrVerifier {
             case LoweredInst.CtxMaterialize ignored -> {}
             case LoweredInst.QuotaCheck ignored -> {}
             case LoweredInst.SetLastResult ignored -> {}
+            case LoweredInst.ReadLastResult ignored -> {}
+            case LoweredInst.WriteLastResult wlr -> {
+                IrTraversal.forEachEntityRef(wlr.success(), ref -> {
+                    if (ref instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
+                });
+                IrTraversal.forEachEntityRef(wlr.result(), ref -> {
+                    if (ref instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
+                });
+            }
             case LoweredInst.Jump ignored -> {}
             case LoweredInst.ForkLoopBegin ignored -> {}
             case LoweredInst.ForkLoopNext ignored -> {}

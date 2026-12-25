@@ -46,6 +46,9 @@ final class CfgInstEffects {
             }
             case LoweredInst.StoreCommit sc -> sc.sink().writeEffect(pack);
             case LoweredInst.SetLastResult ignored -> EffectSummary.PURE;
+            case LoweredInst.ReadLastResult ignored -> EffectSummary.PURE;
+            case LoweredInst.WriteLastResult wlr -> EffectAnalyzer.analyzeExprStatic(wlr.success(), pack)
+                    .merge(EffectAnalyzer.analyzeExprStatic(wlr.result(), pack));
             case LoweredInst.CondBranch cb -> EffectAnalyzer.analyzeExprStatic(cb.cond(), pack);
             case LoweredInst.SwitchInst sw -> EffectAnalyzer.analyzeExprStatic(sw.scrutinee(), pack);
             case LoweredInst.Jump ignored -> EffectSummary.PURE;
@@ -151,7 +154,8 @@ final class CfgInstEffects {
                     }
                 }
                 yield mapped == null ? ii : new LoweredInst.IntrinsicInst(
-                        ii.desc(), mapped, ii.dstLocal(), ii.captureResult(), ii.sourceLine(), ii.returnRunMode());
+                        ii.desc(), mapped, ii.dstLocal(), ii.captureResult(), ii.sourceLine(),
+                        ii.returnRunMode(), ii.explicitReturnCheck());
             }
             case LoweredInst.CondBranch cb -> {
                 Expr nc = fn.apply(cb.cond());
@@ -205,7 +209,8 @@ final class CfgInstEffects {
                 }
                 yield new LoweredInst.CallInst(
                         ci.target(), immMapped, ci.callSiteId(), newDesc, newPrepacked,
-                        ci.captureResult(), ci.bailoutBlockId(), ci.sourceLine(), ci.returnRunMode());
+                        ci.captureResult(), ci.bailoutBlockId(), ci.sourceLine(),
+                        ci.returnRunMode(), ci.calleeMayReturn());
             }
             case LoweredInst.ReturnInst ri -> {
                 if (ri.value() == null) yield ri;
@@ -222,6 +227,14 @@ final class CfgInstEffects {
             case LoweredInst.QuotaCheck ignored -> inst;
             case LoweredInst.StoreCommit ignored -> inst;
             case LoweredInst.SetLastResult ignored -> inst;
+            case LoweredInst.ReadLastResult ignored -> inst;
+            case LoweredInst.WriteLastResult wlr -> {
+                Expr ns = fn.apply(wlr.success());
+                Expr nr = fn.apply(wlr.result());
+                yield (ns == wlr.success() && nr == wlr.result())
+                        ? wlr
+                        : new LoweredInst.WriteLastResult(ns, nr, wlr.sourceLine());
+            }
             case LoweredInst.Jump ignored -> inst;
             case LoweredInst.ForkLoopBegin ignored -> inst;
             case LoweredInst.ForkLoopNext ignored -> inst;
@@ -258,6 +271,11 @@ final class CfgInstEffects {
             case LoweredInst.CtxMaterialize ignored -> {}
             case LoweredInst.QuotaCheck ignored -> {}
             case LoweredInst.SetLastResult ignored -> {}
+            case LoweredInst.ReadLastResult ignored -> {}
+            case LoweredInst.WriteLastResult wlr -> {
+                IrTraversal.collectUsedLocals(wlr.success(), out);
+                IrTraversal.collectUsedLocals(wlr.result(), out);
+            }
             case LoweredInst.Jump ignored -> {}
             case LoweredInst.ForkLoopBegin ignored -> {}
             case LoweredInst.ForkLoopNext ignored -> {}
@@ -330,6 +348,10 @@ final class CfgInstEffects {
             case LoweredInst.CtxRestore ignored -> 0;
             case LoweredInst.QuotaCheck ignored -> 0;
             case LoweredInst.SetLastResult ignored -> 0;
+            case LoweredInst.ReadLastResult ignored -> 0;
+            case LoweredInst.WriteLastResult wlr ->
+                    ContextLivenessAnalysis.exprFineCtxReadStatic(wlr.success(), pack)
+                            | ContextLivenessAnalysis.exprFineCtxReadStatic(wlr.result(), pack);
             case LoweredInst.Jump ignored -> 0;
             case LoweredInst.ForkLoopNext ignored -> 0;
             case LoweredInst.LoopMarkIter ignored -> 0;

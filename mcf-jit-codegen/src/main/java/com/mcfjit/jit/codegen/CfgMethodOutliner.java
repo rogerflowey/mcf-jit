@@ -1273,6 +1273,7 @@ final class CfgMethodOutliner {
                 if (inst instanceof LoweredInst.QuotaCheck
                         || (inst instanceof LoweredInst.CallInst ci && ci.bailoutBlockId() >= 0)
                         || (inst instanceof LoweredInst.IntrinsicInst ii
+                        && !ii.explicitReturnCheck()
                         && McfBytecodeCompiler.mayTriggerOpaqueReturn(ii.desc()))) {
                     seenEarlyExit = true;
                 }
@@ -1393,7 +1394,7 @@ final class CfgMethodOutliner {
                     && "invokeVisualAudio".equals(desc.abiMethodName()))) {
                 r.set(u.ctxDim);
             }
-            if (McfBytecodeCompiler.mayTriggerOpaqueReturn(desc)) {
+            if (McfBytecodeCompiler.mayTriggerOpaqueReturn(desc) && !ii.explicitReturnCheck()) {
                 int[] np = nonPropMap != null ? nonPropMap.get(blockId) : null;
                 if (np != null && np[0] >= 0) {
                     r.set(u.loopFlagVar(np[0]));
@@ -1459,6 +1460,21 @@ final class CfgMethodOutliner {
             }
         } else if (inst instanceof LoweredInst.SetLastResult) {
             w.set(u.lastSuccess); w.set(u.lastResult);
+        } else if (inst instanceof LoweredInst.ReadLastResult rlr) {
+            if (rlr.dstSuccessLocal() >= 0) {
+                r.set(u.lastSuccess);
+                int v = u.irLocalVar(rlr.dstSuccessLocal());
+                if (v >= 0) w.set(v);
+            }
+            if (rlr.dstResultLocal() >= 0) {
+                r.set(u.lastResult);
+                int v = u.irLocalVar(rlr.dstResultLocal());
+                if (v >= 0) w.set(v);
+            }
+        } else if (inst instanceof LoweredInst.WriteLastResult wlr) {
+            collectExprReads(wlr.success(), u, r);
+            collectExprReads(wlr.result(), u, r);
+            w.set(u.lastSuccess); w.set(u.lastResult);
         } else if (inst instanceof LoweredInst.CondBranch cb) {
             collectExprReads(cb.cond(), u, r);
             if (cb.writeCountToLastResult()) {
@@ -1494,9 +1510,11 @@ final class CfgMethodOutliner {
             } else if (ci.target() instanceof Callee.DynamicTarget dt && dt.argEntityTarget() != null) {
                 collectEntityRefReads(dt.argEntityTarget(), u, r);
             }
-        } else if (inst instanceof LoweredInst.BranchIfCalleeReturned) {
-            r.set(u.lastSuccess); r.set(u.lastResult);
-            w.set(u.lastSuccess); w.set(u.lastResult);
+        } else if (inst instanceof LoweredInst.BranchIfCalleeReturned br) {
+            if (br.copyToLastResult()) {
+                r.set(u.lastSuccess); r.set(u.lastResult);
+                w.set(u.lastSuccess); w.set(u.lastResult);
+            }
         } else if (inst instanceof LoweredInst.ReturnInst ri) {
             if (ri.fromLastResult()) { r.set(u.lastSuccess); r.set(u.lastResult); }
             if (ri.value() != null) collectExprReads(ri.value(), u, r);
@@ -1782,6 +1800,10 @@ final class CfgMethodOutliner {
                     while (end < n && insts.get(end) instanceof LoweredInst.StoreCommit) {
                         end++;
                     }
+                    if (ii.explicitReturnCheck() && end < n
+                            && insts.get(end) instanceof LoweredInst.BranchIfCalleeReturned) {
+                        end++;
+                    }
                 }
                 groups.add(new int[]{w.startIdx(), end});
                 i = end;
@@ -1793,6 +1815,10 @@ final class CfgMethodOutliner {
                     && McfBytecodeCompiler.mayTriggerOpaqueReturn(ii.desc())) {
                 while (i < n && (insts.get(i) instanceof LoweredInst.SlotLoad
                         || insts.get(i) instanceof LoweredInst.StoreCommit)) {
+                    i++;
+                }
+                if (ii.explicitReturnCheck() && i < n
+                        && insts.get(i) instanceof LoweredInst.BranchIfCalleeReturned) {
                     i++;
                 }
             }
@@ -1833,6 +1859,7 @@ final class CfgMethodOutliner {
                     set.add(ri.exitBlockId());
                     if (ri.nonPropLoopId() >= 0) set.add(ri.nonPropLoopExitBlockId());
                 } else if (inst instanceof LoweredInst.IntrinsicInst ii
+                        && !ii.explicitReturnCheck()
                         && McfBytecodeCompiler.mayTriggerOpaqueReturn(ii.desc())) {
                     set.add(lf.exitBlockId());
                     int[] np = nonPropMap.get(b);
@@ -2092,6 +2119,9 @@ final class CfgMethodOutliner {
             return 64 + argBytes;
         }
         if (inst instanceof LoweredInst.StoreCommit) return 42;
+        if (inst instanceof LoweredInst.WriteLastResult wlr) {
+            return 16 + estimateExprBytes(wlr.success()) + estimateExprBytes(wlr.result());
+        }
         if (inst instanceof LoweredInst.CondBranch cb) return 32 + estimateExprBytes(cb.cond());
         if (inst instanceof LoweredInst.SwitchInst sw) return 32 + sw.keys().length * 10 + estimateExprBytes(sw.scrutinee());
         if (inst instanceof LoweredInst.ForkLoopBegin) return 76;

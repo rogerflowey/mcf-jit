@@ -339,6 +339,8 @@ public final class CfgFenceElimPass {
             case LoweredInst.CtxSave ignored -> false;
             case LoweredInst.CtxMaterialize ignored -> false;
             case LoweredInst.SetLastResult ignored -> false;
+            case LoweredInst.ReadLastResult ignored -> false;
+            case LoweredInst.WriteLastResult ignored -> eff.blocksFence(dirtyRef[0]);
             case LoweredInst.Jump ignored -> false;
             case LoweredInst.LoopMarkIter ignored -> false;
         };

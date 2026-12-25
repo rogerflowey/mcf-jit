@@ -26,14 +26,88 @@ public final class EffectAnalyzer {
 
     private final IrPack pack;
     private final Map<ResourceId, EffectSummary> fnEffects;
+    private final Set<ResourceId> maySetReturnFns;
 
     public EffectAnalyzer(IrPack pack) {
         this.pack = pack;
         this.fnEffects = computeFixedPoint(pack);
+        this.maySetReturnFns = computeMaySetReturnFns(pack);
     }
 
     public EffectSummary functionEffect(ResourceId id) {
         return fnEffects.getOrDefault(id, EffectSummary.OPAQUE_BARRIER);
+    }
+
+    /**
+     * Returns {@code true} if invoking function {@code id} may set {@code state.hasReturned = true}
+     * (either via explicit {@code /return}, an opaque/vanilla action command, or macro instantiation
+     * failure). Fails closed ({@code true}) for unknown/missing functions or non-{@code PLAIN} targets.
+     */
+    public boolean calleeMaySetReturn(ResourceId id) {
+        if (id == null || pack == null) return true;
+        IrFunction fn = pack.function(id);
+        if (fn == null || fn.kind() != FunctionKind.PLAIN) return true;
+        return maySetReturnFns.contains(id);
+    }
+
+    /**
+     * Returns {@code true} if invoking {@code target} may set {@code state.hasReturned = true}.
+     * Fails closed ({@code true}) for unknown tags, macro targets (whose instantiation may fail),
+     * and dynamic targets.
+     */
+    public boolean calleeMaySetReturn(Callee target) {
+        if (target == null || pack == null) return true;
+        return switch (target) {
+            case Callee.Direct d -> calleeMaySetReturn(d.target());
+            case Callee.Tag t -> {
+                if (!pack.isTagKnown(t.tagId())) yield true;
+                for (ResourceId tid : pack.tagTargets(t.tagId())) {
+                    if (calleeMaySetReturn(tid)) yield true;
+                }
+                yield false;
+            }
+            case Callee.ParamMacro ignored -> true;
+            case Callee.DynamicMacro ignored -> true;
+            case Callee.TagMacro ignored -> true;
+            case Callee.DynamicTarget ignored -> true;
+        };
+    }
+
+    private static Set<ResourceId> computeMaySetReturnFns(IrPack pack) {
+        if (pack == null || pack.functions().isEmpty()) return Set.of();
+        Set<ResourceId> result = null;
+        for (IrFunction fn : pack.functions().values()) {
+            if (fn.kind() != FunctionKind.PLAIN || regionMayDirectlySetReturn(fn.body(), pack)) {
+                if (result == null) result = new HashSet<>();
+                result.add(fn.id());
+            }
+        }
+        return result == null ? Set.of() : Set.copyOf(result);
+    }
+
+    private static boolean regionMayDirectlySetReturn(Region region, IrPack pack) {
+        if (region == null) return false;
+        for (IrOp op : region.ops()) {
+            if (op instanceof IrOp.Return) {
+                return true;
+            }
+            if (op instanceof IrOp.Intrinsic intr) {
+                OpDesc d = intr.desc();
+                if (d == OpRegistry.OPAQUE_ACTION
+                        || d == OpRegistry.MACRO_TEMPLATE_LINE
+                        || d == OpRegistry.VANILLA_ACTION_CMD
+                        || d == OpRegistry.TEMPLATE_ACTION_CMD
+                        || d.computeEffect(intr.args(), pack).mayReturn()) {
+                    return true;
+                }
+            }
+            for (Region child : op.childRegions()) {
+                if (regionMayDirectlySetReturn(child, pack)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     public Map<ResourceId, EffectSummary> allFunctionEffects() {

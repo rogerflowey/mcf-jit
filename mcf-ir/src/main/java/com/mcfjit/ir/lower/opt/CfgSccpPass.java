@@ -430,6 +430,10 @@ public final class CfgSccpPass {
             case LoweredInst.CtxSave ignored -> {}
             case LoweredInst.CtxMaterialize ignored -> {}
             case LoweredInst.SetLastResult ignored -> {}
+            case LoweredInst.ReadLastResult ignored -> {
+                for (LocalSsaForm.SsaValue dv : defs) updateLattice(dv, LatticeVal.BOTTOM, lattice, ssaWorklist);
+            }
+            case LoweredInst.WriteLastResult ignored -> {}
             case LoweredInst.LoopMarkIter ignored -> {}
             case LoweredInst.ExitInst ignored -> {}
         }

@@ -386,4 +386,9 @@ abstract class AbstractTier4MacroController<S, C extends AbstractTier4MacroContr
     public int pendingAsyncCompiles() {
         return pendingAsyncCompiles.get();
     }
+
+    /** Records a direct {@link java.lang.invoke.MutableCallSite}-dispatched Tier-4 hit. */
+    public void recordDirectHit() {
+        tier4Hits.increment();
+    }
 }

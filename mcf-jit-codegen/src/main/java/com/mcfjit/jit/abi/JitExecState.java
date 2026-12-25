@@ -366,6 +366,57 @@ public final class JitExecState {
         }
     }
 
+    /**
+     * Lightweight reset for consecutive top-level members in a {@code #minecraft:tick} / tag batch,
+     * preserving pooled reusable views, callbacks, and {@link #runtimeHost} while giving each member
+     * a completely fresh quota, fork limit, return state, and cache boundary.
+     */
+    public void resetForNextBatchMember(int maxQuota, int maxForks, Object newBaseSource) {
+        this.remainingQuota = maxQuota;
+        this.remainingForks = maxForks;
+        this.forkLimit = maxForks;
+        this.callDepth = 0;
+        if (this.safeStackDepth <= 0) {
+            this.safeStackDepth = DEFAULT_SAFE_STACK_DEPTH;
+        }
+        this.returnValue = 0;
+        this.returnSuccess = false;
+        this.hasReturned = false;
+        this.returnRunTagCall = false;
+        this.strictQuota = false;
+        this.lastResult = 0;
+        this.lastSuccess = false;
+        this.matX = 0;
+        this.matY = 0;
+        this.matZ = 0;
+        this.matYaw = 0;
+        this.matPitch = 0;
+        this.matExecutor = null;
+        this.matLevel = null;
+        this.matAnchor = AnchorKind.FEET.flagBit();
+        this.baseSource = newBaseSource;
+        this.executionContext = null;
+        this.lootContext = null;
+        if (this.reusableResultCallback instanceof ResettableCallback rc) {
+            rc.resetForPool();
+        } else {
+            this.reusableResultCallback = null;
+        }
+        if (this.reusableFrameControl instanceof ResettableCallback rc) {
+            rc.resetForPool();
+        } else {
+            this.reusableFrameControl = null;
+        }
+        invalidateBlockCache();
+        invalidateCssCache();
+        invalidatePermCache();
+        scrubMutableCssViews();
+        scrubReusableLootCtxPool();
+        if (this.spillDepth > 0 || this.spillLevel != null) {
+            drainAndClearShadowSpill();
+        }
+    }
+
     public void reset(int maxQuota, int maxForks, boolean strictQuota) {
         this.remainingQuota = maxQuota;
         this.remainingForks = maxForks;

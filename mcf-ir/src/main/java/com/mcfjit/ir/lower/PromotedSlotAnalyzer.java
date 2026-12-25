@@ -1,6 +1,8 @@
 package com.mcfjit.ir.lower;
 
+import com.mcfjit.ir.analysis.CallGraph;
 import com.mcfjit.ir.model.*;
+import com.mcfjit.ir.pass.FunctionInlinePass;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -26,12 +28,28 @@ public final class PromotedSlotAnalyzer {
      * (loop accesses weighted &times;8, straight-line accesses &times;1).
      */
     public static List<ScoreSlot> analyzePromotableSlots(IrFunction fn, IrPack pack) {
+        return analyzePromotableSlots(fn, pack, false);
+    }
+
+    /**
+     * Discovers promotable named {@code DUMMY} score slots across {@code fn} and, when
+     * {@code includeInlinableCallees} is enabled, across all non-recursive Layer-2 CFG-inlinable
+     * static callees so caller and inlined callees share a single unified promoted register file
+     * with exact whole-tree aliasing exclusion.
+     */
+    public static List<ScoreSlot> analyzePromotableSlots(IrFunction fn, IrPack pack, boolean includeInlinableCallees) {
         Map<ScoreSlot, Integer> weights = new LinkedHashMap<>();
         Set<String> entityAliasedObjectives = new HashSet<>();
         Set<String> allHolderAliasedObjectives = new HashSet<>();
         boolean[] anyAllObjectivesEntityAliased = new boolean[1];
         boolean[] anyAllObjectivesAllHolderAliased = new boolean[1];
-        collectPromotableRegion(fn.body(), pack, weights,
+        CallGraph callGraph = (includeInlinableCallees && pack != null) ? CallGraph.build(pack) : null;
+        Set<ResourceId> activeStack = new HashSet<>();
+        if (fn.id() != null) activeStack.add(fn.id());
+        int initialEstBytes = includeInlinableCallees ? FunctionInlinePass.estimateRegionBytes(fn.body()) : 0;
+        boolean callerStartedOversized = initialEstBytes > SemanticToCfgLowerer.MAX_COMBINED_INLINE_BYTES;
+        int[] inlinedBudget = new int[]{0, initialEstBytes, callerStartedOversized ? 1 : 0};
+        collectPromotableRegion(fn.body(), pack, callGraph, activeStack, 0, inlinedBudget, weights,
                 entityAliasedObjectives, allHolderAliasedObjectives,
                 anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, 1);
         List<Map.Entry<ScoreSlot, Integer>> ranked = new ArrayList<>();
@@ -63,6 +81,10 @@ public final class PromotedSlotAnalyzer {
     private static void collectPromotableRegion(
             Region region,
             IrPack pack,
+            CallGraph callGraph,
+            Set<ResourceId> activeStack,
+            int inlineDepth,
+            int[] inlinedOpsBudget,
             Map<ScoreSlot, Integer> out,
             Set<String> entityAliasedObjectives,
             Set<String> allHolderAliasedObjectives,
@@ -76,21 +98,26 @@ public final class PromotedSlotAnalyzer {
             if (op instanceof IrOp.If g) {
                 collectPromotableExpr(g.cond(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
                         anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
-                collectPromotableRegion(g.thenBody(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                collectPromotableRegion(g.thenBody(), pack, callGraph, activeStack, inlineDepth, inlinedOpsBudget, out,
+                        entityAliasedObjectives, allHolderAliasedObjectives,
                         anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
-                collectPromotableRegion(g.elseBody(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                collectPromotableRegion(g.elseBody(), pack, callGraph, activeStack, inlineDepth, inlinedOpsBudget, out,
+                        entityAliasedObjectives, allHolderAliasedObjectives,
                         anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
             } else if (op instanceof IrOp.Switch sw) {
                 collectPromotableExpr(sw.scrutinee(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
                         anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
                 for (IrOp.SwitchCase sc : sw.cases()) {
-                    collectPromotableRegion(sc.body(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    collectPromotableRegion(sc.body(), pack, callGraph, activeStack, inlineDepth, inlinedOpsBudget, out,
+                            entityAliasedObjectives, allHolderAliasedObjectives,
                             anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
                 }
-                collectPromotableRegion(sw.defaultBody(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                collectPromotableRegion(sw.defaultBody(), pack, callGraph, activeStack, inlineDepth, inlinedOpsBudget, out,
+                        entityAliasedObjectives, allHolderAliasedObjectives,
                         anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
             } else if (op instanceof IrOp.Loop l) {
-                collectPromotableRegion(l.body(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                collectPromotableRegion(l.body(), pack, callGraph, activeStack, inlineDepth, inlinedOpsBudget, out,
+                        entityAliasedObjectives, allHolderAliasedObjectives,
                         anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, Math.min(64, weight * 8));
             } else if (op instanceof IrOp.Return r) {
                 if (r.value() != null) {
@@ -98,18 +125,21 @@ public final class PromotedSlotAnalyzer {
                             anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
                 }
                 if (r.isRunWrapper()) {
-                    collectPromotableRegion(r.runBody(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    collectPromotableRegion(r.runBody(), pack, callGraph, activeStack, inlineDepth, inlinedOpsBudget, out,
+                            entityAliasedObjectives, allHolderAliasedObjectives,
                             anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
                 }
             } else if (op instanceof IrOp.ForEachEntity f) {
-                collectPromotableRegion(f.body(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                collectPromotableRegion(f.body(), pack, callGraph, activeStack, inlineDepth, inlinedOpsBudget, out,
+                        entityAliasedObjectives, allHolderAliasedObjectives,
                         anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, Math.min(64, weight * 8));
             } else if (op instanceof IrOp.CaptureResult cr) {
                 if (cr.sink() instanceof StateLoc.Score sc) {
                     considerSlot(sc.slot(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
                             anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
                 }
-                collectPromotableRegion(cr.body(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                collectPromotableRegion(cr.body(), pack, callGraph, activeStack, inlineDepth, inlinedOpsBudget, out,
+                        entityAliasedObjectives, allHolderAliasedObjectives,
                         anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
             } else if (op instanceof IrOp.WriteState ws) {
                 if (ws.target() instanceof StateLoc.Score sc) {
@@ -127,7 +157,23 @@ public final class PromotedSlotAnalyzer {
                     collectPromotableExpr(a, pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
                             anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
                 }
+                if (callGraph != null && inlineDepth < SemanticToCfgLowerer.MAX_INLINE_DEPTH) {
+                    collectInlinableCallTarget(call.target(), call.args(), pack, callGraph, activeStack, inlineDepth,
+                            inlinedOpsBudget, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                            anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+                }
             } else if (op instanceof IrOp.Intrinsic intr) {
+                if (callGraph != null
+                        && inlineDepth < SemanticToCfgLowerer.MAX_INLINE_DEPTH
+                        && intr.desc() == OpRegistry.CALL_FUNCTION_PRED
+                        && !intr.args().isEmpty()
+                        && intr.args().get(0) instanceof Expr.Const con
+                        && con.value() instanceof Callee predCallee) {
+                    collectInlinableCallTarget(predCallee, List.of(), pack, callGraph, activeStack, inlineDepth,
+                            inlinedOpsBudget, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                            anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+                    continue;
+                }
                 if (intr.desc().equals(OpRegistry.SCORE_RESET_ALL)) {
                     ScoreHolder h = (!intr.args().isEmpty() && intr.args().get(0) instanceof Expr.Const ch
                             && ch.value() instanceof ScoreHolder sh) ? sh : null;
@@ -223,6 +269,74 @@ public final class PromotedSlotAnalyzer {
                 collectPromotableExpr(a, pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
                         anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
             }
+        }
+    }
+
+    private static void collectInlinableCallTarget(
+            Callee target,
+            List<Expr> callArgs,
+            IrPack pack,
+            CallGraph callGraph,
+            Set<ResourceId> activeStack,
+            int inlineDepth,
+            int[] inlinedOpsBudget,
+            Map<ScoreSlot, Integer> out,
+            Set<String> entityAliasedObjectives,
+            Set<String> allHolderAliasedObjectives,
+            boolean[] anyAllObjectivesEntityAliased,
+            boolean[] anyAllObjectivesAllHolderAliased,
+            int weight
+    ) {
+        if (target instanceof Callee.Direct d) {
+            visitInlinableCallee(d.target(), null, null, pack, callGraph, activeStack, inlineDepth,
+                    inlinedOpsBudget, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+        } else if (target instanceof Callee.Tag t && pack.isTagKnown(t.tagId())) {
+            List<ResourceId> targets = SemanticToCfgLowerer.resolveDevirtPlainTagTargets(t.tagId(), pack);
+            if (targets != null) {
+                for (ResourceId tid : targets) {
+                    visitInlinableCallee(tid, null, null, pack, callGraph, activeStack, inlineDepth,
+                            inlinedOpsBudget, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                            anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+                }
+            }
+        } else if (target instanceof Callee.ParamMacro pm) {
+            visitInlinableCallee(pm.target(), pm, callArgs, pack, callGraph, activeStack, inlineDepth,
+                    inlinedOpsBudget, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+        }
+    }
+
+    private static void visitInlinableCallee(
+            ResourceId targetId,
+            Callee.ParamMacro paramMacro,
+            List<Expr> callArgs,
+            IrPack pack,
+            CallGraph callGraph,
+            Set<ResourceId> activeStack,
+            int inlineDepth,
+            int[] inlinedOpsBudget,
+            Map<ScoreSlot, Integer> out,
+            Set<String> entityAliasedObjectives,
+            Set<String> allHolderAliasedObjectives,
+            boolean[] anyAllObjectivesEntityAliased,
+            boolean[] anyAllObjectivesAllHolderAliased,
+            int weight
+    ) {
+        IrFunction callee = SemanticToCfgLowerer.checkInlinableCallee(
+                targetId, paramMacro, callArgs, pack, callGraph, activeStack,
+                inlineDepth, weight > 1, inlinedOpsBudget[0], inlinedOpsBudget[1], inlinedOpsBudget[2] != 0);
+        if (callee == null) return;
+        int opCount = SemanticToCfgLowerer.weightedInlineCost(callee.body());
+        inlinedOpsBudget[0] += opCount;
+        inlinedOpsBudget[1] += SemanticToCfgLowerer.estimatedInlineByteDelta(callee.body());
+        activeStack.add(targetId);
+        try {
+            collectPromotableRegion(callee.body(), pack, callGraph, activeStack, inlineDepth + 1, inlinedOpsBudget,
+                    out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+        } finally {
+            activeStack.remove(targetId);
         }
     }
 

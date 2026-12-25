@@ -162,6 +162,17 @@ public final class CfgLicmPass {
                         case LoweredInst.CtxMaterialize ignored -> {}
                         case LoweredInst.QuotaCheck ignored -> {}
                         case LoweredInst.SetLastResult ignored -> {}
+                        case LoweredInst.ReadLastResult rlr -> {
+                            if (rlr.dstSuccessLocal() >= 0) {
+                                writtenLocals.add(rlr.dstSuccessLocal());
+                                localDefCountInLoop.merge(rlr.dstSuccessLocal(), 1, Integer::sum);
+                            }
+                            if (rlr.dstResultLocal() >= 0) {
+                                writtenLocals.add(rlr.dstResultLocal());
+                                localDefCountInLoop.merge(rlr.dstResultLocal(), 1, Integer::sum);
+                            }
+                        }
+                        case LoweredInst.WriteLastResult ignored -> {}
                         case LoweredInst.CondBranch ignored -> {}
                         case LoweredInst.SwitchInst ignored -> {}
                         case LoweredInst.Jump ignored -> {}
@@ -490,7 +501,7 @@ public final class CfgLicmPass {
             case LoweredInst.BranchIfCalleeReturned br -> new LoweredInst.BranchIfCalleeReturned(
                     br.returnedBlockId() == oldHeader ? newPreheader : br.returnedBlockId(),
                     br.noReturnBlockId() == oldHeader ? newPreheader : br.noReturnBlockId(),
-                    br.sourceLine());
+                    br.copyToLastResult(), br.clearStateReturn(), br.sourceLine());
             case LoweredInst.ForkLoopNext ignored -> term;
             case LoweredInst.ReturnInst ignored -> term;
             case LoweredInst.ExitInst ignored -> term;
@@ -504,6 +515,8 @@ public final class CfgLicmPass {
             case LoweredInst.IntrinsicInst ignored -> term;
             case LoweredInst.StoreCommit ignored -> term;
             case LoweredInst.SetLastResult ignored -> term;
+            case LoweredInst.ReadLastResult ignored -> term;
+            case LoweredInst.WriteLastResult ignored -> term;
             case LoweredInst.LoopMarkIter ignored -> term;
             case LoweredInst.CallInst ignored -> term;
         };
@@ -531,6 +544,11 @@ public final class CfgLicmPass {
             case LoweredInst.QuotaCheck ignored -> {}
             case LoweredInst.StoreCommit ignored -> {}
             case LoweredInst.SetLastResult ignored -> {}
+            case LoweredInst.ReadLastResult rlr -> {
+                if (rlr.dstSuccessLocal() >= 0) out.computeIfAbsent(rlr.dstSuccessLocal(), k -> new HashSet<>()).add(blockId);
+                if (rlr.dstResultLocal() >= 0) out.computeIfAbsent(rlr.dstResultLocal(), k -> new HashSet<>()).add(blockId);
+            }
+            case LoweredInst.WriteLastResult ignored -> {}
             case LoweredInst.CondBranch ignored -> {}
             case LoweredInst.SwitchInst ignored -> {}
             case LoweredInst.Jump ignored -> {}

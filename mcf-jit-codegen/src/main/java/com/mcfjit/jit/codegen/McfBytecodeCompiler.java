@@ -848,6 +848,10 @@ public final class McfBytecodeCompiler {
         if (inst instanceof LoweredInst.ReturnInst ri) {
             return exprHasIncompatibleUnboxedMacroArg(ri.value(), lf, holeTypes, false);
         }
+        if (inst instanceof LoweredInst.WriteLastResult wlr) {
+            return exprHasIncompatibleUnboxedMacroArg(wlr.success(), lf, holeTypes, false)
+                    || exprHasIncompatibleUnboxedMacroArg(wlr.result(), lf, holeTypes, false);
+        }
         return false;
     }
 
@@ -1031,6 +1035,9 @@ public final class McfBytecodeCompiler {
         }
         if (inst instanceof LoweredInst.ReturnInst ri) {
             return exprNeedsLazyMacroArray(ri.value());
+        }
+        if (inst instanceof LoweredInst.WriteLastResult wlr) {
+            return exprNeedsLazyMacroArray(wlr.success()) || exprNeedsLazyMacroArray(wlr.result());
         }
         return false;
     }
@@ -1385,7 +1392,7 @@ public final class McfBytecodeCompiler {
                 emitShadowSpillBarrier(ctx, insts, win, lastEmittedLine);
                 emittedAny = true;
                 LoweredInst.IntrinsicInst bi = (LoweredInst.IntrinsicInst) insts.get(win.barrierIdx());
-                if (mayTriggerOpaqueReturn(bi.desc())) {
+                if (mayTriggerOpaqueReturn(bi.desc()) && !bi.explicitReturnCheck()) {
                     pendingOpaqueReturn = true;
                 }
                 i = win.endExclusive() - 1;
@@ -1404,7 +1411,9 @@ public final class McfBytecodeCompiler {
             emitInst(ctx, inst);
             emittedAny = true;
 
-            if (inst instanceof LoweredInst.IntrinsicInst ii && mayTriggerOpaqueReturn(ii.desc())) {
+            if (inst instanceof LoweredInst.IntrinsicInst ii
+                    && mayTriggerOpaqueReturn(ii.desc())
+                    && !ii.explicitReturnCheck()) {
                 pendingOpaqueReturn = true;
             }
         }
@@ -1465,6 +1474,26 @@ public final class McfBytecodeCompiler {
         else if (inst instanceof LoweredInst.SetLastResult slr) {
             ExprBytecodeEmitter.pushInt(mv, slr.success() ? 1 : 0); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
             ExprBytecodeEmitter.pushInt(mv, slr.result()); mv.visitVarInsn(ISTORE, c.layout.lastResult);
+        } else if (inst instanceof LoweredInst.ReadLastResult rlr) {
+            if (rlr.dstSuccessLocal() >= 0) {
+                EmitTargetContext.LocalSlot sSlot = c.layout.irLocals.get(rlr.dstSuccessLocal());
+                if (sSlot != null) {
+                    mv.visitVarInsn(ILOAD, c.layout.lastSuccess);
+                    mv.visitVarInsn(ISTORE, sSlot.jvmSlot());
+                }
+            }
+            if (rlr.dstResultLocal() >= 0) {
+                EmitTargetContext.LocalSlot rSlot = c.layout.irLocals.get(rlr.dstResultLocal());
+                if (rSlot != null) {
+                    mv.visitVarInsn(ILOAD, c.layout.lastResult);
+                    mv.visitVarInsn(ISTORE, rSlot.jvmSlot());
+                }
+            }
+        } else if (inst instanceof LoweredInst.WriteLastResult wlr) {
+            ExprBytecodeEmitter.emitExprAsBool(c, wlr.success());
+            mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
+            ExprBytecodeEmitter.emitExprAsInt(c, wlr.result());
+            mv.visitVarInsn(ISTORE, c.layout.lastResult);
         } else if (inst instanceof LoweredInst.CondBranch cb) { emitCondBranch(c, cb); }
         else if (inst instanceof LoweredInst.SwitchInst sw) { emitSwitchInst(c, sw); }
         else if (inst instanceof LoweredInst.Jump j) { mv.visitJumpInsn(GOTO, c.blockLabels[j.targetBlockId()]); }
@@ -2536,6 +2565,58 @@ public final class McfBytecodeCompiler {
         mv.visitJumpInsn(IFEQ, c.blockLabels[flb.emptyBlockId()]);
 
         String st = abi.execStateInternalName();
+        if (flb.hoistedQuotaPerIter() >= 0) {
+            // Loop-header batched guard hoisting: clamp effective iteration count once to
+            // min(size, remainingForks[, remainingQuota]) and pre-deduct upfront!
+            mv.visitVarInsn(ALOAD, L_STATE);
+            mv.visitFieldInsn(GETFIELD, st, "remainingQuota", "I");
+            mv.visitInsn(DUP);
+            mv.visitVarInsn(ISTORE, c.layout.scratchInt1);
+            mv.visitJumpInsn(IFLE, c.blockLabels[flb.exitBlockId()]);
+
+            mv.visitVarInsn(ALOAD, L_STATE);
+            mv.visitFieldInsn(GETFIELD, st, "remainingForks", "I");
+            mv.visitInsn(DUP);
+            mv.visitVarInsn(ISTORE, c.layout.scratchInt0);
+            mv.visitJumpInsn(IFLE, c.blockLabels[flb.exitBlockId()]);
+
+            Label keepSizeForForks = new Label();
+            mv.visitVarInsn(ILOAD, c.layout.scratchInt0);
+            mv.visitVarInsn(ILOAD, sizeSlot);
+            mv.visitJumpInsn(IF_ICMPGE, keepSizeForForks);
+            mv.visitVarInsn(ILOAD, c.layout.scratchInt0);
+            mv.visitVarInsn(ISTORE, sizeSlot);
+            mv.visitLabel(keepSizeForForks);
+
+            if (flb.hoistedQuotaPerIter() > 0) {
+                Label keepSizeForQuota = new Label();
+                mv.visitVarInsn(ILOAD, c.layout.scratchInt1);
+                mv.visitVarInsn(ILOAD, sizeSlot);
+                mv.visitJumpInsn(IF_ICMPGE, keepSizeForQuota);
+                mv.visitVarInsn(ILOAD, c.layout.scratchInt1);
+                mv.visitVarInsn(ISTORE, sizeSlot);
+                mv.visitLabel(keepSizeForQuota);
+
+                mv.visitVarInsn(ALOAD, L_STATE);
+                mv.visitVarInsn(ILOAD, c.layout.scratchInt1);
+                mv.visitVarInsn(ILOAD, sizeSlot);
+                mv.visitInsn(ISUB);
+                mv.visitFieldInsn(PUTFIELD, st, "remainingQuota", "I");
+            }
+
+            mv.visitVarInsn(ALOAD, L_STATE);
+            mv.visitVarInsn(ILOAD, c.layout.scratchInt0);
+            mv.visitVarInsn(ILOAD, sizeSlot);
+            mv.visitInsn(ISUB);
+            mv.visitFieldInsn(PUTFIELD, st, "remainingForks", "I");
+
+            mv.visitInsn(ICONST_0);
+            mv.visitVarInsn(ISTORE, idxSlot);
+            emitLoadForkElementOnly(c, listSlot, idxSlot, flb.elemLocal());
+            mv.visitJumpInsn(GOTO, c.blockLabels[flb.bodyBlockId()]);
+            return;
+        }
+
         mv.visitVarInsn(ALOAD, L_STATE);
         mv.visitFieldInsn(GETFIELD, st, "remainingQuota", "I");
         mv.visitJumpInsn(IFLE, c.blockLabels[flb.exitBlockId()]);
@@ -2554,10 +2635,23 @@ public final class McfBytecodeCompiler {
         MethodVisitor mv = c.mv;
         int base = c.layout.forkLoopBase(fln.loopId());
         int listSlot = base, idxSlot = base + 1, sizeSlot = base + 2;
-        String st = abi.execStateInternalName();
 
-        mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "hasReturned", "Z");
-        mv.visitJumpInsn(IFNE, c.blockLabels[fln.exitBlockId()]);
+        if (fln.batchedGuards()) {
+            mv.visitIincInsn(idxSlot, 1);
+            mv.visitVarInsn(ILOAD, idxSlot);
+            mv.visitVarInsn(ILOAD, sizeSlot);
+            mv.visitJumpInsn(IF_ICMPGE, c.blockLabels[fln.exitBlockId()]);
+
+            emitLoadForkElementOnly(c, listSlot, idxSlot, fln.elemLocal());
+            mv.visitJumpInsn(GOTO, c.blockLabels[fln.bodyBlockId()]);
+            return;
+        }
+
+        String st = abi.execStateInternalName();
+        if (!fln.skipReturnCheck()) {
+            mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "hasReturned", "Z");
+            mv.visitJumpInsn(IFNE, c.blockLabels[fln.exitBlockId()]);
+        }
         mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "remainingQuota", "I");
         mv.visitJumpInsn(IFLE, c.blockLabels[fln.exitBlockId()]);
         mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "remainingForks", "I");
@@ -2580,6 +2674,11 @@ public final class McfBytecodeCompiler {
         mv.visitInsn(ICONST_1); mv.visitInsn(ISUB);
         mv.visitFieldInsn(PUTFIELD, abi.execStateInternalName(), "remainingForks", "I");
 
+        emitLoadForkElementOnly(c, listSlot, idxSlot, elemLocal);
+    }
+
+    private void emitLoadForkElementOnly(MethodEmitCtx c, int listSlot, int idxSlot, int elemLocal) {
+        MethodVisitor mv = c.mv;
         mv.visitVarInsn(ALOAD, listSlot);
         mv.visitVarInsn(ILOAD, idxSlot);
         mv.visitMethodInsn(INVOKEINTERFACE, "java/util/List", "get", "(I)Ljava/lang/Object;", true);
@@ -2593,7 +2692,9 @@ public final class McfBytecodeCompiler {
 
     private void emitCall(MethodEmitCtx c, LoweredInst.CallInst ci) {
         MethodVisitor mv = c.mv;
-        emitClearStateReturn(c);
+        if (ci.calleeMayReturn()) {
+            emitClearStateReturn(c);
+        }
 
         Callee target = ci.target();
         boolean markReturnRunTag = ci.returnRunMode()
@@ -2693,7 +2794,9 @@ public final class McfBytecodeCompiler {
             mv.visitFieldInsn(PUTFIELD, abi.execStateInternalName(), "returnRunTagCall", "Z");
         }
         if (!ci.captureResult()) {
-            emitClearStateReturn(c);
+            if (ci.calleeMayReturn()) {
+                emitClearStateReturn(c);
+            }
             if (ci.bailoutBlockId() >= 0) {
                 mv.visitVarInsn(ALOAD, L_STATE);
                 mv.visitFieldInsn(GETFIELD, abi.execStateInternalName(), "remainingQuota", "I");
@@ -2906,11 +3009,15 @@ public final class McfBytecodeCompiler {
         mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "hasReturned", "Z");
         mv.visitJumpInsn(IFEQ, c.blockLabels[br.noReturnBlockId()]);
 
-        mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "returnSuccess", "Z");
-        mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
-        mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "returnValue", "I");
-        mv.visitVarInsn(ISTORE, c.layout.lastResult);
-        emitClearStateReturn(c);
+        if (br.copyToLastResult()) {
+            mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "returnSuccess", "Z");
+            mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
+            mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "returnValue", "I");
+            mv.visitVarInsn(ISTORE, c.layout.lastResult);
+        }
+        if (br.clearStateReturn()) {
+            emitClearStateReturn(c);
+        }
         mv.visitJumpInsn(GOTO, c.blockLabels[br.returnedBlockId()]);
     }
 

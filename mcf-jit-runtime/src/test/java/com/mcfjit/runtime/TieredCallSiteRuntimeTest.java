@@ -1364,4 +1364,63 @@ public class TieredCallSiteRuntimeTest {
                     rt.tryExecuteCompiledSlot(slot, st, w, null, 0, 64, 0, 0, 0, 0, null, false));
         }
     }
+
+    @Test
+    void asyncClosureBatchCompilesNonInlinedCalleesUnderSingleSyncAll() throws Exception {
+        // Build callees exceeding Layer-2 CFG inline budget (> 160 ops each) so they remain CallInsts
+        StringBuilder leafSrc = new StringBuilder();
+        for (int i = 0; i < 180; i++) {
+            leafSrc.append("scoreboard players add #leaf s 1\n");
+        }
+        StringBuilder midSrc = new StringBuilder();
+        for (int i = 0; i < 180; i++) {
+            midSrc.append("scoreboard players add #mid s 1\n");
+        }
+        midSrc.append("function batch:leaf\n");
+
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("batch:leaf", leafSrc.toString())
+                .function("batch:mid", midSrc.toString())
+                .function("batch:root", """
+                        scoreboard players set #mid s 0
+                        scoreboard players set #leaf s 0
+                        function batch:mid
+                        """)
+                .build();
+
+        AtomicInteger fallbackCount = new AtomicInteger();
+        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
+                .tier1Threshold(1)
+                .asyncCompileOpThreshold(0)
+                .verifyBytecodeOnCompile(true)
+                .build();
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(pack),
+                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, ma) -> fallbackCount.incrementAndGet())) {
+            ResourceId rootId = ResourceId.parse("batch:root");
+            ResourceId midId = ResourceId.parse("batch:mid");
+            ResourceId leafId = ResourceId.parse("batch:leaf");
+
+            assertTrue(rt.requestAsyncCompile(rootId, false));
+            assertTrue(rt.awaitPendingCompilations(10_000));
+
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(rootId, false));
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(midId, false),
+                    "Non-inlined direct callee must be batch-compiled alongside async root");
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(leafId, false),
+                    "Transitive non-inlined callee must be batch-compiled in the same single syncAll batch");
+            assertEquals(2L, rt.batchCompiledCallees());
+            assertEquals(3, rt.compiledCount());
+
+            // Execute root: entire chain runs natively with ZERO Tier-0 fallback calls!
+            MockWorld w = new MockWorld();
+            JitExecState st = new JitExecState();
+            st.reset(65536, 65536, false);
+            assertEquals(ExecOutcome.EXECUTED_OK, rt.tryExecute(rootId, st, w, null, 0, 64, 0, 0, 0, 0));
+            assertEquals(0, fallbackCount.get(), "Batch-compiled call chain must execute with zero Tier-0 fallbacks");
+            assertEquals(180, w.getScore("#mid", "s"));
+            assertEquals(180, w.getScore("#leaf", "s"));
+        }
+    }
 }

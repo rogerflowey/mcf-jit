@@ -5,8 +5,8 @@ import com.mcfjit.ir.model.*;
 import java.util.List;
 
 /**
- * Layer 2 {@code LoweredCFG} instruction set for Orthogonal IR v2 — **20 orthogonal CFG instructions**
- * (down from 35 in IR v1!) with zero per-command instructions and zero pre-baked constant-pool remapping.
+ * Layer 2 {@code LoweredCFG} instruction set for Orthogonal IR v2 — **22 orthogonal CFG instructions**
+ * with zero per-command instructions and zero pre-baked constant-pool remapping.
  */
 public sealed interface LoweredInst permits
         LoweredInst.SlotLoad,
@@ -19,6 +19,8 @@ public sealed interface LoweredInst permits
         LoweredInst.IntrinsicInst,
         LoweredInst.StoreCommit,
         LoweredInst.SetLastResult,
+        LoweredInst.ReadLastResult,
+        LoweredInst.WriteLastResult,
         LoweredInst.CondBranch,
         LoweredInst.SwitchInst,
         LoweredInst.Jump,
@@ -69,7 +71,8 @@ public sealed interface LoweredInst permits
             int dstLocal,
             boolean captureResult,
             int sourceLine,
-            boolean returnRunMode
+            boolean returnRunMode,
+            boolean explicitReturnCheck
     ) implements LoweredInst {
         public IntrinsicInst(
                 OpDesc desc,
@@ -78,7 +81,18 @@ public sealed interface LoweredInst permits
                 boolean captureResult,
                 int sourceLine
         ) {
-            this(desc, args, dstLocal, captureResult, sourceLine, false);
+            this(desc, args, dstLocal, captureResult, sourceLine, false, false);
+        }
+
+        public IntrinsicInst(
+                OpDesc desc,
+                List<Expr> args,
+                int dstLocal,
+                boolean captureResult,
+                int sourceLine,
+                boolean returnRunMode
+        ) {
+            this(desc, args, dstLocal, captureResult, sourceLine, returnRunMode, false);
         }
     }
 
@@ -97,6 +111,18 @@ public sealed interface LoweredInst permits
     }
 
     record SetLastResult(boolean success, int result, int sourceLine) implements LoweredInst {}
+
+    /**
+     * Snapshots the method's implicit {@code lastSuccess} / {@code lastResult} registers into
+     * ordinary {@link StateLoc.Local} slots ({@code -1} skips either output).
+     */
+    record ReadLastResult(int dstSuccessLocal, int dstResultLocal, int sourceLine) implements LoweredInst {}
+
+    /**
+     * Writes arbitrary {@code BOOL} / {@code INT} expressions into the method's implicit
+     * {@code lastSuccess} / {@code lastResult} registers.
+     */
+    record WriteLastResult(Expr success, Expr result, int sourceLine) implements LoweredInst {}
 
     record CondBranch(
             Expr cond,
@@ -127,16 +153,44 @@ public sealed interface LoweredInst permits
             int bodyBlockId,
             int emptyBlockId,
             int exitBlockId,
-            int sourceLine
-    ) implements LoweredInst {}
+            int sourceLine,
+            int hoistedQuotaPerIter
+    ) implements LoweredInst {
+        public ForkLoopBegin(
+                int loopId,
+                SelectorPlan selector,
+                EntityRelation relation,
+                int elemLocal,
+                boolean snapshotRequired,
+                int bodyBlockId,
+                int emptyBlockId,
+                int exitBlockId,
+                int sourceLine
+        ) {
+            this(loopId, selector, relation, elemLocal, snapshotRequired,
+                    bodyBlockId, emptyBlockId, exitBlockId, sourceLine, -1);
+        }
+    }
 
     record ForkLoopNext(
             int loopId,
             int elemLocal,
             int bodyBlockId,
             int exitBlockId,
-            int sourceLine
-    ) implements LoweredInst {}
+            int sourceLine,
+            boolean skipReturnCheck,
+            boolean batchedGuards
+    ) implements LoweredInst {
+        public ForkLoopNext(
+                int loopId,
+                int elemLocal,
+                int bodyBlockId,
+                int exitBlockId,
+                int sourceLine
+        ) {
+            this(loopId, elemLocal, bodyBlockId, exitBlockId, sourceLine, false, false);
+        }
+    }
 
     /** Marks entry ({@code isFirstIter=true}) vs backedge ({@code isFirstIter=false}) for MC 1.20.3+ return propagation. */
     record LoopMarkIter(
@@ -161,7 +215,8 @@ public sealed interface LoweredInst permits
             boolean captureResult,
             int bailoutBlockId,
             int sourceLine,
-            boolean returnRunMode
+            boolean returnRunMode,
+            boolean calleeMayReturn
     ) implements LoweredInst {
         public CallInst(
                 Callee target,
@@ -174,15 +229,36 @@ public sealed interface LoweredInst permits
                 int sourceLine
         ) {
             this(target, args, callSiteId, macroDesc, prepackedStaticMacroArgs,
-                    captureResult, bailoutBlockId, sourceLine, false);
+                    captureResult, bailoutBlockId, sourceLine, false, true);
+        }
+
+        public CallInst(
+                Callee target,
+                List<Expr> args,
+                int callSiteId,
+                SemanticToCfgLowerer.MacroCallDesc macroDesc,
+                Object[] prepackedStaticMacroArgs,
+                boolean captureResult,
+                int bailoutBlockId,
+                int sourceLine,
+                boolean returnRunMode
+        ) {
+            this(target, args, callSiteId, macroDesc, prepackedStaticMacroArgs,
+                    captureResult, bailoutBlockId, sourceLine, returnRunMode, true);
         }
     }
 
     record BranchIfCalleeReturned(
             int returnedBlockId,
             int noReturnBlockId,
+            boolean copyToLastResult,
+            boolean clearStateReturn,
             int sourceLine
-    ) implements LoweredInst {}
+    ) implements LoweredInst {
+        public BranchIfCalleeReturned(int returnedBlockId, int noReturnBlockId, int sourceLine) {
+            this(returnedBlockId, noReturnBlockId, true, true, sourceLine);
+        }
+    }
 
     record ReturnInst(
             Expr value,

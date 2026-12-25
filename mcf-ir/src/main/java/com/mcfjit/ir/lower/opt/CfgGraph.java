@@ -166,6 +166,8 @@ public final class CfgGraph {
             case LoweredInst.IntrinsicInst ignored -> false;
             case LoweredInst.StoreCommit ignored -> false;
             case LoweredInst.SetLastResult ignored -> false;
+            case LoweredInst.ReadLastResult ignored -> false;
+            case LoweredInst.WriteLastResult ignored -> false;
             case LoweredInst.LoopMarkIter ignored -> false;
             case LoweredInst.CallInst ignored -> false;
         };
@@ -184,6 +186,8 @@ public final class CfgGraph {
             case LoweredInst.IntrinsicInst ignored -> -1;
             case LoweredInst.StoreCommit ignored -> -1;
             case LoweredInst.SetLastResult ignored -> -1;
+            case LoweredInst.ReadLastResult ignored -> -1;
+            case LoweredInst.WriteLastResult ignored -> -1;
             case LoweredInst.CondBranch ignored -> -1;
             case LoweredInst.SwitchInst ignored -> -1;
             case LoweredInst.Jump ignored -> -1;
@@ -238,6 +242,8 @@ public final class CfgGraph {
             case LoweredInst.IntrinsicInst ignored -> new int[0];
             case LoweredInst.StoreCommit ignored -> new int[0];
             case LoweredInst.SetLastResult ignored -> new int[0];
+            case LoweredInst.ReadLastResult ignored -> new int[0];
+            case LoweredInst.WriteLastResult ignored -> new int[0];
             case LoweredInst.LoopMarkIter ignored -> new int[0];
             case LoweredInst.CallInst ignored -> new int[0];
         };
@@ -259,12 +265,14 @@ public final class CfgGraph {
             case LoweredInst.ForkLoopBegin flb -> new LoweredInst.ForkLoopBegin(
                     flb.loopId(), flb.selector(), flb.relation(), flb.elemLocal(), flb.snapshotRequired(),
                     remap.applyAsInt(flb.bodyBlockId()), remap.applyAsInt(flb.emptyBlockId()),
-                    remap.applyAsInt(flb.exitBlockId()), flb.sourceLine());
+                    remap.applyAsInt(flb.exitBlockId()), flb.sourceLine(), flb.hoistedQuotaPerIter());
             case LoweredInst.ForkLoopNext fln -> new LoweredInst.ForkLoopNext(
                     fln.loopId(), fln.elemLocal(), remap.applyAsInt(fln.bodyBlockId()),
-                    remap.applyAsInt(fln.exitBlockId()), fln.sourceLine());
+                    remap.applyAsInt(fln.exitBlockId()), fln.sourceLine(),
+                    fln.skipReturnCheck(), fln.batchedGuards());
             case LoweredInst.BranchIfCalleeReturned br -> new LoweredInst.BranchIfCalleeReturned(
-                    remap.applyAsInt(br.returnedBlockId()), remap.applyAsInt(br.noReturnBlockId()), br.sourceLine());
+                    remap.applyAsInt(br.returnedBlockId()), remap.applyAsInt(br.noReturnBlockId()),
+                    br.copyToLastResult(), br.clearStateReturn(), br.sourceLine());
             case LoweredInst.ReturnInst ri -> new LoweredInst.ReturnInst(
                     ri.value(), ri.isFail(), ri.fromLastResult(), ri.nonPropLoopId(),
                     remap.applyAsInt(ri.nonPropLoopExitBlockId()), remap.applyAsInt(ri.exitBlockId()), ri.sourceLine());
@@ -272,7 +280,8 @@ public final class CfgGraph {
                     qc.weight(), remap.applyAsInt(qc.bailoutBlockId()), qc.strictOnly(), qc.unconditional(), qc.sourceLine());
             case LoweredInst.CallInst ci -> new LoweredInst.CallInst(
                     ci.target(), ci.args(), ci.callSiteId(), ci.macroDesc(), ci.prepackedStaticMacroArgs(),
-                    ci.captureResult(), remap.applyAsInt(ci.bailoutBlockId()), ci.sourceLine(), ci.returnRunMode());
+                    ci.captureResult(), remap.applyAsInt(ci.bailoutBlockId()), ci.sourceLine(),
+                    ci.returnRunMode(), ci.calleeMayReturn());
             case LoweredInst.ExitInst ignored -> inst;
             case LoweredInst.SlotLoad ignored -> inst;
             case LoweredInst.SlotFlush ignored -> inst;
@@ -283,6 +292,8 @@ public final class CfgGraph {
             case LoweredInst.IntrinsicInst ignored -> inst;
             case LoweredInst.StoreCommit ignored -> inst;
             case LoweredInst.SetLastResult ignored -> inst;
+            case LoweredInst.ReadLastResult ignored -> inst;
+            case LoweredInst.WriteLastResult ignored -> inst;
             case LoweredInst.LoopMarkIter lm -> new LoweredInst.LoopMarkIter(
                     lm.loopId(), lm.isFirstIter(), lm.propagateReturn(),
                     lm.loopExitBlockId() >= 0 ? remap.applyAsInt(lm.loopExitBlockId()) : -1,

@@ -132,6 +132,9 @@ public final class CfgDsePass {
                     localToBit.putIfAbsent(flb.elemLocal(), localToBit.size());
                 } else if (inst instanceof LoweredInst.ForkLoopNext fln) {
                     localToBit.putIfAbsent(fln.elemLocal(), localToBit.size());
+                } else if (inst instanceof LoweredInst.ReadLastResult rlr) {
+                    if (rlr.dstSuccessLocal() >= 0) localToBit.putIfAbsent(rlr.dstSuccessLocal(), localToBit.size());
+                    if (rlr.dstResultLocal() >= 0) localToBit.putIfAbsent(rlr.dstResultLocal(), localToBit.size());
                 } else if (inst instanceof LoweredInst.ReturnInst ri && ri.nonPropLoopId() >= 0) {
                     if (nonPropLoopExits == null) nonPropLoopExits = new HashSet<>(2);
                     nonPropLoopExits.add(ri.nonPropLoopExitBlockId());
@@ -275,6 +278,17 @@ public final class CfgDsePass {
                     int bit = localToBit.get(fln.elemLocal());
                     lk.set(bit);
                     lu.clear(bit);
+                } else if (inst instanceof LoweredInst.ReadLastResult rlr) {
+                    if (rlr.dstSuccessLocal() >= 0) {
+                        int bit = localToBit.get(rlr.dstSuccessLocal());
+                        lk.set(bit);
+                        lu.clear(bit);
+                    }
+                    if (rlr.dstResultLocal() >= 0) {
+                        int bit = localToBit.get(rlr.dstResultLocal());
+                        lk.set(bit);
+                        lu.clear(bit);
+                    }
                 }
 
                 // GEN uses
@@ -663,6 +677,18 @@ public final class CfgDsePass {
                 } else if (inst instanceof LoweredInst.ForkLoopNext fln) {
                     liveLoc.clear(localToBit.get(fln.elemLocal()));
                     overwrittenEntityMasks.clear();
+                } else if (inst instanceof LoweredInst.ReadLastResult rlr) {
+                    int sBit = rlr.dstSuccessLocal() >= 0 ? localToBit.get(rlr.dstSuccessLocal()) : -1;
+                    int rBit = rlr.dstResultLocal() >= 0 ? localToBit.get(rlr.dstResultLocal()) : -1;
+                    boolean sLive = sBit >= 0 && liveLoc.get(sBit);
+                    boolean rLive = rBit >= 0 && liveLoc.get(rBit);
+                    if (!sLive && !rLive) {
+                        drop[j] = true;
+                        blockDropped++;
+                        continue;
+                    }
+                    if (sBit >= 0) liveLoc.clear(sBit);
+                    if (rBit >= 0) liveLoc.clear(rBit);
                 } else if (inst instanceof LoweredInst.CallInst || inst instanceof LoweredInst.ReturnInst
                         || inst instanceof LoweredInst.ExitInst || inst instanceof LoweredInst.QuotaCheck
                         || inst instanceof LoweredInst.BranchIfCalleeReturned) {
@@ -742,6 +768,7 @@ public final class CfgDsePass {
                 } else if (inst instanceof LoweredInst.CallInst ci) {
                     bailMap = addBailout(bailMap, ci.bailoutBlockId(), ~clearMask, setMask);
                 } else if (inst instanceof LoweredInst.IntrinsicInst ii
+                        && !ii.explicitReturnCheck()
                         && (effArr[j].opaqueWorldBarrier() || mayTriggerOpaqueReturn(ii.desc()))) {
                     bailMap = addBailout(bailMap, exitId, ~clearMask, setMask);
                     if (nonPropLoopExits != null) {
@@ -977,6 +1004,9 @@ public final class CfgDsePass {
             case LoweredInst.QuotaCheck ignored -> 0L;
             case LoweredInst.StoreCommit ignored -> 0L;
             case LoweredInst.SetLastResult ignored -> 0L;
+            case LoweredInst.ReadLastResult ignored -> 0L;
+            case LoweredInst.WriteLastResult wlr ->
+                    collectExprPromotedReads(wlr.success(), fn) | collectExprPromotedReads(wlr.result(), fn);
             case LoweredInst.Jump ignored -> 0L;
             case LoweredInst.ForkLoopBegin ignored -> 0L;
             case LoweredInst.ForkLoopNext ignored -> 0L;
@@ -1114,6 +1144,9 @@ public final class CfgDsePass {
             case LoweredInst.CtxRestore ignored -> {}
             case LoweredInst.CtxMaterialize ignored -> {}
             case LoweredInst.SetLastResult ignored -> {}
+            case LoweredInst.ReadLastResult ignored -> {}
+            case LoweredInst.WriteLastResult ignored ->
+                    killConflictingInSummary(eff, trackedScores, trackedKeys, kill, gen, false);
             case LoweredInst.Jump ignored -> {}
             case LoweredInst.ForkLoopNext ignored -> {}
             case LoweredInst.LoopMarkIter ignored -> {}
@@ -1197,6 +1230,9 @@ public final class CfgDsePass {
             case LoweredInst.CtxRestore ignored -> {}
             case LoweredInst.CtxMaterialize ignored -> {}
             case LoweredInst.SetLastResult ignored -> {}
+            case LoweredInst.ReadLastResult ignored -> {}
+            case LoweredInst.WriteLastResult ignored ->
+                    removeConflictingScoresBitSet(eff, trackedScores, trackedKeys, mustOverwritten, false);
             case LoweredInst.Jump ignored -> {}
             case LoweredInst.ForkLoopNext ignored -> {}
             case LoweredInst.LoopMarkIter ignored -> {}

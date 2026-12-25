@@ -396,6 +396,13 @@ public final class LocalSsaForm {
             case LoweredInst.CtxMaterialize ignored -> List.of();
             case LoweredInst.QuotaCheck ignored -> List.of();
             case LoweredInst.SetLastResult ignored -> List.of();
+            case LoweredInst.ReadLastResult rlr -> {
+                List<SsaVar> out = new ArrayList<>(2);
+                if (rlr.dstSuccessLocal() >= 0) out.add(new SsaVar.LocalVar(rlr.dstSuccessLocal(), ValueType.BOOL));
+                if (rlr.dstResultLocal() >= 0) out.add(new SsaVar.LocalVar(rlr.dstResultLocal(), ValueType.INT));
+                yield out;
+            }
+            case LoweredInst.WriteLastResult ignored -> List.of();
             case LoweredInst.CondBranch ignored -> List.of();
             case LoweredInst.SwitchInst ignored -> List.of();
             case LoweredInst.Jump ignored -> List.of();
@@ -449,6 +456,11 @@ public final class LocalSsaForm {
             case LoweredInst.CtxRestore ignored -> {}
             case LoweredInst.QuotaCheck ignored -> {}
             case LoweredInst.SetLastResult ignored -> {}
+            case LoweredInst.ReadLastResult ignored -> {}
+            case LoweredInst.WriteLastResult wlr -> {
+                collectExprReadVars(wlr.success(), fn, out);
+                collectExprReadVars(wlr.result(), fn, out);
+            }
             case LoweredInst.Jump ignored -> {}
             case LoweredInst.ForkLoopNext ignored -> {}
             case LoweredInst.LoopMarkIter ignored -> {}
