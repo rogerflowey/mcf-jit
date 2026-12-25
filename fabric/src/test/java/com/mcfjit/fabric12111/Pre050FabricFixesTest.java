@@ -615,6 +615,20 @@ class Pre050FabricFixesTest {
         @Override public float mcfjit$getViewRange() { return 1.0f; }
         @Override public void mcfjit$setViewRange(float v) {}
         @Override public void mcfjit$setTransformation(com.mojang.math.Transformation t) {}
+        @Override public int mcfjit$getPosRotInterpolationDuration() { return 0; }
+        @Override public void mcfjit$setPosRotInterpolationDuration(int d) {}
+        @Override public float mcfjit$getShadowRadius() { return 0.0f; }
+        @Override public void mcfjit$setShadowRadius(float r) {}
+        @Override public float mcfjit$getShadowStrength() { return 1.0f; }
+        @Override public void mcfjit$setShadowStrength(float s) {}
+        @Override public float mcfjit$getWidth() { return 0.0f; }
+        @Override public void mcfjit$setWidth(float w) {}
+        @Override public float mcfjit$getHeight() { return 0.0f; }
+        @Override public void mcfjit$setHeight(float h) {}
+        @Override public int mcfjit$getGlowColorOverride() { return -1; }
+        @Override public void mcfjit$setGlowColorOverride(int c) {}
+        @Override public Display.BillboardConstraints mcfjit$getBillboardConstraints() { return Display.BillboardConstraints.FIXED; }
+        @Override public void mcfjit$setBillboardConstraints(Display.BillboardConstraints c) {}
     }
 
     private static final class TestItemDisplay extends Display.ItemDisplay {

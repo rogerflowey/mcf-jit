@@ -547,6 +547,20 @@ final class Pre050FabricFixesTest {
         @Override public float mcfjit$getViewRange() { return viewRange; }
         @Override public void mcfjit$setViewRange(float v) { viewRange = v; }
         @Override public void mcfjit$setTransformation(com.mojang.math.Transformation t) {}
+        @Override public int mcfjit$getPosRotInterpolationDuration() { return 0; }
+        @Override public void mcfjit$setPosRotInterpolationDuration(int v) {}
+        @Override public float mcfjit$getShadowRadius() { return 0.0f; }
+        @Override public void mcfjit$setShadowRadius(float v) {}
+        @Override public float mcfjit$getShadowStrength() { return 1.0f; }
+        @Override public void mcfjit$setShadowStrength(float v) {}
+        @Override public float mcfjit$getWidth() { return 0.0f; }
+        @Override public void mcfjit$setWidth(float v) {}
+        @Override public float mcfjit$getHeight() { return 0.0f; }
+        @Override public void mcfjit$setHeight(float v) {}
+        @Override public int mcfjit$getGlowColorOverride() { return -1; }
+        @Override public void mcfjit$setGlowColorOverride(int v) {}
+        @Override public Display.BillboardConstraints mcfjit$getBillboardConstraints() { return Display.BillboardConstraints.FIXED; }
+        @Override public void mcfjit$setBillboardConstraints(Display.BillboardConstraints c) {}
     }
 
     static final class StubChunkCache extends ServerChunkCache {

@@ -14,4 +14,7 @@ public interface AccessorEntityCustomData {
 
     @Accessor("customData")
     CustomData dpturbo$getCustomData();
+
+    @Accessor("customData")
+    void dpturbo$setCustomData(CustomData customData);
 }

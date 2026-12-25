@@ -789,6 +789,7 @@ public final class CommandDispatchRuntimeOps {
 
         List<String> boundNames = desc.boundArgNames();
 
+        boolean storageBorrowSafe = desc.argStorageBorrowSafe();
         for (int i = 0; i < targetParams.size(); i++) {
             String name = targetParams.get(i);
             int bIdx = boundNames.indexOf(name);
@@ -796,7 +797,8 @@ public final class CommandDispatchRuntimeOps {
                 out[i] = boundArgVals[bIdx];
             } else if (storageCmp != null) {
                 Tag t = storageCmp.get(name);
-                out[i] = t == null ? null : NbtRuntimeOps.mcTagToJava(t);
+                out[i] = t == null ? null : (storageBorrowSafe
+                        ? NbtRuntimeOps.mcTagToJavaReadOnly(t) : NbtRuntimeOps.mcTagToJava(t));
             } else if (entityCmp != null) {
                 Tag t = entityCmp.get(name);
                 out[i] = t == null ? null : NbtRuntimeOps.mcTagToJava(t);
@@ -820,8 +822,7 @@ public final class CommandDispatchRuntimeOps {
         if (!BlockRuntimeOps.isPosLoaded(level, pos)) return null;
         BlockEntity be = level.getBlockEntity(pos);
         if (be == null) return null;
-        CompoundTag full = be.saveWithFullMetadata(level.registryAccess());
-        Tag raw = (path == null || path.isEmpty()) ? full : NbtRuntimeOps.readMcTagPath(level, full, path, callerArgs, callerParams);
+        Tag raw = NbtRuntimeOps.readBlockEntityPathSingle(level, be, path, false, callerArgs, callerParams);
         return raw instanceof CompoundTag cmp ? cmp : null;
     }
 
@@ -1671,8 +1672,7 @@ public final class CommandDispatchRuntimeOps {
                 state.lastResult = 0;
                 return;
             }
-            CompoundTag full = be.saveWithFullMetadata(execLevel.registryAccess());
-            Tag raw = path.isEmpty() ? full : NbtRuntimeOps.readMcTagPath(execLevel, full, path);
+            Tag raw = NbtRuntimeOps.readBlockEntityPathSingle(execLevel, be, path, false, null, List.of());
             if (!(raw instanceof CompoundTag cmp)) {
                 state.lastSuccess = false;
                 state.lastResult = 0;
@@ -1849,7 +1849,7 @@ public final class CommandDispatchRuntimeOps {
         Entity exec = (Entity) state.matExecutor;
 
         CompoundTag argTag = buildMacroCallCompound(mgr.caches(), desc, execLevel, exec,
-                state.matX, state.matY, state.matZ, boundArgVals, callerArgs, callerParams);
+                state.matX, state.matY, state.matZ, boundArgVals, callerArgs, callerParams, true);
         if (argTag == null) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -1859,9 +1859,11 @@ public final class CommandDispatchRuntimeOps {
         state.hasReturned = false;
         state.returnSuccess = false;
         state.returnValue = 0;
+        boolean borrowSafe = desc.argStorageBorrowSafe()
+                && desc.argStorageNs() != null && desc.argEntityTarget() == null && desc.argBlockPos() == null;
         ExecOutcome outcome = mgr.tryInvokeFromRuntime(desc.target(), state, execLevel, exec,
                 state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
-                state.matAnchor, argTag, null, null, false, true);
+                state.matAnchor, argTag, null, null, false, true, borrowSafe);
         if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
             mgr.runVanillaSubFunction(desc.target(), state, execLevel, exec,
                     state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
@@ -1887,7 +1889,7 @@ public final class CommandDispatchRuntimeOps {
         Entity exec = (Entity) state.matExecutor;
 
         CompoundTag argTag = buildMacroCallCompound(mgr.caches(), desc, execLevel, exec,
-                state.matX, state.matY, state.matZ, boundArgVals, callerArgs, callerParams);
+                state.matX, state.matY, state.matZ, boundArgVals, callerArgs, callerParams, false);
         if (argTag == null) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -1909,12 +1911,13 @@ public final class CommandDispatchRuntimeOps {
             double x, double y, double z,
             Object[] boundArgVals,
             Object[] callerArgs,
-            List<String> callerParams
+            List<String> callerParams,
+            boolean singleFunctionCall
     ) {
         List<String> boundNames = desc.boundArgNames();
         boolean hasBoundVals = boundArgVals != null && !boundNames.isEmpty();
 
-        // Fast path: storage-only source -> avoid deep-copying an entire huge storage CompoundTag!
+        // Fast path: storage-only source -> zero-copy read-only pass-through whenever safe!
         if (desc.argStorageNs() != null && desc.argEntityTarget() == null && desc.argBlockPos() == null) {
             CompoundTag root = execLevel.getServer().getCommandStorage().get(caches.toMcId(desc.argStorageNs()));
             Tag raw = NbtRuntimeOps.readMcTagPath(execLevel, root,
@@ -1927,13 +1930,22 @@ public final class CommandDispatchRuntimeOps {
             }
             List<String> targetParams = desc.targetParamNames();
             if (!hasBoundVals) {
+                if (singleFunctionCall || desc.argStorageBorrowSafe()) {
+                    return cmp;
+                }
                 if (targetParams != null && !targetParams.isEmpty()) {
                     return copySelectedKeys(cmp, targetParams);
                 }
-                return cmp;
+                return cmp.copy();
             }
-            CompoundTag argTag = (targetParams != null && !targetParams.isEmpty())
-                    ? copySelectedKeys(cmp, targetParams) : cmp.copy();
+            CompoundTag argTag;
+            if (singleFunctionCall || desc.argStorageBorrowSafe()) {
+                argTag = (targetParams != null && !targetParams.isEmpty())
+                        ? shallowSelectKeys(cmp, targetParams) : shallowCopyCompound(cmp);
+            } else {
+                argTag = (targetParams != null && !targetParams.isEmpty())
+                        ? copySelectedKeys(cmp, targetParams) : cmp.copy();
+            }
             applyBoundMacroArgs(argTag, boundNames, boundArgVals);
             return argTag;
         }
@@ -1952,8 +1964,14 @@ public final class CommandDispatchRuntimeOps {
             Entity ent = SelectorRuntimeOps.resolveEntityRef(desc.argEntityTarget(), execLevel, exec, x, y, z, callerArgs, callerParams);
             if (ent != null) {
                 CompiledPath ep = desc.argEntityPath() == null ? CompiledPath.ROOT : desc.argEntityPath();
-                CompoundTag saved = NbtRuntimeOps.saveEntityForCompiledPath(ent, ep);
-                Tag raw = NbtRuntimeOps.readMcTagPath(execLevel, saved, ep, callerArgs, callerParams);
+                Tag fast = ep.hasDynamicSegments() ? null : NbtRuntimeOps.tryFastReadEntityNbtPath(execLevel, ent, ep, false);
+                Tag raw;
+                if (fast != null) {
+                    raw = fast;
+                } else {
+                    CompoundTag saved = NbtRuntimeOps.saveEntityForCompiledPath(ent, ep);
+                    raw = NbtRuntimeOps.readMcTagPath(execLevel, saved, ep, callerArgs, callerParams);
+                }
                 if (raw instanceof CompoundTag cmp) {
                     argTag.merge(cmp);
                 }
@@ -1970,9 +1988,8 @@ public final class CommandDispatchRuntimeOps {
             }
             BlockEntity be = execLevel.getBlockEntity(pos);
             if (be != null) {
-                CompoundTag btag = be.saveWithFullMetadata(execLevel.registryAccess());
-                CompiledPath p = desc.argBlockPath() == null ? CompiledPath.ROOT : desc.argBlockPath();
-                Tag raw = p.isEmpty() ? btag : NbtRuntimeOps.readMcTagPath(execLevel, btag, p, callerArgs, callerParams);
+                Tag raw = NbtRuntimeOps.readBlockEntityPathSingle(
+                        execLevel, be, desc.argBlockPath(), false, callerArgs, callerParams);
                 if (raw instanceof CompoundTag cmp) {
                     argTag.merge(cmp);
                 }
@@ -1998,10 +2015,33 @@ public final class CommandDispatchRuntimeOps {
             String k = keys.get(i);
             Tag v = src.get(k);
             if (v != null) {
-                subset.put(k, v.copy());
+                subset.put(k, NbtRuntimeOps.isImmutableTag(v) ? v : v.copy());
             }
         }
         return subset;
+    }
+
+    private static CompoundTag shallowSelectKeys(CompoundTag src, List<String> keys) {
+        CompoundTag subset = new CompoundTag();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            String k = keys.get(i);
+            Tag v = src.get(k);
+            if (v != null) {
+                subset.put(k, v);
+            }
+        }
+        return subset;
+    }
+
+    private static CompoundTag shallowCopyCompound(CompoundTag src) {
+        CompoundTag out = new CompoundTag();
+        for (String k : src.keySet()) {
+            Tag v = src.get(k);
+            if (v != null) {
+                out.put(k, v);
+            }
+        }
+        return out;
     }
 
     /**
@@ -2089,7 +2129,7 @@ public final class CommandDispatchRuntimeOps {
                     state.lastResult = 0;
                     return;
                 }
-                argTag = boundNames.isEmpty() ? blockCmp : blockCmp.copy();
+                argTag = boundNames.isEmpty() ? blockCmp : shallowCopyCompound(blockCmp);
             }
             if (!boundNames.isEmpty()) {
                 if (argTag == null) argTag = new CompoundTag();

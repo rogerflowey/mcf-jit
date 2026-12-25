@@ -2237,6 +2237,25 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             boolean storeSuccessMode,
             boolean propagateReturnToState
     ) {
+        return tryInvokeFromRuntime(fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags,
+                macroArgsTag, storeHolder, storeObj, storeSuccessMode, propagateReturnToState, false);
+    }
+
+    public ExecOutcome tryInvokeFromRuntime(
+            ResourceId fnId,
+            JitExecState state,
+            ServerLevel level,
+            Entity executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            @Nullable CompoundTag macroArgsTag,
+            @Nullable String storeHolder,
+            @Nullable String storeObj,
+            boolean storeSuccessMode,
+            boolean propagateReturnToState,
+            boolean borrowSafeMacroArgs
+    ) {
         if (!isEnabled() || isClosed() || fnId == null || state == null) {
             return ExecOutcome.PRE_EXEC_FALLBACK;
         }
@@ -2286,7 +2305,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             if (!hasArgs) return ExecOutcome.PRE_EXEC_FALLBACK;
             List<MacroParamSchema> schema = resolveMacroParamSchema(fnId, slotCompiled);
             if (schema != null) {
-                boundArgs = bindCompoundToMacroArgsStrict(schema, macroArgsTag);
+                boundArgs = bindCompoundToMacroArgsStrict(schema, macroArgsTag, borrowSafeMacroArgs);
                 if (boundArgs == null) {
                     return ExecOutcome.PRE_EXEC_FALLBACK;
                 }
@@ -3305,6 +3324,13 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     public static Object[] bindCompoundToMacroArgsStrict(
             @Nullable List<MacroParamSchema> params, @Nullable CompoundTag compound
     ) {
+        return bindCompoundToMacroArgsStrict(params, compound, false);
+    }
+
+    @Nullable
+    public static Object[] bindCompoundToMacroArgsStrict(
+            @Nullable List<MacroParamSchema> params, @Nullable CompoundTag compound, boolean borrowSafe
+    ) {
         if (params == null || compound == null) return null;
         if (params.isEmpty()) return EMPTY_ARGS;
         Object[] out = new Object[params.size()];
@@ -3314,7 +3340,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             if (t == null || !isTagCompatibleWithParam(t, param.type())) {
                 return null;
             }
-            out[i] = NbtRuntimeOps.mcTagToJava(t);
+            out[i] = borrowSafe ? NbtRuntimeOps.mcTagToJavaReadOnly(t) : NbtRuntimeOps.mcTagToJava(t);
         }
         return out;
     }

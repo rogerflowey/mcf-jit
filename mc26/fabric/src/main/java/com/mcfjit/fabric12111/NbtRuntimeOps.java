@@ -16,6 +16,7 @@ import net.minecraft.core.UUIDUtil;
 import net.minecraft.core.component.DataComponentMap;
 import net.minecraft.core.component.DataComponentPatch;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.*;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.ServerScoreboard;
@@ -25,18 +26,24 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
 import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.RandomizableContainer;
+import net.minecraft.world.entity.AgeableMob;
 import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.SlotAccess;
+import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.npc.villager.AbstractVillager;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.CustomData;
+import net.minecraft.world.level.BaseCommandBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.CommandBlockEntity;
 import net.minecraft.world.level.block.entity.RandomizableContainerBlockEntity;
+import net.minecraft.world.level.block.entity.SignBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.storage.CommandStorage;
 import net.minecraft.world.level.storage.TagValueInput;
@@ -61,6 +68,8 @@ public final class NbtRuntimeOps {
 
     private static final StorageOpKind[] STORAGE_OP_VALUES = StorageOpKind.values();
     private static final TagParser<Tag> NBT_TAG_PARSER = TagParser.create(NbtOps.INSTANCE);
+    private static final CompoundTag EMPTY_COMPOUND = new CompoundTag();
+    private static final Tag AMBIGUOUS_MATCH = EndTag.INSTANCE;
 
     private static final ThreadLocal<BlockPos.MutableBlockPos> TL_MUTABLE_POS =
             ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
@@ -197,13 +206,7 @@ public final class NbtRuntimeOps {
                 state.lastResult = 1;
                 return;
             }
-            List<Tag> matches = readAllMcTagPath(level, root, path, macroArgs, paramNames);
-            if (matches.size() != 1) {
-                state.lastSuccess = false;
-                state.lastResult = 0;
-                return;
-            }
-            Tag found = matches.get(0);
+            Tag found = readUniqueMcTagPath(level, root, path, macroArgs, paramNames);
             if (found == null || found instanceof EndTag) {
                 state.lastSuccess = false;
                 state.lastResult = 0;
@@ -224,36 +227,19 @@ public final class NbtRuntimeOps {
             return;
         }
         if (op == StorageOpKind.REMOVE) {
-            boolean ok;
-            if (path == null || path.isEmpty()
-                    || (!hasComplexSegment(path) && !hasInjectedDynamicSegment(path, macroArgs, paramNames))) {
-                ok = removeMcTagPath(level, root, path, macroArgs, paramNames);
-                if (ok) storage.set(storageId, root);
-            } else {
-                CompoundTag working = root.copy();
-                ok = removeMcTagPath(level, working, path, macroArgs, paramNames);
-                if (ok) storage.set(storageId, working);
-            }
+            boolean ok = removeMcTagPath(level, root, path, macroArgs, paramNames);
+            if (ok) storage.set(storageId, root);
             state.lastSuccess = ok;
             state.lastResult = ok ? 1 : 0;
             return;
         }
 
         int insertIdx = op == StorageOpKind.INSERT ? (int) scale : 0;
-        boolean simplePath = path == null || path.isEmpty()
-                || (!hasComplexSegment(path) && !hasInjectedDynamicSegment(path, macroArgs, paramNames));
         if (valueExprObj instanceof LinkedNbtLiteral lit) {
             Tag template = lit.templateTag();
             boolean owned = lit.immutableTag();
-            boolean ok;
-            if (simplePath) {
-                ok = modifyMcTagPath(level, root, path, op, template, insertIdx, owned, macroArgs, paramNames);
-                if (ok) storage.set(storageId, root);
-            } else {
-                CompoundTag working = root.copy();
-                ok = modifyMcTagPath(level, working, path, op, template, insertIdx, owned, macroArgs, paramNames);
-                if (ok) storage.set(storageId, working);
-            }
+            boolean ok = modifyMcTagPath(level, root, path, op, template, insertIdx, owned, macroArgs, paramNames);
+            if (ok) storage.set(storageId, root);
             state.lastSuccess = ok;
             state.lastResult = ok ? 1 : 0;
             return;
@@ -261,36 +247,31 @@ public final class NbtRuntimeOps {
         if (valueExprObj instanceof NbtValueExpr.Literal lit) {
             Tag template = resolveCachedLiteralTag(ServerRuntimeCaches.forState(state, level), lit.value());
             boolean owned = isImmutableTag(template);
-            boolean ok;
-            if (simplePath) {
-                ok = modifyMcTagPath(level, root, path, op, template, insertIdx, owned, macroArgs, paramNames);
-                if (ok) storage.set(storageId, root);
-            } else {
-                CompoundTag working = root.copy();
-                ok = modifyMcTagPath(level, working, path, op, template, insertIdx, owned, macroArgs, paramNames);
-                if (ok) storage.set(storageId, working);
-            }
+            boolean ok = modifyMcTagPath(level, root, path, op, template, insertIdx, owned, macroArgs, paramNames);
+            if (ok) storage.set(storageId, root);
             state.lastSuccess = ok;
             state.lastResult = ok ? 1 : 0;
             return;
         }
 
-        List<Tag> vals = evalMcNbtExprAll((NbtValueExpr) valueExprObj, level, exec, x, y, z, macroArgs, paramNames);
+        NbtValueExpr valExpr = (NbtValueExpr) valueExprObj;
+        List<Tag> vals = evalMcNbtExprAll(valExpr, level, exec, x, y, z, macroArgs, paramNames, false);
         if (vals.isEmpty()) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return;
         }
-        CompoundTag liveRoot = storage.get(storageId);
-        boolean ok;
-        if (simplePath) {
-            ok = modifyMcTagPathAll(level, liveRoot, path, op, vals, insertIdx, true, macroArgs, paramNames);
-            if (ok) storage.set(storageId, liveRoot);
-        } else {
-            CompoundTag working = liveRoot.copy();
-            ok = modifyMcTagPathAll(level, working, path, op, vals, insertIdx, true, macroArgs, paramNames);
-            if (ok) storage.set(storageId, working);
+        boolean ownedVals = isFreshOwnedNbtExpr(valExpr);
+        if (!ownedVals && vals.size() > 1 && valExpr instanceof NbtValueExpr.FromStorage fs) {
+            Identifier srcId = ServerRuntimeCaches.forState(state, level).toMcId(fs.ns());
+            if (storageId.equals(srcId)) {
+                vals = copyTagList(vals);
+                ownedVals = true;
+            }
         }
+        CompoundTag liveRoot = storage.get(storageId);
+        boolean ok = modifyMcTagPathAll(level, liveRoot, path, op, vals, insertIdx, ownedVals, macroArgs, paramNames);
+        if (ok) storage.set(storageId, liveRoot);
         state.lastSuccess = ok;
         state.lastResult = ok ? 1 : 0;
     }
@@ -344,18 +325,8 @@ public final class NbtRuntimeOps {
                 CommandStorage storage = level.getServer().getCommandStorage();
                 CompoundTag liveRoot = storage.get(sid);
                 Tag boxed = irNbtToMcTag(numType.boxScaled(val, scale));
-                CompiledPath p = st.path();
-                boolean simplePath = p == null || p.isEmpty()
-                        || (!hasComplexSegment(p) && !hasInjectedDynamicSegment(p, macroArgs, params));
-                if (simplePath) {
-                    if (modifyMcTagPath(level, liveRoot, p, StorageOpKind.SET, boxed, 0, true, macroArgs, params)) {
-                        storage.set(sid, liveRoot);
-                    }
-                } else {
-                    CompoundTag working = liveRoot.copy();
-                    if (modifyMcTagPath(level, working, p, StorageOpKind.SET, boxed, 0, true, macroArgs, params)) {
-                        storage.set(sid, working);
-                    }
+                if (modifyMcTagPath(level, liveRoot, st.path(), StorageOpKind.SET, boxed, 0, true, macroArgs, params)) {
+                    storage.set(sid, liveRoot);
                 }
             }
             case StateLoc.EntityField ef -> {
@@ -367,16 +338,16 @@ public final class NbtRuntimeOps {
             case StateLoc.EntityPath ep -> {
                 Entity e = SelectorRuntimeOps.resolveEntityRef(ep.entity(), level, exec, x, y, z, macroArgs, params);
                 if (e != null && !(e instanceof Player)) {
-                    UUID savedUuid = e.getUUID();
-                    TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
-                    e.saveWithoutId(out);
-                    CompoundTag full = out.buildResult();
                     Tag boxed = irNbtToMcTag(numType.boxScaled(val, scale));
-                    if (modifyMcTagPath(level, full, ep.path(), StorageOpKind.SET, boxed, 0, true, macroArgs, params)) {
-                        ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, e.registryAccess(), full);
-                        e.load(in);
-                        e.setUUID(savedUuid);
+                    int fastWrite = tryFastWriteEntityNbtPath(
+                            level, e, ep.path(), StorageOpKind.SET, boxed, null, 0, true, macroArgs, params);
+                    if (fastWrite >= 0) {
+                        return;
                     }
+                    String dstKey = ep.path().hasDynamicSegments()
+                            ? resolveDynamicTopKey(ep.path(), macroArgs, params) : extractTopLevelKey(ep.path());
+                    EntityNbtFilterBridge.modifyEntitySelectiveSingle(e, dstKey,
+                            working -> modifyMcTagPath(level, working, ep.path(), StorageOpKind.SET, boxed, 0, true, macroArgs, params));
                 }
             }
             case StateLoc.BlockPath bp -> commitBlockPathStore(level, x, y, z, bp, numType, scale, val, macroArgs, params);
@@ -406,11 +377,16 @@ public final class NbtRuntimeOps {
         if (!BlockRuntimeOps.isPosLoaded(level, pos)) return;
         BlockEntity be = level.getBlockEntity(pos);
         if (be == null) return;
-        CompoundTag full = be.saveWithFullMetadata(level.registryAccess());
         Tag boxed = irNbtToMcTag(numType.boxScaled(val, scale));
-        if (modifyMcTagPath(level, full, bp.path(), StorageOpKind.SET, boxed, 0, true, macroArgs, params)) {
-            saveBlockEntityNbt(level, pos, be, full);
+        int fastWrite = tryFastWriteBlockEntityNbtPath(
+                level, pos, be, bp.path(), StorageOpKind.SET, boxed, null, 0, true, macroArgs, params);
+        if (fastWrite >= 0) {
+            return;
         }
+        String topKey = bp.path().hasDynamicSegments()
+                ? resolveDynamicTopKey(bp.path(), macroArgs, params) : extractTopLevelKey(bp.path());
+        EntityNbtFilterBridge.modifyBlockEntitySelectiveSingle(level, pos, be, topKey,
+                working -> modifyMcTagPath(level, working, bp.path(), StorageOpKind.SET, boxed, 0, true, macroArgs, params));
     }
 
     static void commitBossbarStore(ServerLevel level, StateLoc.Bossbar bb, int val) {
@@ -444,17 +420,14 @@ public final class NbtRuntimeOps {
             state.lastResult = 1;
             return;
         }
+        if (!path.hasDynamicSegments() && tryFastReadEntityScalarResult(state, level, e, path, hasScale, scale)) {
+            return;
+        }
         Tag found = path.hasDynamicSegments()
                 ? null : tryFastReadEntityNbtPath(level, e, path, false);
         if (found == null) {
-            CompoundTag partial = saveEntityForCompiledPath(e, path);
-            List<Tag> matches = readAllMcTagPath(level, partial, path, macroArgs, params);
-            if (matches.size() != 1) {
-                state.lastSuccess = false;
-                state.lastResult = 0;
-                return;
-            }
-            found = matches.get(0);
+            CompoundTag partial = saveEntityForCompiledPath(e, path, macroArgs, params);
+            found = readUniqueMcTagPath(level, partial, path, macroArgs, params);
         }
         if (found == null || found instanceof EndTag) {
             state.lastSuccess = false;
@@ -498,55 +471,47 @@ public final class NbtRuntimeOps {
             singleLiteral = resolveCachedLiteralTag(ServerRuntimeCaches.forState(state, level), lit.value());
             singleOwned = isImmutableTag(singleLiteral);
         } else {
-            vals = evalMcNbtExprAll((NbtValueExpr) valExprObj, level, exec, x, y, z, macroArgs, params);
+            NbtValueExpr valExpr = (NbtValueExpr) valExprObj;
+            vals = evalMcNbtExprAll(valExpr, level, exec, x, y, z, macroArgs, params, false);
             if (vals.isEmpty()) {
                 state.lastSuccess = false;
                 state.lastResult = 0;
                 return;
             }
+            singleOwned = isFreshOwnedNbtExpr(valExpr);
         }
         CompiledPath path = (CompiledPath) pathObj;
         StorageOpKind op = STORAGE_OP_VALUES[opOrd];
-        UUID savedUuid = e.getUUID();
-
-        String dstKey = (!path.hasDynamicSegments()
-                && TurboConfig.isNbtFilterEnabled(level != null ? level.getServer() : null))
-                ? extractTopLevelKey(path) : null;
-        if (dstKey != null) {
-            CompoundTag partialDst = EntityNbtFilterBridge.saveForTopKey(e, dstKey);
-            boolean changed = singleLiteral != null
-                    ? modifyMcTagPath(level, partialDst, path, op, singleLiteral, insertIdx, singleOwned, macroArgs, params)
-                    : modifyMcTagPathAll(level, partialDst, path, op, vals, insertIdx, true, macroArgs, params);
-            if (!changed) {
-                state.lastSuccess = false;
-                state.lastResult = 0;
-                return;
+        int fastWrite = tryFastWriteEntityNbtPath(
+                level, e, path, op, singleLiteral, vals, insertIdx, singleOwned, macroArgs, params);
+        if (fastWrite >= 0) {
+            if (fastWrite == 1) {
+                state.invalidateCssCache();
             }
-            TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
-            e.saveWithoutId(out);
-            CompoundTag full = out.buildResult();
-            Tag updatedTop = partialDst.get(dstKey);
-            if (updatedTop != null) full.put(dstKey, updatedTop);
-            else full.remove(dstKey);
-            ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, e.registryAccess(), full);
-            e.load(in);
-            e.setUUID(savedUuid);
-            state.invalidateCssCache();
-            state.lastSuccess = true;
-            state.lastResult = 1;
+            state.lastSuccess = fastWrite == 1;
+            state.lastResult = fastWrite;
             return;
         }
-
-        TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
-        e.saveWithoutId(out);
-        CompoundTag full = out.buildResult();
-        boolean ok = singleLiteral != null
-                ? modifyMcTagPath(level, full, path, op, singleLiteral, insertIdx, singleOwned, macroArgs, params)
-                : modifyMcTagPathAll(level, full, path, op, vals, insertIdx, true, macroArgs, params);
+        final Tag fSingle = singleLiteral;
+        final List<Tag> fVals = vals;
+        final boolean fOwned = singleOwned;
+        boolean ok;
+        if ((path == null || path.isEmpty()) && op == StorageOpKind.MERGE) {
+            Tag mergeSrc = fSingle != null ? fSingle : (fVals != null && fVals.size() == 1 ? fVals.get(0) : null);
+            Set<String> mergeKeys = (mergeSrc instanceof CompoundTag mc) ? mc.keySet() : null;
+            ok = EntityNbtFilterBridge.modifyEntitySelective(e, mergeKeys, working ->
+                    fSingle != null
+                            ? modifyMcTagPath(level, working, path, op, fSingle, insertIdx, fOwned, macroArgs, params)
+                            : modifyMcTagPathAll(level, working, path, op, fVals, insertIdx, fOwned, macroArgs, params));
+        } else {
+            String dstKey = (path != null && path.hasDynamicSegments())
+                    ? resolveDynamicTopKey(path, macroArgs, params) : extractTopLevelKey(path);
+            ok = EntityNbtFilterBridge.modifyEntitySelectiveSingle(e, dstKey, working ->
+                    fSingle != null
+                            ? modifyMcTagPath(level, working, path, op, fSingle, insertIdx, fOwned, macroArgs, params)
+                            : modifyMcTagPathAll(level, working, path, op, fVals, insertIdx, fOwned, macroArgs, params));
+        }
         if (ok) {
-            ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, e.registryAccess(), full);
-            e.load(in);
-            e.setUUID(savedUuid);
             state.invalidateCssCache();
         }
         state.lastSuccess = ok;
@@ -567,40 +532,21 @@ public final class NbtRuntimeOps {
             return;
         }
         CompiledPath path = (CompiledPath) pathObj;
-        UUID savedUuid = e.getUUID();
-        String dstKey = (!path.hasDynamicSegments()
-                && TurboConfig.isNbtFilterEnabled(level != null ? level.getServer() : null))
-                ? extractTopLevelKey(path) : null;
-        if (dstKey != null) {
-            CompoundTag partialDst = EntityNbtFilterBridge.saveForTopKey(e, dstKey);
-            boolean changed = removeMcTagPath(level, partialDst, path, macroArgs, params);
-            if (!changed) {
-                state.lastSuccess = false;
-                state.lastResult = 0;
-                return;
+        int fastRemove = tryFastWriteEntityNbtPath(
+                level, e, path, StorageOpKind.REMOVE, null, null, 0, false, macroArgs, params);
+        if (fastRemove >= 0) {
+            if (fastRemove == 1) {
+                state.invalidateCssCache();
             }
-            TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
-            e.saveWithoutId(out);
-            CompoundTag full = out.buildResult();
-            Tag updatedTop = partialDst.get(dstKey);
-            if (updatedTop != null) full.put(dstKey, updatedTop);
-            else full.remove(dstKey);
-            ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, e.registryAccess(), full);
-            e.load(in);
-            e.setUUID(savedUuid);
-            state.invalidateCssCache();
-            state.lastSuccess = true;
-            state.lastResult = 1;
+            state.lastSuccess = fastRemove == 1;
+            state.lastResult = fastRemove;
             return;
         }
-        TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
-        e.saveWithoutId(out);
-        CompoundTag full = out.buildResult();
-        boolean ok = removeMcTagPath(level, full, path, macroArgs, params);
+        String dstKey = (path != null && path.hasDynamicSegments())
+                ? resolveDynamicTopKey(path, macroArgs, params) : extractTopLevelKey(path);
+        boolean ok = EntityNbtFilterBridge.modifyEntitySelectiveSingle(e, dstKey,
+                working -> removeMcTagPath(level, working, path, macroArgs, params));
         if (ok) {
-            ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, e.registryAccess(), full);
-            e.load(in);
-            e.setUUID(savedUuid);
             state.invalidateCssCache();
         }
         state.lastSuccess = ok;
@@ -630,6 +576,9 @@ public final class NbtRuntimeOps {
             state.lastResult = 1;
             return;
         }
+        if (tryFastReadBlockEntityScalarResult(state, level, be, path, hasScale, scale)) {
+            return;
+        }
         Tag found = path.hasDynamicSegments()
                 ? null : tryFastReadBlockEntityNbtPath(level, be, path, false);
         if (found == null) {
@@ -642,13 +591,7 @@ public final class NbtRuntimeOps {
             CompoundTag tag = topKey != null
                     ? EntityNbtFilterBridge.saveBlockEntityFilteredSingle(be, level.registryAccess(), topKey)
                     : be.saveWithFullMetadata(level.registryAccess());
-            List<Tag> matches = readAllMcTagPath(level, tag, path);
-            if (matches.size() != 1) {
-                state.lastSuccess = false;
-                state.lastResult = 0;
-                return;
-            }
-            found = matches.get(0);
+            found = readUniqueMcTagPath(level, tag, path, null, List.of());
         }
         if (found == null || found instanceof EndTag) {
             state.lastSuccess = false;
@@ -702,22 +645,35 @@ public final class NbtRuntimeOps {
             singleLiteral = resolveCachedLiteralTag(ServerRuntimeCaches.forState(state, level), lit.value());
             singleOwned = isImmutableTag(singleLiteral);
         } else {
-            vals = evalMcNbtExprAll((NbtValueExpr) valExprObj, level, exec, x, y, z, macroArgs, params);
+            NbtValueExpr valExpr = (NbtValueExpr) valExprObj;
+            vals = evalMcNbtExprAll(valExpr, level, exec, x, y, z, macroArgs, params, false);
             if (vals.isEmpty()) {
                 state.lastSuccess = false;
                 state.lastResult = 0;
                 return;
             }
+            singleOwned = isFreshOwnedNbtExpr(valExpr);
         }
-        CompoundTag full = be.saveWithFullMetadata(level.registryAccess());
-        boolean ok = singleLiteral != null
-                ? modifyMcTagPath(level, full, (CompiledPath) pathObj, STORAGE_OP_VALUES[opOrd], singleLiteral, insertIdx, singleOwned, macroArgs, params)
-                : modifyMcTagPathAll(level, full, (CompiledPath) pathObj, STORAGE_OP_VALUES[opOrd], vals, insertIdx, true, macroArgs, params);
-        if (ok) {
-            // Re-set pos in case evalMcNbtExprAll read another FromBlock using TL_MUTABLE_POS
-            pos.set(ix, iy, iz);
-            saveBlockEntityNbt(level, pos, be, full);
+        // Re-set pos in case evalMcNbtExprAll read another FromBlock using TL_MUTABLE_POS
+        pos.set(ix, iy, iz);
+        CompiledPath bPath = (CompiledPath) pathObj;
+        StorageOpKind bOp = STORAGE_OP_VALUES[opOrd];
+        int fastWrite = tryFastWriteBlockEntityNbtPath(
+                level, pos, be, bPath, bOp, singleLiteral, vals, insertIdx, singleOwned, macroArgs, params);
+        if (fastWrite >= 0) {
+            state.lastSuccess = fastWrite == 1;
+            state.lastResult = fastWrite;
+            return;
         }
+        final Tag fSingle = singleLiteral;
+        final List<Tag> fVals = vals;
+        final boolean fOwned = singleOwned;
+        String topKey = (bPath != null && bPath.hasDynamicSegments())
+                ? resolveDynamicTopKey(bPath, macroArgs, params) : extractTopLevelKey(bPath);
+        boolean ok = EntityNbtFilterBridge.modifyBlockEntitySelectiveSingle(level, pos, be, topKey, working ->
+                fSingle != null
+                        ? modifyMcTagPath(level, working, bPath, bOp, fSingle, insertIdx, fOwned, macroArgs, params)
+                        : modifyMcTagPathAll(level, working, bPath, bOp, fVals, insertIdx, fOwned, macroArgs, params));
         state.lastSuccess = ok;
         state.lastResult = ok ? 1 : 0;
     }
@@ -738,11 +694,17 @@ public final class NbtRuntimeOps {
             state.lastResult = 0;
             return;
         }
-        CompoundTag full = be.saveWithFullMetadata(level.registryAccess());
-        boolean ok = removeMcTagPath(level, full, (CompiledPath) pathObj);
-        if (ok) {
-            saveBlockEntityNbt(level, pos, be, full);
+        CompiledPath bPath = (CompiledPath) pathObj;
+        int fastRemove = tryFastWriteBlockEntityNbtPath(
+                level, pos, be, bPath, StorageOpKind.REMOVE, null, null, 0, false, null, List.of());
+        if (fastRemove >= 0) {
+            state.lastSuccess = fastRemove == 1;
+            state.lastResult = fastRemove;
+            return;
         }
+        String topKey = bPath != null && !bPath.hasDynamicSegments() ? extractTopLevelKey(bPath) : null;
+        boolean ok = EntityNbtFilterBridge.modifyBlockEntitySelectiveSingle(level, pos, be, topKey,
+                working -> removeMcTagPath(level, working, bPath));
         state.lastSuccess = ok;
         state.lastResult = ok ? 1 : 0;
     }
@@ -796,7 +758,16 @@ public final class NbtRuntimeOps {
     }
 
     static CompoundTag saveEntityForCompiledPath(Entity e, CompiledPath path) {
+        return saveEntityForCompiledPath(e, path, null, List.of());
+    }
+
+    static CompoundTag saveEntityForCompiledPath(
+            Entity e, CompiledPath path, Object[] macroArgs, List<String> paramNames
+    ) {
         String topKey = extractTopLevelKey(path);
+        if (topKey == null && path != null && path.hasDynamicSegments()) {
+            topKey = resolveDynamicTopKey(path, macroArgs, paramNames);
+        }
         if (topKey != null) {
             return EntityNbtFilterBridge.saveForTopKey(e, topKey);
         }
@@ -833,6 +804,14 @@ public final class NbtRuntimeOps {
         return EntityNbtFilterBridge.saveFilteredForRead(e, keys);
     }
 
+    private static void preserveEntityFastReadSideEffects(Entity e) {
+        //? if <26.3 {
+        //if (e instanceof AbstractVillager v && v.level() != null && !v.level().isClientSide()) {
+        //    v.getOffers();
+        //}
+        //? }
+    }
+
     static Boolean tryFastEntityDataExists(Entity e, CompiledPath path) {
         if (e == null || path == null) return null;
         List<CompiledPath.PathSegment> segs = path.segments();
@@ -867,50 +846,93 @@ public final class NbtRuntimeOps {
             return readMcTagPathSegments(customTag, segs, 1) != null;
         }
         if (segs.size() == 1 && segs.get(0) instanceof CompiledPath.PathSegment.FieldKey fk) {
-            return switch (fk.key()) {
-                case "Pos", "Rotation", "Motion", "OnGround", "Invulnerable", "Fire", "Air", "UUID", "fall_distance" -> Boolean.TRUE;
+            if (!EntityNbtFilterBridge.usesVanillaSaveWithoutId(e)) {
+                return null;
+            }
+            Boolean res = switch (fk.key()) {
+                case "Pos", "Rotation", "Motion", "OnGround", "Invulnerable", "Fire", "Air",
+                     "PortalCooldown", "UUID", "fall_distance" -> Boolean.TRUE;
                 case "NoGravity" -> e.isNoGravity();
                 case "Silent" -> e.isSilent();
                 case "Glowing" -> e.hasGlowingTag();
+                case "CustomNameVisible" -> e.isCustomNameVisible();
+                case "CustomName" -> e.getCustomName() != null;
+                case "TicksFrozen" -> e.getTicksFrozen() > 0;
                 case "Tags" -> !e.entityTags().isEmpty();
+                case "Health", "HurtTime", "DeathTime", "AbsorptionAmount", "FallFlying" ->
+                        (e instanceof LivingEntity) ? Boolean.TRUE : null;
+                //? if <26.3 {
+                //case "HurtByTimestamp" -> (e instanceof LivingEntity) ? Boolean.TRUE : null;
+                //? }
+                case "NoAI" -> (e instanceof Mob m) ? m.isNoAi() : null;
+                case "LeftHanded", "CanPickUpLoot", "PersistenceRequired" ->
+                        (e instanceof Mob) ? Boolean.TRUE : null;
+                case "Age" -> (e instanceof AgeableMob || e instanceof ItemEntity) ? Boolean.TRUE : null;
+                case "Sitting" -> (e instanceof TamableAnimal) ? Boolean.TRUE : null;
+                case "Owner" -> (e instanceof TamableAnimal ta) ? (ta.getOwnerReference() != null) : null;
                 case "SelectedItemSlot" -> (e instanceof Player);
+                case "SelectedItem" -> (e instanceof Player p) ? !p.getMainHandItem().isEmpty() : Boolean.FALSE;
+                case "Item" -> (e instanceof ItemEntity ie) ? !ie.getItem().isEmpty() : null;
                 case "playerGameType" -> (e instanceof ServerPlayer);
+                case "interpolation_duration", "teleport_duration", "view_range",
+                     "shadow_radius", "shadow_strength", "width", "height",
+                     "glow_color_override", "billboard" -> (e instanceof Display) ? Boolean.TRUE : null;
                 default -> null;
             };
-        }
-        if (segs.size() >= 3 && segs.get(0) instanceof CompiledPath.PathSegment.FieldKey k0) {
-            String top = k0.key();
-            if (("item".equals(top) || "Item".equals(top) || "SelectedItem".equals(top))
-                    && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey k1 && "components".equals(k1.key())
-                    && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2 && "minecraft:custom_data".equals(k2.key())) {
-                ItemStack stack = resolveEntityItemStackFast(e, top);
-                if (stack == null) return null;
-                if (stack.isEmpty()) return Boolean.FALSE;
-                DataComponentPatch patch = stack.getComponentsPatch();
-                CustomData cd = patch != null ? patch.get(DataComponentMap.EMPTY, DataComponents.CUSTOM_DATA) : null;
-                if (cd == null) return Boolean.FALSE;
-                if (segs.size() == 3) return Boolean.TRUE;
-                if (hasComplexSegmentsFrom(segs, 3)) return null;
-                CompoundTag customTag = readCustomDataUnsafe(cd);
-                return readMcTagPathSegments(customTag, segs, 3) != null;
+            if (res != null) {
+                preserveEntityFastReadSideEffects(e);
             }
-            if (segs.size() >= 4 && "equipment".equals(top) && e instanceof LivingEntity living
-                    && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey slotKey
-                    && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2 && "components".equals(k2.key())
-                    && segs.get(3) instanceof CompiledPath.PathSegment.FieldKey k3 && "minecraft:custom_data".equals(k3.key())) {
+            return res;
+        }
+        if (segs.size() >= 2 && segs.get(0) instanceof CompiledPath.PathSegment.FieldKey k0) {
+            String top = k0.key();
+            if ("item".equals(top) || "Item".equals(top) || "SelectedItem".equals(top)) {
+                ItemStack stack = resolveEntityItemStackFast(e, top);
+                if (stack != null) {
+                    if (stack.isEmpty()) return Boolean.FALSE;
+                    if (segs.size() == 2 && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey k1) {
+                        if ("id".equals(k1.key()) || "count".equals(k1.key())) {
+                            return Boolean.TRUE;
+                        }
+                    }
+                    if (segs.size() >= 3
+                            && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey k1 && "components".equals(k1.key())
+                            && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2 && "minecraft:custom_data".equals(k2.key())) {
+                        DataComponentPatch patch = stack.getComponentsPatch();
+                        CustomData cd = patch != null ? patch.get(DataComponentMap.EMPTY, DataComponents.CUSTOM_DATA) : null;
+                        if (cd == null) return Boolean.FALSE;
+                        if (segs.size() == 3) return Boolean.TRUE;
+                        if (hasComplexSegmentsFrom(segs, 3)) return null;
+                        CompoundTag customTag = readCustomDataUnsafe(cd);
+                        return readMcTagPathSegments(customTag, segs, 3) != null;
+                    }
+                }
+            }
+            if ("equipment".equals(top) && e instanceof LivingEntity living
+                    && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey slotKey) {
                 EquipmentSlot slot = EquipmentSlot.CODEC.byName(slotKey.key());
                 if (slot == null || (e instanceof Player && slot == EquipmentSlot.MAINHAND)) {
                     return Boolean.FALSE;
                 }
                 ItemStack stack = living.getItemBySlot(slot);
                 if (stack == null || stack.isEmpty()) return Boolean.FALSE;
-                DataComponentPatch patch = stack.getComponentsPatch();
-                CustomData cd = patch != null ? patch.get(DataComponentMap.EMPTY, DataComponents.CUSTOM_DATA) : null;
-                if (cd == null) return Boolean.FALSE;
-                if (segs.size() == 4) return Boolean.TRUE;
-                if (hasComplexSegmentsFrom(segs, 4)) return null;
-                CompoundTag customTag = readCustomDataUnsafe(cd);
-                return readMcTagPathSegments(customTag, segs, 4) != null;
+                if (segs.size() == 2) return Boolean.TRUE;
+                if (segs.size() == 3 && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2) {
+                    if ("id".equals(k2.key()) || "count".equals(k2.key())) {
+                        return Boolean.TRUE;
+                    }
+                }
+                if (segs.size() >= 4
+                        && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2 && "components".equals(k2.key())
+                        && segs.get(3) instanceof CompiledPath.PathSegment.FieldKey k3 && "minecraft:custom_data".equals(k3.key())) {
+                    DataComponentPatch patch = stack.getComponentsPatch();
+                    CustomData cd = patch != null ? patch.get(DataComponentMap.EMPTY, DataComponents.CUSTOM_DATA) : null;
+                    if (cd == null) return Boolean.FALSE;
+                    if (segs.size() == 4) return Boolean.TRUE;
+                    if (hasComplexSegmentsFrom(segs, 4)) return null;
+                    CompoundTag customTag = readCustomDataUnsafe(cd);
+                    return readMcTagPathSegments(customTag, segs, 4) != null;
+                }
             }
         }
         return null;
@@ -1036,6 +1058,21 @@ public final class NbtRuntimeOps {
                 }
             }
         }
+        if (be instanceof CommandBlockEntity cbe && segs.size() == 1) {
+            BaseCommandBlock cb = cbe.getCommandBlock();
+            return switch (top) {
+                case "Command" -> StringTag.valueOf(cb.getCommand());
+                case "auto" -> ByteTag.valueOf(cbe.isAutomatic());
+                case "powered" -> ByteTag.valueOf(cbe.isPowered());
+                case "conditionMet" -> ByteTag.valueOf(cbe.wasConditionMet());
+                case "SuccessCount" -> IntTag.valueOf(cb.getSuccessCount());
+                case "TrackOutput" -> ByteTag.valueOf(cb.isTrackOutput());
+                default -> null;
+            };
+        }
+        if (be instanceof SignBlockEntity sbe && segs.size() == 1 && "is_waxed".equals(top)) {
+            return ByteTag.valueOf(sbe.isWaxed());
+        }
         return null;
     }
 
@@ -1048,6 +1085,15 @@ public final class NbtRuntimeOps {
             return null;
         }
         String top = fk.key();
+        if (be instanceof CommandBlockEntity && segs.size() == 1) {
+            return switch (top) {
+                case "Command", "auto", "powered", "conditionMet", "SuccessCount", "TrackOutput" -> 1;
+                default -> null;
+            };
+        }
+        if (be instanceof SignBlockEntity && segs.size() == 1 && "is_waxed".equals(top)) {
+            return 1;
+        }
         if (be instanceof RandomizableContainer rc) {
             if ("LootTable".equals(top) && segs.size() == 1) {
                 return rc.getLootTable() != null ? 1 : 0;
@@ -1101,11 +1147,1099 @@ public final class NbtRuntimeOps {
         return null;
     }
 
+    /**
+     * Unified BlockEntity single-tag read entry (fast direct lens -> definitive absence ->
+     * single-key {@code FilteringValueOutput} -> unfiltered fallback for empty/root paths).
+     */
+    static Tag readBlockEntityPathSingle(
+            ServerLevel level, BlockEntity be, CompiledPath path, boolean copyMutable,
+            Object[] macroArgs, List<String> paramNames
+    ) {
+        if (path == null || path.isEmpty()) {
+            return be.saveWithFullMetadata(level.registryAccess());
+        }
+        if (!path.hasDynamicSegments()) {
+            Tag fast = tryFastReadBlockEntityNbtPath(level, be, path, copyMutable);
+            if (fast != null) return fast;
+            if (isDefinitivelyAbsentBlockEntityPath(be, path)) return null;
+            String topKey = extractTopLevelKey(path);
+            CompoundTag tag = topKey != null
+                    ? EntityNbtFilterBridge.saveBlockEntityFilteredSingle(be, level.registryAccess(), topKey)
+                    : be.saveWithFullMetadata(level.registryAccess());
+            return readMcTagPath(level, tag, path, macroArgs, paramNames);
+        }
+        String topKey = resolveDynamicTopKey(path, macroArgs, paramNames);
+        CompoundTag tag = topKey != null
+                ? EntityNbtFilterBridge.saveBlockEntityFilteredSingle(be, level.registryAccess(), topKey)
+                : be.saveWithFullMetadata(level.registryAccess());
+        return readMcTagPath(level, tag, path, macroArgs, paramNames);
+    }
+
+    /**
+     * Unified BlockEntity multi-tag read entry ({@code data modify ... from block ...}).
+     */
+    static List<Tag> readBlockEntityPathAll(
+            ServerLevel level, BlockEntity be, CompiledPath path, boolean copyMutable,
+            Object[] macroArgs, List<String> paramNames
+    ) {
+        if (path == null || path.isEmpty()) {
+            return List.of(be.saveWithFullMetadata(level.registryAccess()));
+        }
+        if (!path.hasDynamicSegments()) {
+            Tag fast = tryFastReadBlockEntityNbtPath(level, be, path, copyMutable);
+            if (fast != null) return List.of(fast);
+            if (isDefinitivelyAbsentBlockEntityPath(be, path)) return List.of();
+            String topKey = extractTopLevelKey(path);
+            CompoundTag tag = topKey != null
+                    ? EntityNbtFilterBridge.saveBlockEntityFilteredSingle(be, level.registryAccess(), topKey)
+                    : be.saveWithFullMetadata(level.registryAccess());
+            return readAllMcTagPath(level, tag, path, macroArgs, paramNames);
+        }
+        String topKey = resolveDynamicTopKey(path, macroArgs, paramNames);
+        CompoundTag tag = topKey != null
+                ? EntityNbtFilterBridge.saveBlockEntityFilteredSingle(be, level.registryAccess(), topKey)
+                : be.saveWithFullMetadata(level.registryAccess());
+        return readAllMcTagPath(level, tag, path, macroArgs, paramNames);
+    }
+
+    private static String resolveDynamicTopKey(
+            CompiledPath path, Object[] macroArgs, List<String> paramNames
+    ) {
+        if (path == null || path.isEmpty()) return null;
+        CompiledPath.PathSegment seg0 = path.segments().get(0);
+        if (seg0 instanceof CompiledPath.PathSegment.FieldKey fk) {
+            return (fk.key() == null || fk.key().isEmpty()) ? null : fk.key();
+        }
+        if (seg0 instanceof CompiledPath.PathSegment.DynamicFieldKey dfk) {
+            String k = dfk.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
+            return (k == null || k.isEmpty()) ? null : k;
+        }
+        return null;
+    }
+
+    private static CustomData getStackCustomDataFast(ItemStack stack) {
+        DataComponentPatch patch = stack.getComponentsPatch();
+        return patch != null ? patch.get(DataComponentMap.EMPTY, DataComponents.CUSTOM_DATA) : null;
+    }
+
+    /**
+     * Zero-allocation scalar/length fast reader for {@code data get entity <target> <path> [scale]}.
+     */
+    private static boolean tryFastReadEntityScalarResult(
+            JitExecState state, ServerLevel level, Entity e, CompiledPath path, boolean hasScale, double scale
+    ) {
+        if (!EntityNbtFilterBridge.usesVanillaSaveWithoutId(e)) {
+            return false;
+        }
+        List<CompiledPath.PathSegment> segs = path.segments();
+        if (segs.isEmpty() || !(segs.get(0) instanceof CompiledPath.PathSegment.FieldKey fk)) {
+            return false;
+        }
+        String k = fk.key();
+        if ("data".equals(k)) {
+            if (!EntityNbtFilterBridge.hasDirectEntityDataKey(e)) return false;
+            CompoundTag customTag = EntityNbtFilterBridge.readEntityCustomDataReadOnly(e);
+            if (customTag == null) {
+                preserveEntityFastReadSideEffects(e);
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return true;
+            }
+            if (segs.size() == 1) {
+                preserveEntityFastReadSideEffects(e);
+                return finishDataGetFromTag(state, customTag, hasScale, scale);
+            }
+            if (hasComplexSegmentsFrom(segs, 1)) return false;
+            Tag found = readMcTagPathSegments(customTag, segs, 1);
+            preserveEntityFastReadSideEffects(e);
+            return finishDataGetFromTag(state, found, hasScale, scale);
+        }
+        if (segs.size() == 1) {
+            switch (k) {
+                case "Pos", "Motion" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    if (hasScale) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                    state.lastSuccess = true; state.lastResult = 3; return true;
+                }
+                case "Rotation" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    if (hasScale) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                    state.lastSuccess = true; state.lastResult = 2; return true;
+                }
+                case "UUID" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    if (hasScale) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                    state.lastSuccess = true; state.lastResult = 4; return true;
+                }
+                case "Tags" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    int sz = e.entityTags().size();
+                    if (sz == 0 || hasScale) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                    state.lastSuccess = true; state.lastResult = sz; return true;
+                }
+                case "OnGround" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    return finishDataGetNumeric(state, e.onGround() ? 1.0 : 0.0, hasScale, scale);
+                }
+                case "Invulnerable" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    //? if >=26.3 {
+                    boolean invuln = e.isPermanentlyInvulnerable();
+                    //? } else {
+                    //boolean invuln = e.isInvulnerable();
+                    //? }
+                    return finishDataGetNumeric(state, invuln ? 1.0 : 0.0, hasScale, scale);
+                }
+                case "NoGravity" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    if (!e.isNoGravity()) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                    return finishDataGetNumeric(state, 1.0, hasScale, scale);
+                }
+                case "Silent" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    if (!e.isSilent()) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                    return finishDataGetNumeric(state, 1.0, hasScale, scale);
+                }
+                case "Glowing" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    if (!e.hasGlowingTag()) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                    return finishDataGetNumeric(state, 1.0, hasScale, scale);
+                }
+                case "CustomNameVisible" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    if (!e.isCustomNameVisible()) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                    return finishDataGetNumeric(state, 1.0, hasScale, scale);
+                }
+                case "CustomName" -> {
+                    if (e.getCustomName() == null) {
+                        preserveEntityFastReadSideEffects(e);
+                        state.lastSuccess = false; state.lastResult = 0; return true;
+                    }
+                    return false;
+                }
+                case "Fire" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    return finishDataGetNumeric(state, (short) e.getRemainingFireTicks(), hasScale, scale);
+                }
+                case "Air" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    return finishDataGetNumeric(state, (short) e.getAirSupply(), hasScale, scale);
+                }
+                case "PortalCooldown" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    return finishDataGetNumeric(state, e.getPortalCooldown(), hasScale, scale);
+                }
+                case "TicksFrozen" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    int tf = e.getTicksFrozen();
+                    if (tf <= 0) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                    return finishDataGetNumeric(state, tf, hasScale, scale);
+                }
+                case "fall_distance" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    return finishDataGetNumeric(state, e.fallDistance, hasScale, scale);
+                }
+                case "Health" -> {
+                    if (e instanceof LivingEntity le) {
+                        preserveEntityFastReadSideEffects(e);
+                        return finishDataGetNumeric(state, le.getHealth(), hasScale, scale);
+                    }
+                    return false;
+                }
+                case "HurtTime" -> {
+                    if (e instanceof LivingEntity le) {
+                        preserveEntityFastReadSideEffects(e);
+                        return finishDataGetNumeric(state, (short) le.hurtTime, hasScale, scale);
+                    }
+                    return false;
+                }
+                case "DeathTime" -> {
+                    if (e instanceof LivingEntity le) {
+                        preserveEntityFastReadSideEffects(e);
+                        return finishDataGetNumeric(state, (short) le.deathTime, hasScale, scale);
+                    }
+                    return false;
+                }
+                //? if <26.3 {
+                //case "HurtByTimestamp" -> {
+                //    if (e instanceof LivingEntity le) {
+                //        preserveEntityFastReadSideEffects(e);
+                //        return finishDataGetNumeric(state, le.getLastHurtByMobTimestamp(), hasScale, scale);
+                //    }
+                //    return false;
+                //}
+                //? }
+                case "AbsorptionAmount" -> {
+                    if (e instanceof LivingEntity le) {
+                        preserveEntityFastReadSideEffects(e);
+                        return finishDataGetNumeric(state, le.getAbsorptionAmount(), hasScale, scale);
+                    }
+                    return false;
+                }
+                case "FallFlying" -> {
+                    if (e instanceof LivingEntity le) {
+                        preserveEntityFastReadSideEffects(e);
+                        return finishDataGetNumeric(state, le.isFallFlying() ? 1.0 : 0.0, hasScale, scale);
+                    }
+                    return false;
+                }
+                case "NoAI" -> {
+                    if (e instanceof Mob m) {
+                        preserveEntityFastReadSideEffects(e);
+                        if (!m.isNoAi()) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                        return finishDataGetNumeric(state, 1.0, hasScale, scale);
+                    }
+                    return false;
+                }
+                case "LeftHanded" -> {
+                    if (e instanceof Mob m) {
+                        preserveEntityFastReadSideEffects(e);
+                        return finishDataGetNumeric(state, m.isLeftHanded() ? 1.0 : 0.0, hasScale, scale);
+                    }
+                    return false;
+                }
+                case "CanPickUpLoot" -> {
+                    if (e instanceof Mob m) {
+                        preserveEntityFastReadSideEffects(e);
+                        return finishDataGetNumeric(state, m.canPickUpLoot() ? 1.0 : 0.0, hasScale, scale);
+                    }
+                    return false;
+                }
+                case "PersistenceRequired" -> {
+                    if (e instanceof Mob m) {
+                        preserveEntityFastReadSideEffects(e);
+                        return finishDataGetNumeric(state, m.isPersistenceRequired() ? 1.0 : 0.0, hasScale, scale);
+                    }
+                    return false;
+                }
+                case "Age" -> {
+                    if (e instanceof AgeableMob am) {
+                        preserveEntityFastReadSideEffects(e);
+                        return finishDataGetNumeric(state, am.getAge(), hasScale, scale);
+                    }
+                    if (e instanceof ItemEntity ie) {
+                        return finishDataGetNumeric(state, (short) ie.getAge(), hasScale, scale);
+                    }
+                    return false;
+                }
+                case "Sitting" -> {
+                    if (e instanceof TamableAnimal ta) {
+                        return finishDataGetNumeric(state, ta.isOrderedToSit() ? 1.0 : 0.0, hasScale, scale);
+                    }
+                    return false;
+                }
+                case "Owner" -> {
+                    if (e instanceof TamableAnimal ta) {
+                        boolean hasOwner = ta.getOwnerReference() != null;
+                        if (!hasOwner || hasScale) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                        state.lastSuccess = true; state.lastResult = 4; return true;
+                    }
+                    return false;
+                }
+                case "interpolation_duration" -> {
+                    if (e instanceof Display d) {
+                        return finishDataGetNumeric(state, ((InvokerDisplay) d).mcfjit$getTransformationInterpolationDuration(), hasScale, scale);
+                    }
+                    return false;
+                }
+                case "teleport_duration" -> {
+                    if (e instanceof Display d) {
+                        return finishDataGetNumeric(state, ((InvokerDisplay) d).mcfjit$getPosRotInterpolationDuration(), hasScale, scale);
+                    }
+                    return false;
+                }
+                case "view_range" -> {
+                    if (e instanceof Display d) {
+                        return finishDataGetNumeric(state, ((InvokerDisplay) d).mcfjit$getViewRange(), hasScale, scale);
+                    }
+                    return false;
+                }
+                case "shadow_radius" -> {
+                    if (e instanceof Display d) {
+                        return finishDataGetNumeric(state, ((InvokerDisplay) d).mcfjit$getShadowRadius(), hasScale, scale);
+                    }
+                    return false;
+                }
+                case "shadow_strength" -> {
+                    if (e instanceof Display d) {
+                        return finishDataGetNumeric(state, ((InvokerDisplay) d).mcfjit$getShadowStrength(), hasScale, scale);
+                    }
+                    return false;
+                }
+                case "width" -> {
+                    if (e instanceof Display d) {
+                        return finishDataGetNumeric(state, ((InvokerDisplay) d).mcfjit$getWidth(), hasScale, scale);
+                    }
+                    return false;
+                }
+                case "height" -> {
+                    if (e instanceof Display d) {
+                        return finishDataGetNumeric(state, ((InvokerDisplay) d).mcfjit$getHeight(), hasScale, scale);
+                    }
+                    return false;
+                }
+                case "glow_color_override" -> {
+                    if (e instanceof Display d) {
+                        return finishDataGetNumeric(state, ((InvokerDisplay) d).mcfjit$getGlowColorOverride(), hasScale, scale);
+                    }
+                    return false;
+                }
+                case "billboard" -> {
+                    if (e instanceof Display d) {
+                        if (hasScale) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                        state.lastSuccess = true;
+                        state.lastResult = ((InvokerDisplay) d).mcfjit$getBillboardConstraints().getSerializedName().length();
+                        return true;
+                    }
+                    return false;
+                }
+                case "SelectedItemSlot" -> {
+                    if (e instanceof Player p) {
+                        return finishDataGetNumeric(state, p.getInventory().getSelectedSlot(), hasScale, scale);
+                    }
+                    preserveEntityFastReadSideEffects(e);
+                    state.lastSuccess = false; state.lastResult = 0; return true;
+                }
+                case "playerGameType" -> {
+                    if (e instanceof ServerPlayer sp && sp.gameMode() != null) {
+                        return finishDataGetNumeric(state, sp.gameMode().getId(), hasScale, scale);
+                    }
+                    preserveEntityFastReadSideEffects(e);
+                    state.lastSuccess = false; state.lastResult = 0; return true;
+                }
+                default -> {}
+            }
+            return false;
+        }
+        if (segs.size() == 2 && segs.get(1) instanceof CompiledPath.PathSegment.Index idx) {
+            int i = idx.index();
+            switch (k) {
+                case "Pos" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    int pos = i < 0 ? 3 + i : i;
+                    if (pos < 0 || pos >= 3) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                    Entity veh = e.getVehicle();
+                    double v = pos == 0 ? (veh != null ? veh.getX() : e.getX())
+                            : (pos == 1 ? e.getY() : (veh != null ? veh.getZ() : e.getZ()));
+                    return finishDataGetNumeric(state, v, hasScale, scale);
+                }
+                case "Rotation" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    int pos = i < 0 ? 2 + i : i;
+                    if (pos < 0 || pos >= 2) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                    return finishDataGetNumeric(state, pos == 0 ? e.getYRot() : e.getXRot(), hasScale, scale);
+                }
+                case "Motion" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    int pos = i < 0 ? 3 + i : i;
+                    if (pos < 0 || pos >= 3) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                    Vec3 m = e.getDeltaMovement();
+                    return finishDataGetNumeric(state, pos == 0 ? m.x : (pos == 1 ? m.y : m.z), hasScale, scale);
+                }
+                case "UUID" -> {
+                    preserveEntityFastReadSideEffects(e);
+                    int pos = i < 0 ? 4 + i : i;
+                    if (pos < 0 || pos >= 4) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                    UUID uuid = e.getUUID();
+                    long msb = uuid.getMostSignificantBits();
+                    long lsb = uuid.getLeastSignificantBits();
+                    int part = switch (pos) {
+                        case 0 -> (int) (msb >> 32);
+                        case 1 -> (int) msb;
+                        case 2 -> (int) (lsb >> 32);
+                        default -> (int) lsb;
+                    };
+                    return finishDataGetNumeric(state, part, hasScale, scale);
+                }
+                default -> {}
+            }
+            return false;
+        }
+        if ("item".equals(k) || "Item".equals(k) || "SelectedItem".equals(k)) {
+            ItemStack stack = resolveEntityItemStackFast(e, k);
+            if (stack != null) {
+                return finishDataGetFromItemStackPath(state, stack, segs, 1, hasScale, scale);
+            }
+        }
+        if ("equipment".equals(k) && e instanceof LivingEntity living
+                && segs.size() >= 3 && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey slotKey) {
+            EquipmentSlot slot = EquipmentSlot.CODEC.byName(slotKey.key());
+            if (slot == null || (e instanceof Player && slot == EquipmentSlot.MAINHAND)) {
+                preserveEntityFastReadSideEffects(e);
+                state.lastSuccess = false; state.lastResult = 0; return true;
+            }
+            ItemStack stack = living.getItemBySlot(slot);
+            preserveEntityFastReadSideEffects(e);
+            return finishDataGetFromItemStackPath(state, stack, segs, 2, hasScale, scale);
+        }
+        return false;
+    }
+
+    private static boolean tryFastReadBlockEntityScalarResult(
+            JitExecState state, ServerLevel level, BlockEntity be, CompiledPath path, boolean hasScale, double scale
+    ) {
+        if (path == null || path.isEmpty() || path.hasDynamicSegments()) {
+            return false;
+        }
+        List<CompiledPath.PathSegment> segs = path.segments();
+        if (!(segs.get(0) instanceof CompiledPath.PathSegment.FieldKey fk)) {
+            return false;
+        }
+        String top = fk.key();
+        if (be instanceof CommandBlockEntity cbe && segs.size() == 1) {
+            BaseCommandBlock cb = cbe.getCommandBlock();
+            return switch (top) {
+                case "Command" -> {
+                    if (hasScale) { state.lastSuccess = false; state.lastResult = 0; yield true; }
+                    state.lastSuccess = true; state.lastResult = cb.getCommand().length(); yield true;
+                }
+                case "auto" -> finishDataGetNumeric(state, cbe.isAutomatic() ? 1.0 : 0.0, hasScale, scale);
+                case "powered" -> finishDataGetNumeric(state, cbe.isPowered() ? 1.0 : 0.0, hasScale, scale);
+                case "conditionMet" -> finishDataGetNumeric(state, cbe.wasConditionMet() ? 1.0 : 0.0, hasScale, scale);
+                case "SuccessCount" -> finishDataGetNumeric(state, cb.getSuccessCount(), hasScale, scale);
+                case "TrackOutput" -> finishDataGetNumeric(state, cb.isTrackOutput() ? 1.0 : 0.0, hasScale, scale);
+                default -> false;
+            };
+        }
+        if (be instanceof SignBlockEntity sbe && segs.size() == 1 && "is_waxed".equals(top)) {
+            return finishDataGetNumeric(state, sbe.isWaxed() ? 1.0 : 0.0, hasScale, scale);
+        }
+        if (be instanceof RandomizableContainer rc) {
+            if ("LootTable".equals(top) && segs.size() == 1) {
+                var loot = rc.getLootTable();
+                if (loot == null || hasScale) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                state.lastResult = loot.identifier().toString().length();
+                state.lastSuccess = true;
+                return true;
+            }
+            if ("LootTableSeed".equals(top) && segs.size() == 1) {
+                if (rc.getLootTable() == null || rc.getLootTableSeed() == 0L) {
+                    state.lastSuccess = false; state.lastResult = 0; return true;
+                }
+                return finishDataGetNumeric(state, rc.getLootTableSeed(), hasScale, scale);
+            }
+            if ("Items".equals(top) && be instanceof RandomizableContainerBlockEntity && rc.getLootTable() == null
+                    && segs.size() >= 3
+                    && segs.get(1) instanceof CompiledPath.PathSegment.FilteredList fl
+                    && fl.filter().size() == 1 && fl.filter().get("Slot") instanceof NbtValue.NbtByte sb) {
+                int slot = sb.value() & 0xFF;
+                if (slot < 0 || slot >= rc.getContainerSize()) {
+                    state.lastSuccess = false; state.lastResult = 0; return true;
+                }
+                ItemStack stack = rc.getItem(slot);
+                if (stack.isEmpty()) {
+                    state.lastSuccess = false; state.lastResult = 0; return true;
+                }
+                if (segs.size() == 3 && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2 && "Slot".equals(k2.key())) {
+                    return finishDataGetNumeric(state, (byte) slot, hasScale, scale);
+                }
+                return finishDataGetFromItemStackPath(state, stack, segs, 2, hasScale, scale);
+            }
+        }
+        return false;
+    }
+
+    private static boolean finishDataGetFromItemStackPath(
+            JitExecState state, ItemStack stack, List<CompiledPath.PathSegment> segs, int baseIdx,
+            boolean hasScale, double scale
+    ) {
+        if (stack == null || stack.isEmpty()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return true;
+        }
+        if (segs.size() == baseIdx + 1 && segs.get(baseIdx) instanceof CompiledPath.PathSegment.FieldKey k1) {
+            if ("count".equals(k1.key())) {
+                return finishDataGetNumeric(state, stack.getCount(), hasScale, scale);
+            }
+            if ("id".equals(k1.key())) {
+                if (hasScale) { state.lastSuccess = false; state.lastResult = 0; return true; }
+                state.lastSuccess = true;
+                state.lastResult = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().length();
+                return true;
+            }
+        }
+        if (segs.size() >= baseIdx + 2
+                && segs.get(baseIdx) instanceof CompiledPath.PathSegment.FieldKey k1 && "components".equals(k1.key())
+                && segs.get(baseIdx + 1) instanceof CompiledPath.PathSegment.FieldKey k2
+                && "minecraft:custom_data".equals(k2.key())) {
+            CustomData cd = getStackCustomDataFast(stack);
+            if (cd == null) {
+                state.lastSuccess = false; state.lastResult = 0; return true;
+            }
+            CompoundTag customTag = readCustomDataUnsafe(cd);
+            if (segs.size() == baseIdx + 2) {
+                return finishDataGetFromTag(state, customTag, hasScale, scale);
+            }
+            if (hasComplexSegmentsFrom(segs, baseIdx + 2)) return false;
+            Tag found = readMcTagPathSegments(customTag, segs, baseIdx + 2);
+            return finishDataGetFromTag(state, found, hasScale, scale);
+        }
+        return false;
+    }
+
+    private static boolean finishDataGetNumeric(JitExecState state, double val, boolean hasScale, double scale) {
+        state.lastSuccess = true;
+        state.lastResult = Mth.floor(hasScale ? (val * scale) : val);
+        return true;
+    }
+
+    private static boolean finishDataGetFromTag(JitExecState state, Tag found, boolean hasScale, double scale) {
+        if (found == null || found instanceof EndTag) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return true;
+        }
+        if (hasScale) {
+            if (!(found instanceof NumericTag nt)) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return true;
+            }
+            state.lastSuccess = true;
+            state.lastResult = Mth.floor(nt.doubleValue() * scale);
+            return true;
+        }
+        state.lastSuccess = true;
+        state.lastResult = mcTagDataGetResult(found, 1.0);
+        return true;
+    }
+
+    /**
+     * Direct in-place entity NBT write/remove lens bypassing {@code saveWithoutId} and {@code Entity.load}.
+     */
+    private static int tryFastWriteEntityNbtPath(
+            ServerLevel level, Entity e, CompiledPath path, StorageOpKind op,
+            Tag singleLiteral, List<Tag> vals, int insertIdx, boolean ownedValue,
+            Object[] macroArgs, List<String> paramNames
+    ) {
+        if (path == null || path.isEmpty() || path.hasDynamicSegments()) {
+            return -1;
+        }
+        if (!EntityNbtFilterBridge.usesVanillaSaveWithoutId(e) || !EntityNbtFilterBridge.usesVanillaLoad(e)) {
+            return -1;
+        }
+        List<CompiledPath.PathSegment> segs = path.segments();
+        if (!(segs.get(0) instanceof CompiledPath.PathSegment.FieldKey fk)) {
+            return -1;
+        }
+        String k = fk.key();
+
+        // Carrier 1: Entity.customData ("data")
+        if ("data".equals(k) && EntityNbtFilterBridge.hasDirectEntityDataKey(e)) {
+            CompoundTag cur = EntityNbtFilterBridge.readEntityCustomDataReadOnly(e);
+            if (op == StorageOpKind.REMOVE) {
+                if (cur == null || cur.isEmpty()) return 0;
+                if (segs.size() == 1) {
+                    EntityNbtFilterBridge.writeEntityCustomDataDirect(e, null);
+                    return 1;
+                }
+                CompoundTag working = cur.copy();
+                CompoundTag wrap = new CompoundTag();
+                wrap.put("data", working);
+                if (!removeMcTagPath(level, wrap, path, macroArgs, paramNames)) {
+                    return 0;
+                }
+                Tag updated = wrap.get("data");
+                if (updated != null && !(updated instanceof CompoundTag)) return -1;
+                EntityNbtFilterBridge.writeEntityCustomDataDirect(e, (CompoundTag) updated);
+                return 1;
+            }
+            CompoundTag working = (cur == null || cur.isEmpty()) ? null : cur.copy();
+            CompoundTag wrap = new CompoundTag();
+            if (working != null) wrap.put("data", working);
+            boolean changed = singleLiteral != null
+                    ? modifyMcTagPath(level, wrap, path, op, singleLiteral, insertIdx, ownedValue, macroArgs, paramNames)
+                    : modifyMcTagPathAll(level, wrap, path, op, vals, insertIdx, ownedValue, macroArgs, paramNames);
+            if (!changed) {
+                return 0;
+            }
+            Tag updated = wrap.get("data");
+            if (updated != null && !(updated instanceof CompoundTag)) {
+                return -1;
+            }
+            EntityNbtFilterBridge.writeEntityCustomDataDirect(e, (CompoundTag) updated);
+            return 1;
+        }
+
+        // Carrier 2: ItemStack count & components."minecraft:custom_data" on Item / item / equipment.<slot>
+        if (("Item".equals(k) || "item".equals(k)) && segs.size() >= 2) {
+            ItemStack curStack = resolveEntityItemStackFast(e, k);
+            if (curStack != null && !curStack.isEmpty()) {
+                ItemStack updated = tryFastMutateItemStackPath(
+                        level, curStack, segs, 1, op, singleLiteral, vals, insertIdx, ownedValue, macroArgs, paramNames);
+                if (updated == ItemStack.EMPTY) return 0;
+                if (updated != null) {
+                    if ("Item".equals(k) && e instanceof ItemEntity ie) {
+                        ie.setItem(updated);
+                        return 1;
+                    }
+                    if ("item".equals(k) && e instanceof Display.ItemDisplay id) {
+                        SlotAccess sa = id.getSlot(0);
+                        if (sa != null && sa.set(updated)) return 1;
+                    }
+                }
+            }
+        }
+        if ("equipment".equals(k) && e instanceof LivingEntity living && segs.size() >= 3
+                && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey slotKey) {
+            EquipmentSlot slot = EquipmentSlot.CODEC.byName(slotKey.key());
+            if (slot != null) {
+                ItemStack curStack = living.getItemBySlot(slot);
+                if (curStack != null && !curStack.isEmpty()) {
+                    ItemStack updated = tryFastMutateItemStackPath(
+                            level, curStack, segs, 2, op, singleLiteral, vals, insertIdx, ownedValue, macroArgs, paramNames);
+                    if (updated == ItemStack.EMPTY) return 0;
+                    if (updated != null) {
+                        living.setItemSlot(slot, updated);
+                        return 1;
+                    }
+                }
+            }
+        }
+
+        // Carrier 3: Direct scalar field SET
+        if (op != StorageOpKind.SET) {
+            return -1;
+        }
+        Tag val = singleLiteral != null ? singleLiteral : (vals != null && !vals.isEmpty() ? vals.get(vals.size() - 1) : null);
+        if (!(val instanceof NumericTag nt)) {
+            return -1;
+        }
+        if (segs.size() == 2 && segs.get(1) instanceof CompiledPath.PathSegment.Index idx) {
+            int i = idx.index();
+            switch (k) {
+                case "Pos" -> {
+                    int p = i < 0 ? 3 + i : i;
+                    if (p < 0 || p >= 3 || e.getVehicle() != null) return -1;
+                    double nv = nt.doubleValue();
+                    if (!Double.isFinite(nv)) return -1;
+                    double cx = e.getX(), cy = e.getY(), cz = e.getZ();
+                    double nx = p == 0 ? nv : cx, ny = p == 1 ? nv : cy, nz = p == 2 ? nv : cz;
+                    if (Double.compare(cx, nx) == 0 && Double.compare(cy, ny) == 0 && Double.compare(cz, nz) == 0) return 0;
+                    e.setPos(nx, ny, nz);
+                    return 1;
+                }
+                case "Motion" -> {
+                    int p = i < 0 ? 3 + i : i;
+                    if (p < 0 || p >= 3) return -1;
+                    double nv = nt.doubleValue();
+                    if (Math.abs(nv) > 10.0) return -1;
+                    Vec3 m = e.getDeltaMovement();
+                    double nx = p == 0 ? nv : m.x, ny = p == 1 ? nv : m.y, nz = p == 2 ? nv : m.z;
+                    if (Double.compare(m.x, nx) == 0 && Double.compare(m.y, ny) == 0 && Double.compare(m.z, nz) == 0) return 0;
+                    e.setDeltaMovement(nx, ny, nz);
+                    return 1;
+                }
+                case "Rotation" -> {
+                    int p = i < 0 ? 2 + i : i;
+                    if (p < 0 || p >= 2) return -1;
+                    float nv = nt.floatValue();
+                    if (!Float.isFinite(nv)) return -1;
+                    if (p == 0) {
+                        if (Float.compare(e.getYRot(), nv) == 0) return 0;
+                        e.setYRot(nv);
+                        e.setYHeadRot(nv);
+                        e.setYBodyRot(nv);
+                        return 1;
+                    } else {
+                        if (Float.compare(e.getXRot(), nv) == 0) return 0;
+                        e.setXRot(nv);
+                        return 1;
+                    }
+                }
+                default -> { return -1; }
+            }
+        }
+        if (segs.size() == 1) {
+            return switch (k) {
+                case "OnGround" -> {
+                    boolean nv = nt.byteValue() != 0;
+                    if (e.onGround() == nv) yield 0;
+                    e.setOnGround(nv);
+                    yield 1;
+                }
+                case "Invulnerable" -> {
+                    boolean nv = nt.byteValue() != 0;
+                    //? if >=26.3 {
+                    if (e.isPermanentlyInvulnerable() == nv) yield 0;
+                    e.setPermanentlyInvulnerable(nv);
+                    //? } else {
+                    //if (e.isInvulnerable() == nv) yield 0;
+                    //e.setInvulnerable(nv);
+                    //? }
+                    yield 1;
+                }
+                case "NoGravity" -> {
+                    boolean nv = nt.byteValue() != 0;
+                    if (e.isNoGravity() == nv) yield 0;
+                    e.setNoGravity(nv);
+                    yield 1;
+                }
+                case "Silent" -> {
+                    boolean nv = nt.byteValue() != 0;
+                    if (e.isSilent() == nv) yield 0;
+                    e.setSilent(nv);
+                    yield 1;
+                }
+                case "Glowing" -> {
+                    boolean nv = nt.byteValue() != 0;
+                    if (e.hasGlowingTag() == nv) yield 0;
+                    e.setGlowingTag(nv);
+                    yield 1;
+                }
+                case "CustomNameVisible" -> {
+                    boolean nv = nt.byteValue() != 0;
+                    if (e.isCustomNameVisible() == nv) yield 0;
+                    e.setCustomNameVisible(nv);
+                    yield 1;
+                }
+                case "Fire" -> {
+                    short nv = nt.shortValue();
+                    if ((short) e.getRemainingFireTicks() == nv) yield 0;
+                    e.setRemainingFireTicks(nv);
+                    yield 1;
+                }
+                case "Air" -> {
+                    int nv = nt.intValue();
+                    if (e.getAirSupply() == nv) yield 0;
+                    e.setAirSupply(nv);
+                    yield 1;
+                }
+                case "PortalCooldown" -> {
+                    int nv = nt.intValue();
+                    if (e.getPortalCooldown() == nv) yield 0;
+                    e.setPortalCooldown(nv);
+                    yield 1;
+                }
+                case "TicksFrozen" -> {
+                    int nv = nt.intValue();
+                    if (e.getTicksFrozen() == nv) yield 0;
+                    e.setTicksFrozen(nv);
+                    yield 1;
+                }
+                case "fall_distance" -> {
+                    double nv = nt.doubleValue();
+                    if (Double.compare(e.fallDistance, nv) == 0) yield 0;
+                    e.fallDistance = nv;
+                    yield 1;
+                }
+                case "Health" -> {
+                    if (!(e instanceof LivingEntity le)) yield -1;
+                    float nv = nt.floatValue();
+                    if (Float.compare(le.getHealth(), nv) == 0) yield 0;
+                    le.setHealth(nv);
+                    yield 1;
+                }
+                case "HurtTime" -> {
+                    if (!(e instanceof LivingEntity le)) yield -1;
+                    int nv = nt.shortValue();
+                    if (le.hurtTime == nv) yield 0;
+                    le.hurtTime = nv;
+                    yield 1;
+                }
+                case "DeathTime" -> {
+                    if (!(e instanceof LivingEntity le)) yield -1;
+                    int nv = nt.shortValue();
+                    if (le.deathTime == nv) yield 0;
+                    le.deathTime = nv;
+                    yield 1;
+                }
+                case "NoAI" -> {
+                    if (!(e instanceof Mob m)) yield -1;
+                    boolean nv = nt.byteValue() != 0;
+                    if (m.isNoAi() == nv) yield 0;
+                    m.setNoAi(nv);
+                    yield 1;
+                }
+                case "LeftHanded" -> {
+                    if (!(e instanceof Mob m)) yield -1;
+                    boolean nv = nt.byteValue() != 0;
+                    if (m.isLeftHanded() == nv) yield 0;
+                    m.setLeftHanded(nv);
+                    yield 1;
+                }
+                case "CanPickUpLoot" -> {
+                    if (!(e instanceof Mob m)) yield -1;
+                    boolean nv = nt.byteValue() != 0;
+                    if (m.canPickUpLoot() == nv) yield 0;
+                    m.setCanPickUpLoot(nv);
+                    yield 1;
+                }
+                case "Sitting" -> {
+                    if (!(e instanceof TamableAnimal ta)) yield -1;
+                    boolean nv = nt.byteValue() != 0;
+                    if (ta.isOrderedToSit() == nv) yield 0;
+                    ta.setOrderedToSit(nv);
+                    yield 1;
+                }
+                case "interpolation_duration" -> {
+                    if (!(e instanceof Display d)) yield -1;
+                    InvokerDisplay inv = (InvokerDisplay) d;
+                    int nv = nt.intValue();
+                    if (inv.mcfjit$getTransformationInterpolationDuration() == nv) yield 0;
+                    inv.mcfjit$setTransformationInterpolationDuration(nv);
+                    yield 1;
+                }
+                case "teleport_duration" -> {
+                    if (!(e instanceof Display d)) yield -1;
+                    InvokerDisplay inv = (InvokerDisplay) d;
+                    int nv = nt.intValue();
+                    if (inv.mcfjit$getPosRotInterpolationDuration() == nv) yield 0;
+                    inv.mcfjit$setPosRotInterpolationDuration(nv);
+                    yield 1;
+                }
+                case "view_range" -> {
+                    if (!(e instanceof Display d)) yield -1;
+                    InvokerDisplay inv = (InvokerDisplay) d;
+                    float nv = nt.floatValue();
+                    if (Float.compare(inv.mcfjit$getViewRange(), nv) == 0) yield 0;
+                    inv.mcfjit$setViewRange(nv);
+                    yield 1;
+                }
+                case "shadow_radius" -> {
+                    if (!(e instanceof Display d)) yield -1;
+                    InvokerDisplay inv = (InvokerDisplay) d;
+                    float nv = nt.floatValue();
+                    if (Float.compare(inv.mcfjit$getShadowRadius(), nv) == 0) yield 0;
+                    inv.mcfjit$setShadowRadius(nv);
+                    yield 1;
+                }
+                case "shadow_strength" -> {
+                    if (!(e instanceof Display d)) yield -1;
+                    InvokerDisplay inv = (InvokerDisplay) d;
+                    float nv = nt.floatValue();
+                    if (Float.compare(inv.mcfjit$getShadowStrength(), nv) == 0) yield 0;
+                    inv.mcfjit$setShadowStrength(nv);
+                    yield 1;
+                }
+                case "width" -> {
+                    if (!(e instanceof Display d)) yield -1;
+                    InvokerDisplay inv = (InvokerDisplay) d;
+                    float nv = nt.floatValue();
+                    if (Float.compare(inv.mcfjit$getWidth(), nv) == 0) yield 0;
+                    inv.mcfjit$setWidth(nv);
+                    yield 1;
+                }
+                case "height" -> {
+                    if (!(e instanceof Display d)) yield -1;
+                    InvokerDisplay inv = (InvokerDisplay) d;
+                    float nv = nt.floatValue();
+                    if (Float.compare(inv.mcfjit$getHeight(), nv) == 0) yield 0;
+                    inv.mcfjit$setHeight(nv);
+                    yield 1;
+                }
+                case "glow_color_override" -> {
+                    if (!(e instanceof Display d)) yield -1;
+                    InvokerDisplay inv = (InvokerDisplay) d;
+                    int nv = nt.intValue();
+                    if (inv.mcfjit$getGlowColorOverride() == nv) yield 0;
+                    inv.mcfjit$setGlowColorOverride(nv);
+                    yield 1;
+                }
+                default -> -1;
+            };
+        }
+        return -1;
+    }
+
+    /**
+     * Direct in-place BlockEntity NBT write/remove lens for container slot updates,
+     * {@code CommandBlockEntity}, and {@code SignBlockEntity}.
+     */
+    private static int tryFastWriteBlockEntityNbtPath(
+            ServerLevel level, BlockPos pos, BlockEntity be, CompiledPath path, StorageOpKind op,
+            Tag singleLiteral, List<Tag> vals, int insertIdx, boolean ownedValue,
+            Object[] macroArgs, List<String> paramNames
+    ) {
+        if (path == null || path.isEmpty() || path.hasDynamicSegments()) {
+            return -1;
+        }
+        List<CompiledPath.PathSegment> segs = path.segments();
+        if (!(segs.get(0) instanceof CompiledPath.PathSegment.FieldKey fk)) {
+            return -1;
+        }
+        String top = fk.key();
+
+        if (be instanceof RandomizableContainer rc && be instanceof RandomizableContainerBlockEntity
+                && "Items".equals(top) && rc.getLootTable() == null
+                && segs.size() >= 2
+                && segs.get(1) instanceof CompiledPath.PathSegment.FilteredList fl
+                && fl.filter().size() == 1 && fl.filter().get("Slot") instanceof NbtValue.NbtByte sb) {
+            int slot = sb.value() & 0xFF;
+            if (slot < 0 || slot >= rc.getContainerSize()) {
+                return op == StorageOpKind.REMOVE ? 0 : -1;
+            }
+            ItemStack curStack = rc.getItem(slot);
+            if (curStack.isEmpty()) {
+                return op == StorageOpKind.REMOVE ? 0 : -1;
+            }
+            if (segs.size() == 2 && op == StorageOpKind.REMOVE) {
+                rc.setItem(slot, ItemStack.EMPTY);
+                notifyBlockEntityChanged(level, pos, be);
+                return 1;
+            }
+            if (segs.size() >= 3) {
+                ItemStack updated = tryFastMutateItemStackPath(
+                        level, curStack, segs, 2, op, singleLiteral, vals, insertIdx, ownedValue, macroArgs, paramNames);
+                if (updated == ItemStack.EMPTY) return 0;
+                if (updated != null) {
+                    rc.setItem(slot, updated);
+                    notifyBlockEntityChanged(level, pos, be);
+                    return 1;
+                }
+            }
+        }
+
+        if (op == StorageOpKind.SET && segs.size() == 1) {
+            Tag val = singleLiteral != null ? singleLiteral : (vals != null && !vals.isEmpty() ? vals.get(vals.size() - 1) : null);
+            if (val == null) return -1;
+            if (be instanceof CommandBlockEntity cbe) {
+                BaseCommandBlock cb = cbe.getCommandBlock();
+                switch (top) {
+                    case "Command" -> {
+                        if (!(val instanceof StringTag st)) return -1;
+                        String nv = st.value();
+                        if (nv.equals(cb.getCommand())) return 0;
+                        cb.setCommand(nv);
+                        notifyBlockEntityChanged(level, pos, be);
+                        return 1;
+                    }
+                    case "auto" -> {
+                        if (!(val instanceof NumericTag nt)) return -1;
+                        boolean nv = nt.byteValue() != 0;
+                        if (cbe.isAutomatic() == nv) return 0;
+                        cbe.setAutomatic(nv);
+                        notifyBlockEntityChanged(level, pos, be);
+                        return 1;
+                    }
+                    case "powered" -> {
+                        if (!(val instanceof NumericTag nt)) return -1;
+                        boolean nv = nt.byteValue() != 0;
+                        if (cbe.isPowered() == nv) return 0;
+                        cbe.setPowered(nv);
+                        notifyBlockEntityChanged(level, pos, be);
+                        return 1;
+                    }
+                    case "SuccessCount" -> {
+                        if (!(val instanceof NumericTag nt)) return -1;
+                        int nv = nt.intValue();
+                        if (cb.getSuccessCount() == nv) return 0;
+                        cb.setSuccessCount(nv);
+                        notifyBlockEntityChanged(level, pos, be);
+                        return 1;
+                    }
+                    case "TrackOutput" -> {
+                        if (!(val instanceof NumericTag nt)) return -1;
+                        boolean nv = nt.byteValue() != 0;
+                        if (cb.isTrackOutput() == nv) return 0;
+                        cb.setTrackOutput(nv);
+                        notifyBlockEntityChanged(level, pos, be);
+                        return 1;
+                    }
+                    default -> {}
+                }
+            }
+            if (be instanceof SignBlockEntity sbe && "is_waxed".equals(top) && val instanceof NumericTag nt) {
+                boolean nv = nt.byteValue() != 0;
+                return sbe.setWaxed(nv) ? 1 : 0; // setWaxed already invokes markUpdated() (setChanged + sendBlockUpdated)
+            }
+        }
+        return -1;
+    }
+
+    private static void notifyBlockEntityChanged(ServerLevel level, BlockPos pos, BlockEntity be) {
+        be.setChanged();
+        if (BlockRuntimeOps.isPosLoaded(level, pos)) {
+            BlockState bs = level.getBlockState(pos);
+            level.sendBlockUpdated(be.getBlockPos(), bs, bs, 3);
+        }
+    }
+
+    private static ItemStack tryFastMutateItemStackPath(
+            ServerLevel level, ItemStack stack, List<CompiledPath.PathSegment> segs, int baseIdx,
+            StorageOpKind op, Tag singleLiteral, List<Tag> vals, int insertIdx, boolean ownedValue,
+            Object[] macroArgs, List<String> paramNames
+    ) {
+        if (segs.size() == baseIdx + 1 && op == StorageOpKind.SET
+                && segs.get(baseIdx) instanceof CompiledPath.PathSegment.FieldKey k1 && "count".equals(k1.key())) {
+            Tag val = singleLiteral != null ? singleLiteral : (vals != null && !vals.isEmpty() ? vals.get(vals.size() - 1) : null);
+            if (!(val instanceof NumericTag nt)) return null;
+            int nv = nt.intValue();
+            if (nv < 1 || nv > 99) return null;
+            if (stack.getCount() == nv) return ItemStack.EMPTY;
+            ItemStack copy = stack.copy();
+            copy.setCount(nv);
+            return copy;
+        }
+        if (segs.size() >= baseIdx + 2
+                && segs.get(baseIdx) instanceof CompiledPath.PathSegment.FieldKey k1 && "components".equals(k1.key())
+                && segs.get(baseIdx + 1) instanceof CompiledPath.PathSegment.FieldKey k2
+                && "minecraft:custom_data".equals(k2.key())) {
+            int subStart = baseIdx + 2;
+            if (hasComplexSegmentsFrom(segs, subStart)) return null;
+            CustomData curCd = getStackCustomDataFast(stack);
+            CompoundTag curTag = curCd != null ? readCustomDataUnsafe(curCd) : null;
+
+            CompiledPath subPath = subStart >= segs.size()
+                    ? new CompiledPath(List.of(new CompiledPath.PathSegment.FieldKey("cd")), "cd")
+                    : buildSubCompiledPath("cd", segs, subStart);
+
+            if (op == StorageOpKind.REMOVE) {
+                if (curTag == null) return ItemStack.EMPTY;
+                if (subStart >= segs.size()) {
+                    ItemStack copy = stack.copy();
+                    copy.remove(DataComponents.CUSTOM_DATA);
+                    return copy;
+                }
+                CompoundTag wrap = new CompoundTag();
+                wrap.put("cd", curTag.copy());
+                if (!removeMcTagPath(level, wrap, subPath, macroArgs, paramNames)) {
+                    return ItemStack.EMPTY;
+                }
+                Tag updated = wrap.get("cd");
+                if (updated != null && !(updated instanceof CompoundTag)) return null;
+                ItemStack copy = stack.copy();
+                CompoundTag updatedCmp = (CompoundTag) updated;
+                if (updatedCmp == null) {
+                    copy.remove(DataComponents.CUSTOM_DATA);
+                } else {
+                    copy.set(DataComponents.CUSTOM_DATA, CustomData.of(updatedCmp));
+                }
+                return copy;
+            }
+            CompoundTag wrap = new CompoundTag();
+            if (curTag != null) wrap.put("cd", curTag.copy());
+            boolean changed = singleLiteral != null
+                    ? modifyMcTagPath(level, wrap, subPath, op, singleLiteral, insertIdx, ownedValue, macroArgs, paramNames)
+                    : modifyMcTagPathAll(level, wrap, subPath, op, vals, insertIdx, ownedValue, macroArgs, paramNames);
+            if (!changed) return ItemStack.EMPTY;
+            Tag updated = wrap.get("cd");
+            if (!(updated instanceof CompoundTag updatedCmp)) return null;
+            ItemStack copy = stack.copy();
+            copy.set(DataComponents.CUSTOM_DATA, CustomData.of(updatedCmp));
+            return copy;
+        }
+        return null;
+    }
+
+    private static CompiledPath buildSubCompiledPath(
+            String rootKey, List<CompiledPath.PathSegment> segs, int startIdx
+    ) {
+        List<CompiledPath.PathSegment> sub = new ArrayList<>(segs.size() - startIdx + 1);
+        sub.add(new CompiledPath.PathSegment.FieldKey(rootKey));
+        for (int i = startIdx, n = segs.size(); i < n; i++) {
+            sub.add(segs.get(i));
+        }
+        return new CompiledPath(sub, rootKey);
+    }
+
     static Tag tryFastReadEntityNbtPath(ServerLevel level, Entity e, CompiledPath path) {
         return tryFastReadEntityNbtPath(level, e, path, true);
     }
 
     static Tag tryFastReadEntityNbtPath(ServerLevel level, Entity e, CompiledPath path, boolean copyMutable) {
+        if (!EntityNbtFilterBridge.usesVanillaSaveWithoutId(e)) return null;
         List<CompiledPath.PathSegment> segs = path.segments();
         if (segs.isEmpty()) return null;
         if (!(segs.get(0) instanceof CompiledPath.PathSegment.FieldKey fk)) return null;
@@ -1115,6 +2249,7 @@ public final class NbtRuntimeOps {
             if (customTag == null) {
                 return null;
             }
+            preserveEntityFastReadSideEffects(e);
             if (segs.size() == 1) {
                 return copyMutable ? customTag.copy() : customTag;
             }
@@ -1124,7 +2259,7 @@ public final class NbtRuntimeOps {
             return (copyMutable && !isImmutableTag(found)) ? found.copy() : found;
         }
         if (segs.size() == 1) {
-            return switch (k0) {
+            Tag direct = switch (k0) {
                 case "Pos" -> {
                     Entity veh = e.getVehicle();
                     ListTag lt = new ListTag();
@@ -1156,8 +2291,11 @@ public final class NbtRuntimeOps {
                 case "NoGravity" -> e.isNoGravity() ? ByteTag.ONE : null;
                 case "Silent" -> e.isSilent() ? ByteTag.ONE : null;
                 case "Glowing" -> e.hasGlowingTag() ? ByteTag.ONE : null;
+                case "CustomNameVisible" -> e.isCustomNameVisible() ? ByteTag.ONE : null;
                 case "Fire" -> ShortTag.valueOf((short) e.getRemainingFireTicks());
                 case "Air" -> ShortTag.valueOf((short) e.getAirSupply());
+                case "PortalCooldown" -> IntTag.valueOf(e.getPortalCooldown());
+                case "TicksFrozen" -> e.getTicksFrozen() > 0 ? IntTag.valueOf(e.getTicksFrozen()) : null;
                 case "fall_distance" -> DoubleTag.valueOf(e.fallDistance);
                 case "UUID" -> new IntArrayTag(UUIDUtil.uuidToIntArray(e.getUUID()));
                 case "Tags" -> {
@@ -1167,100 +2305,156 @@ public final class NbtRuntimeOps {
                     for (String t : tags) lt.add(StringTag.valueOf(t));
                     yield lt;
                 }
+                case "Health" -> (e instanceof LivingEntity le) ? FloatTag.valueOf(le.getHealth()) : null;
+                case "HurtTime" -> (e instanceof LivingEntity le) ? ShortTag.valueOf((short) le.hurtTime) : null;
+                case "DeathTime" -> (e instanceof LivingEntity le) ? ShortTag.valueOf((short) le.deathTime) : null;
+                //? if <26.3 {
+                //case "HurtByTimestamp" -> (e instanceof LivingEntity le) ? IntTag.valueOf(le.getLastHurtByMobTimestamp()) : null;
+                //? }
+                case "AbsorptionAmount" -> (e instanceof LivingEntity le) ? FloatTag.valueOf(le.getAbsorptionAmount()) : null;
+                case "FallFlying" -> (e instanceof LivingEntity le) ? ByteTag.valueOf(le.isFallFlying()) : null;
+                case "NoAI" -> (e instanceof Mob m && m.isNoAi()) ? ByteTag.ONE : null;
+                case "LeftHanded" -> (e instanceof Mob m) ? ByteTag.valueOf(m.isLeftHanded()) : null;
+                case "CanPickUpLoot" -> (e instanceof Mob m) ? ByteTag.valueOf(m.canPickUpLoot()) : null;
+                case "PersistenceRequired" -> (e instanceof Mob m) ? ByteTag.valueOf(m.isPersistenceRequired()) : null;
+                case "Age" -> (e instanceof AgeableMob am) ? IntTag.valueOf(am.getAge())
+                        : ((e instanceof ItemEntity ie) ? ShortTag.valueOf((short) ie.getAge()) : null);
+                case "Sitting" -> (e instanceof TamableAnimal ta) ? ByteTag.valueOf(ta.isOrderedToSit()) : null;
+                case "Owner" -> {
+                    if (e instanceof TamableAnimal ta) {
+                        var ref = ta.getOwnerReference();
+                        UUID ownerUuid = ref != null ? ref.getUUID() : null;
+                        yield ownerUuid != null ? new IntArrayTag(UUIDUtil.uuidToIntArray(ownerUuid)) : null;
+                    }
+                    yield null;
+                }
                 case "SelectedItemSlot" -> (e instanceof Player p)
                         ? IntTag.valueOf(p.getInventory().getSelectedSlot()) : null;
                 case "playerGameType" -> (e instanceof ServerPlayer sp && sp.gameMode() != null)
                         ? IntTag.valueOf(sp.gameMode().getId()) : null;
                 case "interpolation_duration" -> (e instanceof Display d)
                         ? IntTag.valueOf(((InvokerDisplay) d).mcfjit$getTransformationInterpolationDuration()) : null;
+                case "teleport_duration" -> (e instanceof Display d)
+                        ? IntTag.valueOf(((InvokerDisplay) d).mcfjit$getPosRotInterpolationDuration()) : null;
                 case "view_range" -> (e instanceof Display d)
                         ? FloatTag.valueOf(((InvokerDisplay) d).mcfjit$getViewRange()) : null;
+                case "shadow_radius" -> (e instanceof Display d)
+                        ? FloatTag.valueOf(((InvokerDisplay) d).mcfjit$getShadowRadius()) : null;
+                case "shadow_strength" -> (e instanceof Display d)
+                        ? FloatTag.valueOf(((InvokerDisplay) d).mcfjit$getShadowStrength()) : null;
+                case "width" -> (e instanceof Display d)
+                        ? FloatTag.valueOf(((InvokerDisplay) d).mcfjit$getWidth()) : null;
+                case "height" -> (e instanceof Display d)
+                        ? FloatTag.valueOf(((InvokerDisplay) d).mcfjit$getHeight()) : null;
+                case "glow_color_override" -> (e instanceof Display d)
+                        ? IntTag.valueOf(((InvokerDisplay) d).mcfjit$getGlowColorOverride()) : null;
+                case "billboard" -> (e instanceof Display d)
+                        ? StringTag.valueOf(((InvokerDisplay) d).mcfjit$getBillboardConstraints().getSerializedName()) : null;
                 default -> null;
             };
+            if (direct != null) {
+                preserveEntityFastReadSideEffects(e);
+            }
+            return direct;
         }
 
         if (segs.size() == 2 && segs.get(1) instanceof CompiledPath.PathSegment.Index idx) {
             int i = idx.index();
-            if ("Pos".equals(k0)) {
-                int p = i < 0 ? 3 + i : i;
-                Entity veh = e.getVehicle();
-                return switch (p) {
-                    case 0 -> DoubleTag.valueOf(veh != null ? veh.getX() : e.getX());
-                    case 1 -> DoubleTag.valueOf(e.getY());
-                    case 2 -> DoubleTag.valueOf(veh != null ? veh.getZ() : e.getZ());
-                    default -> null;
-                };
+            Tag direct = switch (k0) {
+                case "Pos" -> {
+                    int p = i < 0 ? 3 + i : i;
+                    Entity veh = e.getVehicle();
+                    yield switch (p) {
+                        case 0 -> DoubleTag.valueOf(veh != null ? veh.getX() : e.getX());
+                        case 1 -> DoubleTag.valueOf(e.getY());
+                        case 2 -> DoubleTag.valueOf(veh != null ? veh.getZ() : e.getZ());
+                        default -> null;
+                    };
+                }
+                case "Motion" -> {
+                    int p = i < 0 ? 3 + i : i;
+                    Vec3 m = e.getDeltaMovement();
+                    yield switch (p) {
+                        case 0 -> DoubleTag.valueOf(m.x);
+                        case 1 -> DoubleTag.valueOf(m.y);
+                        case 2 -> DoubleTag.valueOf(m.z);
+                        default -> null;
+                    };
+                }
+                case "Rotation" -> {
+                    int p = i < 0 ? 2 + i : i;
+                    yield switch (p) {
+                        case 0 -> FloatTag.valueOf(e.getYRot());
+                        case 1 -> FloatTag.valueOf(e.getXRot());
+                        default -> null;
+                    };
+                }
+                case "UUID" -> {
+                    int p = i < 0 ? 4 + i : i;
+                    if (p < 0 || p >= 4) yield null;
+                    UUID uuid = e.getUUID();
+                    long msb = uuid.getMostSignificantBits();
+                    long lsb = uuid.getLeastSignificantBits();
+                    yield IntTag.valueOf(switch (p) {
+                        case 0 -> (int) (msb >> 32);
+                        case 1 -> (int) msb;
+                        case 2 -> (int) (lsb >> 32);
+                        default -> (int) lsb;
+                    });
+                }
+                default -> null;
+            };
+            if (direct != null) {
+                preserveEntityFastReadSideEffects(e);
             }
-            if ("Motion".equals(k0)) {
-                int p = i < 0 ? 3 + i : i;
-                Vec3 m = e.getDeltaMovement();
-                return switch (p) {
-                    case 0 -> DoubleTag.valueOf(m.x);
-                    case 1 -> DoubleTag.valueOf(m.y);
-                    case 2 -> DoubleTag.valueOf(m.z);
-                    default -> null;
-                };
-            }
-            if ("Rotation".equals(k0)) {
-                int p = i < 0 ? 2 + i : i;
-                return switch (p) {
-                    case 0 -> FloatTag.valueOf(e.getYRot());
-                    case 1 -> FloatTag.valueOf(e.getXRot());
-                    default -> null;
-                };
-            }
-            if ("UUID".equals(k0)) {
-                int p = i < 0 ? 4 + i : i;
-                if (p < 0 || p >= 4) return null;
-                return IntTag.valueOf(UUIDUtil.uuidToIntArray(e.getUUID())[p]);
-            }
+            return direct;
         }
 
-        if (segs.size() >= 3
-                && ("item".equals(k0) || "Item".equals(k0) || "SelectedItem".equals(k0))
-                && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey fk1 && "components".equals(fk1.key())
-                && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey fk2 && "minecraft:custom_data".equals(fk2.key())) {
-            ItemStack stack = ItemStack.EMPTY;
-            if ("SelectedItem".equals(k0) && e instanceof Player p) {
-                stack = p.getMainHandItem();
-            } else if ("Item".equals(k0) && e instanceof ItemEntity ie) {
-                stack = ie.getItem();
-            } else if ("item".equals(k0) && e instanceof Display.ItemDisplay) {
-                SlotAccess sa = e.getSlot(0);
-                if (sa != null) stack = sa.get();
-            } else if ("item".equals(k0) && e instanceof AbstractVillager) {
-                return null;
-            } else {
-                return null;
+        if ("item".equals(k0) || "Item".equals(k0) || "SelectedItem".equals(k0)) {
+            ItemStack stack = resolveEntityItemStackFast(e, k0);
+            if (stack != null && !stack.isEmpty()) {
+                Tag res = readItemStackPathFast(stack, segs, 1, copyMutable);
+                if (res != null) return res;
             }
-            if (stack.isEmpty()) return null;
-            DataComponentPatch patch = stack.getComponentsPatch();
-            CustomData cd = patch != null ? patch.get(DataComponentMap.EMPTY, DataComponents.CUSTOM_DATA) : null;
-            if (cd == null) return null;
-            CompoundTag customTag = readCustomDataUnsafe(cd);
-            if (segs.size() == 3) return copyMutable ? customTag.copy() : customTag;
-            if (hasComplexSegmentsFrom(segs, 3)) return null;
-            Tag found = readMcTagPathSegments(customTag, segs, 3);
-            if (found == null) return null;
-            return (copyMutable && !isImmutableTag(found)) ? found.copy() : found;
         }
-        if (segs.size() >= 4 && "equipment".equals(k0) && e instanceof LivingEntity living
-                && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey slotKey
-                && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2 && "components".equals(k2.key())
-                && segs.get(3) instanceof CompiledPath.PathSegment.FieldKey k3 && "minecraft:custom_data".equals(k3.key())) {
+        if ("equipment".equals(k0) && e instanceof LivingEntity living
+                && segs.size() >= 3 && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey slotKey) {
             EquipmentSlot slot = EquipmentSlot.CODEC.byName(slotKey.key());
             if (slot == null || (e instanceof Player && slot == EquipmentSlot.MAINHAND)) {
                 return null;
             }
             ItemStack stack = living.getItemBySlot(slot);
             if (stack == null || stack.isEmpty()) return null;
-            DataComponentPatch patch = stack.getComponentsPatch();
-            CustomData cd = patch != null ? patch.get(DataComponentMap.EMPTY, DataComponents.CUSTOM_DATA) : null;
+            Tag res = readItemStackPathFast(stack, segs, 2, copyMutable);
+            if (res != null) {
+                preserveEntityFastReadSideEffects(e);
+                return res;
+            }
+        }
+        return null;
+    }
+
+    private static Tag readItemStackPathFast(
+            ItemStack stack, List<CompiledPath.PathSegment> segs, int baseIdx, boolean copyMutable
+    ) {
+        if (segs.size() == baseIdx + 1 && segs.get(baseIdx) instanceof CompiledPath.PathSegment.FieldKey k1) {
+            if ("id".equals(k1.key())) {
+                return StringTag.valueOf(BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+            }
+            if ("count".equals(k1.key())) {
+                return IntTag.valueOf(stack.getCount());
+            }
+        }
+        if (segs.size() >= baseIdx + 2
+                && segs.get(baseIdx) instanceof CompiledPath.PathSegment.FieldKey k1 && "components".equals(k1.key())
+                && segs.get(baseIdx + 1) instanceof CompiledPath.PathSegment.FieldKey k2
+                && "minecraft:custom_data".equals(k2.key())) {
+            CustomData cd = getStackCustomDataFast(stack);
             if (cd == null) return null;
             CompoundTag customTag = readCustomDataUnsafe(cd);
-            if (segs.size() == 4) return copyMutable ? customTag.copy() : customTag;
-            if (hasComplexSegmentsFrom(segs, 4)) return null;
-            Tag found = readMcTagPathSegments(customTag, segs, 4);
+            if (segs.size() == baseIdx + 2) return copyMutable ? customTag.copy() : customTag;
+            if (hasComplexSegmentsFrom(segs, baseIdx + 2)) return null;
+            Tag found = readMcTagPathSegments(customTag, segs, baseIdx + 2);
             if (found == null) return null;
             return (copyMutable && !isImmutableTag(found)) ? found.copy() : found;
         }
@@ -1286,15 +2480,46 @@ public final class NbtRuntimeOps {
     ) {
         if (root == null) return null;
         if (path == null || path.isEmpty()) return root;
-        if (hasComplexSegment(path)) {
+        if (hasInjectedDynamicSegment(path, macroArgs, paramNames)) {
             return readViaVanillaNbtPath(level, root, path, macroArgs, paramNames);
         }
         List<CompiledPath.PathSegment> segs = path.segments();
-        if (!path.hasDynamicSegments()) {
-            return readMcTagPathSegments(root, segs, 0);
+        if (!hasMultiMatchSegment(segs)) {
+            return readDeterministicPath(level, root, segs, macroArgs, paramNames);
         }
-        Tag cur = root;
-        for (int i = 0; i < segs.size(); i++) {
+        return findFirstComplexMatch(level, root, segs, 0, macroArgs, paramNames);
+    }
+
+    static Tag readUniqueMcTagPath(
+            ServerLevel level, CompoundTag root, CompiledPath path, Object[] macroArgs, List<String> paramNames
+    ) {
+        if (root == null) return null;
+        if (path == null || path.isEmpty()) return root;
+        if (hasInjectedDynamicSegment(path, macroArgs, paramNames)) {
+            try {
+                NbtPathArgument.NbtPath p = parseVanillaPathForEval(level, path, macroArgs, paramNames);
+                if (p == null) return null;
+                List<Tag> found = p.get(root);
+                return found.size() == 1 ? found.get(0) : null;
+            } catch (Exception e) {
+                return null;
+            }
+        }
+        List<CompiledPath.PathSegment> segs = path.segments();
+        if (!hasMultiMatchSegment(segs)) {
+            return readDeterministicPath(level, root, segs, macroArgs, paramNames);
+        }
+        Tag[] holder = new Tag[1];
+        collectUniqueComplexMatch(level, root, segs, 0, macroArgs, paramNames, holder);
+        return holder[0] == AMBIGUOUS_MATCH ? null : holder[0];
+    }
+
+    private static Tag readDeterministicPath(
+            ServerLevel level, Tag start, List<CompiledPath.PathSegment> segs,
+            Object[] macroArgs, List<String> paramNames
+    ) {
+        Tag cur = start;
+        for (int i = 0, n = segs.size(); i < n; i++) {
             CompiledPath.PathSegment seg = segs.get(i);
             if (seg instanceof CompiledPath.PathSegment.FieldKey fk) {
                 if (!(cur instanceof CompoundTag cmp)) return null;
@@ -1302,10 +2527,7 @@ public final class NbtRuntimeOps {
                 if (cur == null) return null;
             } else if (seg instanceof CompiledPath.PathSegment.DynamicFieldKey dfk) {
                 String k = dfk.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
-                if (k == null) {
-                    return readViaVanillaNbtPath(level, root, path, macroArgs, paramNames);
-                }
-                if (!(cur instanceof CompoundTag cmp)) return null;
+                if (k == null || !(cur instanceof CompoundTag cmp)) return null;
                 cur = cmp.get(k);
                 if (cur == null) return null;
             } else if (seg instanceof CompiledPath.PathSegment.Index idx) {
@@ -1313,16 +2535,260 @@ public final class NbtRuntimeOps {
                 if (cur == null) return null;
             } else if (seg instanceof CompiledPath.PathSegment.DynamicIndex di) {
                 Integer resolvedIdx = di.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
-                if (resolvedIdx == null) {
-                    return readViaVanillaNbtPath(level, root, path, macroArgs, paramNames);
-                }
+                if (resolvedIdx == null) return null;
                 cur = readIndexedTag(cur, resolvedIdx);
                 if (cur == null) return null;
+            } else if (seg instanceof CompiledPath.PathSegment.FilteredCompound fc) {
+                if (!(cur instanceof CompoundTag)) return null;
+                CompoundTag pat = resolveFilterTag(level, fc, fc.filter());
+                if (!NbtUtils.compareNbt(pat, cur, true)) return null;
             } else {
                 return null;
             }
         }
         return cur;
+    }
+
+    private static CompoundTag resolveFilterTag(
+            ServerLevel level, Object segObj, Map<String, NbtValue> filter
+    ) {
+        if (filter.isEmpty()) return EMPTY_COMPOUND;
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
+        CompoundTag cached = caches.compiledPathFilters.get(segObj);
+        if (cached != null) return cached;
+        CompoundTag built = new CompoundTag();
+        for (var e : filter.entrySet()) {
+            Tag t = irNbtToMcTag(e.getValue());
+            if (t != null) built.put(e.getKey(), t);
+        }
+        caches.compiledPathFilters.put(segObj, built);
+        return built;
+    }
+
+    private static boolean hasMultiMatchSegment(List<CompiledPath.PathSegment> segs) {
+        for (int i = 0, n = segs.size(); i < n; i++) {
+            CompiledPath.PathSegment s = segs.get(i);
+            if (s instanceof CompiledPath.PathSegment.AllElements
+                    || s instanceof CompiledPath.PathSegment.FilteredList) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Tag findFirstComplexMatch(
+            ServerLevel level, Tag cur, List<CompiledPath.PathSegment> segs, int idx,
+            Object[] macroArgs, List<String> paramNames
+    ) {
+        int n = segs.size();
+        for (int i = idx; i < n; i++) {
+            CompiledPath.PathSegment seg = segs.get(i);
+            if (seg instanceof CompiledPath.PathSegment.FieldKey fk) {
+                if (!(cur instanceof CompoundTag cmp)) return null;
+                cur = cmp.get(fk.key());
+                if (cur == null) return null;
+            } else if (seg instanceof CompiledPath.PathSegment.DynamicFieldKey dfk) {
+                String k = dfk.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
+                if (k == null || !(cur instanceof CompoundTag cmp)) return null;
+                cur = cmp.get(k);
+                if (cur == null) return null;
+            } else if (seg instanceof CompiledPath.PathSegment.Index ix) {
+                cur = readIndexedTag(cur, ix.index());
+                if (cur == null) return null;
+            } else if (seg instanceof CompiledPath.PathSegment.DynamicIndex di) {
+                Integer r = di.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
+                if (r == null) return null;
+                cur = readIndexedTag(cur, r);
+                if (cur == null) return null;
+            } else if (seg instanceof CompiledPath.PathSegment.FilteredCompound fc) {
+                if (!(cur instanceof CompoundTag) || !NbtUtils.compareNbt(resolveFilterTag(level, fc, fc.filter()), cur, true)) {
+                    return null;
+                }
+            } else if (seg instanceof CompiledPath.PathSegment.AllElements) {
+                if (!(cur instanceof CollectionTag col)) return null;
+                for (int j = 0, sz = col.size(); j < sz; j++) {
+                    Tag m = findFirstComplexMatch(level, col.get(j), segs, i + 1, macroArgs, paramNames);
+                    if (m != null) return m;
+                }
+                return null;
+            } else if (seg instanceof CompiledPath.PathSegment.FilteredList fl) {
+                if (!(cur instanceof ListTag list)) return null;
+                CompoundTag pat = resolveFilterTag(level, fl, fl.filter());
+                for (int j = 0, sz = list.size(); j < sz; j++) {
+                    Tag el = list.get(j);
+                    if (NbtUtils.compareNbt(pat, el, true)) {
+                        Tag m = findFirstComplexMatch(level, el, segs, i + 1, macroArgs, paramNames);
+                        if (m != null) return m;
+                    }
+                }
+                return null;
+            } else {
+                return null;
+            }
+        }
+        return cur;
+    }
+
+    private static void collectUniqueComplexMatch(
+            ServerLevel level, Tag cur, List<CompiledPath.PathSegment> segs, int idx,
+            Object[] macroArgs, List<String> paramNames, Tag[] holder
+    ) {
+        if (holder[0] == AMBIGUOUS_MATCH) return;
+        int n = segs.size();
+        for (int i = idx; i < n; i++) {
+            CompiledPath.PathSegment seg = segs.get(i);
+            if (seg instanceof CompiledPath.PathSegment.FieldKey fk) {
+                if (!(cur instanceof CompoundTag cmp)) return;
+                cur = cmp.get(fk.key());
+                if (cur == null) return;
+            } else if (seg instanceof CompiledPath.PathSegment.DynamicFieldKey dfk) {
+                String k = dfk.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
+                if (k == null || !(cur instanceof CompoundTag cmp)) return;
+                cur = cmp.get(k);
+                if (cur == null) return;
+            } else if (seg instanceof CompiledPath.PathSegment.Index ix) {
+                cur = readIndexedTag(cur, ix.index());
+                if (cur == null) return;
+            } else if (seg instanceof CompiledPath.PathSegment.DynamicIndex di) {
+                Integer r = di.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
+                if (r == null) return;
+                cur = readIndexedTag(cur, r);
+                if (cur == null) return;
+            } else if (seg instanceof CompiledPath.PathSegment.FilteredCompound fc) {
+                if (!(cur instanceof CompoundTag) || !NbtUtils.compareNbt(resolveFilterTag(level, fc, fc.filter()), cur, true)) {
+                    return;
+                }
+            } else if (seg instanceof CompiledPath.PathSegment.AllElements) {
+                if (!(cur instanceof CollectionTag col)) return;
+                for (int j = 0, sz = col.size(); j < sz; j++) {
+                    collectUniqueComplexMatch(level, col.get(j), segs, i + 1, macroArgs, paramNames, holder);
+                    if (holder[0] == AMBIGUOUS_MATCH) return;
+                }
+                return;
+            } else if (seg instanceof CompiledPath.PathSegment.FilteredList fl) {
+                if (!(cur instanceof ListTag list)) return;
+                CompoundTag pat = resolveFilterTag(level, fl, fl.filter());
+                for (int j = 0, sz = list.size(); j < sz; j++) {
+                    Tag el = list.get(j);
+                    if (NbtUtils.compareNbt(pat, el, true)) {
+                        collectUniqueComplexMatch(level, el, segs, i + 1, macroArgs, paramNames, holder);
+                        if (holder[0] == AMBIGUOUS_MATCH) return;
+                    }
+                }
+                return;
+            } else {
+                return;
+            }
+        }
+        if (holder[0] == null) {
+            holder[0] = cur;
+        } else {
+            holder[0] = AMBIGUOUS_MATCH;
+        }
+    }
+
+    private static void collectAllComplexMatches(
+            ServerLevel level, Tag cur, List<CompiledPath.PathSegment> segs, int idx,
+            Object[] macroArgs, List<String> paramNames, List<Tag> out
+    ) {
+        int n = segs.size();
+        for (int i = idx; i < n; i++) {
+            CompiledPath.PathSegment seg = segs.get(i);
+            if (seg instanceof CompiledPath.PathSegment.FieldKey fk) {
+                if (!(cur instanceof CompoundTag cmp)) return;
+                cur = cmp.get(fk.key());
+                if (cur == null) return;
+            } else if (seg instanceof CompiledPath.PathSegment.DynamicFieldKey dfk) {
+                String k = dfk.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
+                if (k == null || !(cur instanceof CompoundTag cmp)) return;
+                cur = cmp.get(k);
+                if (cur == null) return;
+            } else if (seg instanceof CompiledPath.PathSegment.Index ix) {
+                cur = readIndexedTag(cur, ix.index());
+                if (cur == null) return;
+            } else if (seg instanceof CompiledPath.PathSegment.DynamicIndex di) {
+                Integer r = di.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
+                if (r == null) return;
+                cur = readIndexedTag(cur, r);
+                if (cur == null) return;
+            } else if (seg instanceof CompiledPath.PathSegment.FilteredCompound fc) {
+                if (!(cur instanceof CompoundTag) || !NbtUtils.compareNbt(resolveFilterTag(level, fc, fc.filter()), cur, true)) {
+                    return;
+                }
+            } else if (seg instanceof CompiledPath.PathSegment.AllElements) {
+                if (!(cur instanceof CollectionTag col)) return;
+                for (int j = 0, sz = col.size(); j < sz; j++) {
+                    collectAllComplexMatches(level, col.get(j), segs, i + 1, macroArgs, paramNames, out);
+                }
+                return;
+            } else if (seg instanceof CompiledPath.PathSegment.FilteredList fl) {
+                if (!(cur instanceof ListTag list)) return;
+                CompoundTag pat = resolveFilterTag(level, fl, fl.filter());
+                for (int j = 0, sz = list.size(); j < sz; j++) {
+                    Tag el = list.get(j);
+                    if (NbtUtils.compareNbt(pat, el, true)) {
+                        collectAllComplexMatches(level, el, segs, i + 1, macroArgs, paramNames, out);
+                    }
+                }
+                return;
+            } else {
+                return;
+            }
+        }
+        out.add(cur);
+    }
+
+    private static int countComplexMatches(
+            ServerLevel level, Tag cur, List<CompiledPath.PathSegment> segs, int idx,
+            Object[] macroArgs, List<String> paramNames
+    ) {
+        int n = segs.size();
+        for (int i = idx; i < n; i++) {
+            CompiledPath.PathSegment seg = segs.get(i);
+            if (seg instanceof CompiledPath.PathSegment.FieldKey fk) {
+                if (!(cur instanceof CompoundTag cmp)) return 0;
+                cur = cmp.get(fk.key());
+                if (cur == null) return 0;
+            } else if (seg instanceof CompiledPath.PathSegment.DynamicFieldKey dfk) {
+                String k = dfk.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
+                if (k == null || !(cur instanceof CompoundTag cmp)) return 0;
+                cur = cmp.get(k);
+                if (cur == null) return 0;
+            } else if (seg instanceof CompiledPath.PathSegment.Index ix) {
+                cur = readIndexedTag(cur, ix.index());
+                if (cur == null) return 0;
+            } else if (seg instanceof CompiledPath.PathSegment.DynamicIndex di) {
+                Integer r = di.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
+                if (r == null) return 0;
+                cur = readIndexedTag(cur, r);
+                if (cur == null) return 0;
+            } else if (seg instanceof CompiledPath.PathSegment.FilteredCompound fc) {
+                if (!(cur instanceof CompoundTag) || !NbtUtils.compareNbt(resolveFilterTag(level, fc, fc.filter()), cur, true)) {
+                    return 0;
+                }
+            } else if (seg instanceof CompiledPath.PathSegment.AllElements) {
+                if (!(cur instanceof CollectionTag col)) return 0;
+                int total = 0;
+                for (int j = 0, sz = col.size(); j < sz; j++) {
+                    total += countComplexMatches(level, col.get(j), segs, i + 1, macroArgs, paramNames);
+                }
+                return total;
+            } else if (seg instanceof CompiledPath.PathSegment.FilteredList fl) {
+                if (!(cur instanceof ListTag list)) return 0;
+                CompoundTag pat = resolveFilterTag(level, fl, fl.filter());
+                int total = 0;
+                for (int j = 0, sz = list.size(); j < sz; j++) {
+                    Tag el = list.get(j);
+                    if (NbtUtils.compareNbt(pat, el, true)) {
+                        total += countComplexMatches(level, el, segs, i + 1, macroArgs, paramNames);
+                    }
+                }
+                return total;
+            } else {
+                return 0;
+            }
+        }
+        return 1;
     }
 
     private static Tag readMcTagPathSegments(Tag start, List<CompiledPath.PathSegment> segs, int fromIdx) {
@@ -1352,7 +2818,7 @@ public final class NbtRuntimeOps {
     ) {
         if (root == null) return List.of();
         if (path == null || path.isEmpty()) return List.of(root);
-        if (hasComplexSegment(path) || hasInjectedDynamicSegment(path, macroArgs, paramNames)) {
+        if (hasInjectedDynamicSegment(path, macroArgs, paramNames)) {
             try {
                 NbtPathArgument.NbtPath p = parseVanillaPathForEval(level, path, macroArgs, paramNames);
                 return p == null ? List.of() : p.get(root);
@@ -1360,8 +2826,14 @@ public final class NbtRuntimeOps {
                 return List.of();
             }
         }
-        Tag single = readMcTagPath(level, root, path, macroArgs, paramNames);
-        return single == null ? List.of() : List.of(single);
+        List<CompiledPath.PathSegment> segs = path.segments();
+        if (!hasMultiMatchSegment(segs)) {
+            Tag single = readDeterministicPath(level, root, segs, macroArgs, paramNames);
+            return single == null ? List.of() : List.of(single);
+        }
+        List<Tag> out = new ArrayList<>(4);
+        collectAllComplexMatches(level, root, segs, 0, macroArgs, paramNames, out);
+        return out;
     }
 
     private static boolean hasInjectedDynamicSegment(
@@ -1424,9 +2896,14 @@ public final class NbtRuntimeOps {
         }
         String expanded = path.expandRawPathForFallback(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
         if (expanded == null || expanded.isEmpty()) return null;
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
+        NbtPathArgument.NbtPath cached = caches.dynamicNbtPaths.get(expanded);
+        if (cached != null) return cached;
         StringReader reader = new StringReader(expanded);
         NbtPathArgument.NbtPath parsed = NbtPathArgument.nbtPath().parse(reader);
-        return reader.canRead() ? null : parsed;
+        if (reader.canRead()) return null;
+        caches.dynamicNbtPaths.put(expanded, parsed);
+        return parsed;
     }
 
     static int countMcTagPath(CompoundTag root, CompiledPath path) {
@@ -1442,7 +2919,7 @@ public final class NbtRuntimeOps {
     ) {
         if (root == null) return 0;
         if (path == null || path.isEmpty()) return 1;
-        if (hasComplexSegment(path) || hasInjectedDynamicSegment(path, macroArgs, paramNames)) {
+        if (hasInjectedDynamicSegment(path, macroArgs, paramNames)) {
             try {
                 NbtPathArgument.NbtPath p = parseVanillaPathForEval(level, path, macroArgs, paramNames);
                 return p == null ? 0 : p.countMatching(root);
@@ -1450,7 +2927,11 @@ public final class NbtRuntimeOps {
                 return 0;
             }
         }
-        return readMcTagPath(level, root, path, macroArgs, paramNames) != null ? 1 : 0;
+        List<CompiledPath.PathSegment> segs = path.segments();
+        if (!hasMultiMatchSegment(segs)) {
+            return readDeterministicPath(level, root, segs, macroArgs, paramNames) != null ? 1 : 0;
+        }
+        return countComplexMatches(level, root, segs, 0, macroArgs, paramNames);
     }
 
     static boolean removeMcTagPath(CompoundTag root, CompiledPath path) {
@@ -1465,8 +2946,11 @@ public final class NbtRuntimeOps {
             ServerLevel level, CompoundTag root, CompiledPath path, Object[] macroArgs, List<String> paramNames
     ) {
         if (root == null || path == null || path.isEmpty()) return false;
-        if (hasComplexSegment(path)) {
+        if (hasInjectedDynamicSegment(path, macroArgs, paramNames)) {
             return removeViaVanillaNbtPath(level, root, path, macroArgs, paramNames);
+        }
+        if (hasComplexSegment(path)) {
+            return removeComplexNative(level, root, path.segments(), 0, macroArgs, paramNames);
         }
         List<CompiledPath.PathSegment> segs = path.segments();
         Tag parent = root;
@@ -1529,6 +3013,132 @@ public final class NbtRuntimeOps {
         return false;
     }
 
+    private static boolean removeComplexNative(
+            ServerLevel level, Tag cur, List<CompiledPath.PathSegment> segs, int idx,
+            Object[] macroArgs, List<String> paramNames
+    ) {
+        int n = segs.size();
+        if (idx >= n) return false;
+        CompiledPath.PathSegment seg = segs.get(idx);
+
+        if (idx == n - 2 && segs.get(idx + 1) instanceof CompiledPath.PathSegment.FilteredCompound fc) {
+            String key = resolveFieldSegKey(seg, macroArgs, paramNames);
+            if (key != null) {
+                if (!(cur instanceof CompoundTag cmp)) return false;
+                Tag child = cmp.get(key);
+                if (child == null) return false;
+                CompoundTag pat = resolveFilterTag(level, fc, fc.filter());
+                if (NbtUtils.compareNbt(pat, child, true)) {
+                    cmp.remove(key);
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        if (idx == n - 1) {
+            if (seg instanceof CompiledPath.PathSegment.FieldKey fk) {
+                if (!(cur instanceof CompoundTag cmp) || !cmp.contains(fk.key())) return false;
+                cmp.remove(fk.key());
+                return true;
+            }
+            if (seg instanceof CompiledPath.PathSegment.DynamicFieldKey dfk) {
+                String k = dfk.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
+                if (k == null || !(cur instanceof CompoundTag cmp) || !cmp.contains(k)) return false;
+                cmp.remove(k);
+                return true;
+            }
+            if (seg instanceof CompiledPath.PathSegment.Index ix) {
+                if (!(cur instanceof CollectionTag col)) return false;
+                int pos = ix.index() < 0 ? col.size() + ix.index() : ix.index();
+                if (pos < 0 || pos >= col.size()) return false;
+                col.remove(pos);
+                return true;
+            }
+            if (seg instanceof CompiledPath.PathSegment.DynamicIndex di) {
+                Integer r = di.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
+                if (r == null || !(cur instanceof CollectionTag col)) return false;
+                int pos = r < 0 ? col.size() + r : r;
+                if (pos < 0 || pos >= col.size()) return false;
+                col.remove(pos);
+                return true;
+            }
+            if (seg instanceof CompiledPath.PathSegment.AllElements) {
+                if (!(cur instanceof CollectionTag col) || col.isEmpty()) return false;
+                col.clear();
+                return true;
+            }
+            if (seg instanceof CompiledPath.PathSegment.FilteredList fl) {
+                if (!(cur instanceof ListTag list) || list.isEmpty()) return false;
+                CompoundTag pat = resolveFilterTag(level, fl, fl.filter());
+                boolean removed = false;
+                for (int j = list.size() - 1; j >= 0; j--) {
+                    if (NbtUtils.compareNbt(pat, list.get(j), true)) {
+                        list.remove(j);
+                        removed = true;
+                    }
+                }
+                return removed;
+            }
+            return false;
+        }
+
+        if (seg instanceof CompiledPath.PathSegment.FieldKey fk) {
+            if (!(cur instanceof CompoundTag cmp)) return false;
+            Tag next = cmp.get(fk.key());
+            return next != null && removeComplexNative(level, next, segs, idx + 1, macroArgs, paramNames);
+        }
+        if (seg instanceof CompiledPath.PathSegment.DynamicFieldKey dfk) {
+            String k = dfk.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
+            if (k == null || !(cur instanceof CompoundTag cmp)) return false;
+            Tag next = cmp.get(k);
+            return next != null && removeComplexNative(level, next, segs, idx + 1, macroArgs, paramNames);
+        }
+        if (seg instanceof CompiledPath.PathSegment.Index ix) {
+            if (!(cur instanceof CollectionTag col)) return false;
+            int pos = ix.index() < 0 ? col.size() + ix.index() : ix.index();
+            if (pos < 0 || pos >= col.size()) return false;
+            return removeComplexNative(level, col.get(pos), segs, idx + 1, macroArgs, paramNames);
+        }
+        if (seg instanceof CompiledPath.PathSegment.DynamicIndex di) {
+            Integer r = di.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
+            if (r == null || !(cur instanceof CollectionTag col)) return false;
+            int pos = r < 0 ? col.size() + r : r;
+            if (pos < 0 || pos >= col.size()) return false;
+            return removeComplexNative(level, col.get(pos), segs, idx + 1, macroArgs, paramNames);
+        }
+        if (seg instanceof CompiledPath.PathSegment.FilteredCompound fc) {
+            if (!(cur instanceof CompoundTag)) return false;
+            CompoundTag pat = resolveFilterTag(level, fc, fc.filter());
+            return NbtUtils.compareNbt(pat, cur, true)
+                    && removeComplexNative(level, cur, segs, idx + 1, macroArgs, paramNames);
+        }
+        if (seg instanceof CompiledPath.PathSegment.AllElements) {
+            if (!(cur instanceof CollectionTag col)) return false;
+            boolean removed = false;
+            for (int j = 0, sz = col.size(); j < sz; j++) {
+                if (removeComplexNative(level, col.get(j), segs, idx + 1, macroArgs, paramNames)) {
+                    removed = true;
+                }
+            }
+            return removed;
+        }
+        if (seg instanceof CompiledPath.PathSegment.FilteredList fl) {
+            if (!(cur instanceof ListTag list)) return false;
+            CompoundTag pat = resolveFilterTag(level, fl, fl.filter());
+            boolean removed = false;
+            for (int j = 0, sz = list.size(); j < sz; j++) {
+                Tag el = list.get(j);
+                if (NbtUtils.compareNbt(pat, el, true)
+                        && removeComplexNative(level, el, segs, idx + 1, macroArgs, paramNames)) {
+                    removed = true;
+                }
+            }
+            return removed;
+        }
+        return false;
+    }
+
     private static boolean removeViaVanillaNbtPath(
             ServerLevel level, CompoundTag root, CompiledPath path, Object[] macroArgs, List<String> paramNames
     ) {
@@ -1546,13 +3156,19 @@ public final class NbtRuntimeOps {
      * bit-for-bit across MC 26.1.2–26.4.1 without copying unrelated keys of {@code dst}.
      */
     static boolean mergeAndDetectChange(CompoundTag dst, CompoundTag src) {
+        return mergeAndDetectChange(dst, src, false);
+    }
+
+    static boolean mergeAndDetectChange(CompoundTag dst, CompoundTag src, boolean ownedSrc) {
         if (dst == null || src == null || dst == src || src.isEmpty()) {
             return false;
         }
-        return mergeAndDetectChangeInternal(dst, src, src);
+        return mergeAndDetectChangeInternal(dst, src, src, ownedSrc);
     }
 
-    private static boolean mergeAndDetectChangeInternal(CompoundTag dst, CompoundTag src, CompoundTag rootSrc) {
+    private static boolean mergeAndDetectChangeInternal(
+            CompoundTag dst, CompoundTag src, CompoundTag rootSrc, boolean ownedSrc
+    ) {
         boolean changed = false;
         List<CompoundTag> deferredDst = null;
         List<CompoundTag> deferredSrc = null;
@@ -1573,24 +3189,24 @@ public final class NbtRuntimeOps {
                         }
                         deferredDst.add(dstSub);
                         deferredSrc.add(srcSub.copy());
-                    } else if (mergeAndDetectChangeInternal(dstSub, srcSub, rootSrc)) {
+                    } else if (mergeAndDetectChangeInternal(dstSub, srcSub, rootSrc, ownedSrc)) {
                         changed = true;
                     }
                 } else {
-                    dst.put(key, srcSub.copy());
+                    dst.put(key, ownedSrc ? srcSub : srcSub.copy());
                     changed = true;
                 }
             } else {
                 Tag existing = dst.get(key);
                 if (!srcVal.equals(existing)) {
-                    dst.put(key, srcVal.copy());
+                    dst.put(key, (ownedSrc || isImmutableTag(srcVal)) ? srcVal : srcVal.copy());
                     changed = true;
                 }
             }
         }
         if (deferredDst != null) {
             for (int i = 0; i < deferredDst.size(); i++) {
-                if (mergeAndDetectChange(deferredDst.get(i), deferredSrc.get(i))) {
+                if (mergeAndDetectChange(deferredDst.get(i), deferredSrc.get(i), true)) {
                     changed = true;
                 }
             }
@@ -1784,7 +3400,7 @@ public final class NbtRuntimeOps {
         if (root == null || value == null) return false;
         if (path == null || path.isEmpty()) {
             if (op == StorageOpKind.MERGE && value instanceof CompoundTag cmp) {
-                return mergeAndDetectChange(root, cmp);
+                return mergeAndDetectChange(root, cmp, ownedValue && cmp != root);
             }
             return false;
         }
@@ -1794,7 +3410,13 @@ public final class NbtRuntimeOps {
             }
         }
         if (hasComplexSegment(path)) {
-            return modifyViaVanillaNbtPath(level, root, path, op, value, insertIdx, macroArgs, paramNames);
+            if (!hasInjectedDynamicSegment(path, macroArgs, paramNames)) {
+                int nativeRes = tryModifyComplexNative(level, root, path, op, value, ownedValue, macroArgs, paramNames);
+                if (nativeRes >= 0) {
+                    return nativeRes == 1;
+                }
+            }
+            return modifyViaVanillaNbtPath(level, root, path, op, value, insertIdx, ownedValue, macroArgs, paramNames);
         }
 
         // Pre-resolve and validate all dynamic segments BEFORE creating any intermediate compounds!
@@ -1807,13 +3429,13 @@ public final class NbtRuntimeOps {
                 if (seg instanceof CompiledPath.PathSegment.DynamicFieldKey dfk) {
                     String k = dfk.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
                     if (k == null) {
-                        return modifyViaVanillaNbtPath(level, root, path, op, value, insertIdx, macroArgs, paramNames);
+                        return modifyViaVanillaNbtPath(level, root, path, op, value, insertIdx, ownedValue, macroArgs, paramNames);
                     }
                     resolvedKeys[i] = k;
                 } else if (seg instanceof CompiledPath.PathSegment.DynamicIndex di) {
                     Integer idx = di.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
                     if (idx == null) {
-                        return modifyViaVanillaNbtPath(level, root, path, op, value, insertIdx, macroArgs, paramNames);
+                        return modifyViaVanillaNbtPath(level, root, path, op, value, insertIdx, ownedValue, macroArgs, paramNames);
                     }
                     resolvedKeys[i] = idx;
                 }
@@ -1886,8 +3508,12 @@ public final class NbtRuntimeOps {
                         yield true;
                     }
                     if (!(existing instanceof CompoundTag ec)) yield false;
-                    if (srcCmp == root) srcCmp = srcCmp.copy();
-                    yield mergeAndDetectChange(ec, srcCmp);
+                    boolean ownMerge = ownedValue && srcCmp != root;
+                    if (srcCmp == root) {
+                        srcCmp = srcCmp.copy();
+                        ownMerge = true;
+                    }
+                    yield mergeAndDetectChange(ec, srcCmp, ownMerge);
                 }
                 case APPEND, PREPEND, INSERT -> {
                     Tag existing = cmp.get(key);
@@ -1917,8 +3543,12 @@ public final class NbtRuntimeOps {
             if (op == StorageOpKind.MERGE) {
                 if (!(col.get(pos) instanceof CompoundTag dstCmp)) return false;
                 CompoundTag srcCmp = (CompoundTag) value;
-                if (srcCmp == root) srcCmp = srcCmp.copy();
-                return mergeAndDetectChange(dstCmp, srcCmp);
+                boolean ownMerge = ownedValue && srcCmp != root;
+                if (srcCmp == root) {
+                    srcCmp = srcCmp.copy();
+                    ownMerge = true;
+                }
+                return mergeAndDetectChange(dstCmp, srcCmp, ownMerge);
             }
             if (isListInsertOp) {
                 if (!(col.get(pos) instanceof CollectionTag innerCol)) return false;
@@ -1928,9 +3558,147 @@ public final class NbtRuntimeOps {
         return false;
     }
 
+    private static int tryModifyComplexNative(
+            ServerLevel level, CompoundTag root, CompiledPath path, StorageOpKind op,
+            Tag value, boolean ownedValue, Object[] macroArgs, List<String> paramNames
+    ) {
+        if (op != StorageOpKind.SET && op != StorageOpKind.MERGE) {
+            return -1;
+        }
+        List<CompiledPath.PathSegment> segs = path.segments();
+        int n = segs.size();
+        if (n < 2) return -1;
+
+        int complexIdx = -1;
+        for (int i = 0; i < n; i++) {
+            CompiledPath.PathSegment s = segs.get(i);
+            if (!(s instanceof CompiledPath.PathSegment.FieldKey)
+                    && !(s instanceof CompiledPath.PathSegment.DynamicFieldKey)
+                    && !(s instanceof CompiledPath.PathSegment.Index)
+                    && !(s instanceof CompiledPath.PathSegment.DynamicIndex)) {
+                if (complexIdx >= 0) return -1;
+                complexIdx = i;
+            }
+        }
+        if (complexIdx < 1 || (complexIdx != n - 1 && complexIdx != n - 2)) {
+            return -1;
+        }
+        CompiledPath.PathSegment complexSeg = segs.get(complexIdx);
+        boolean isFilteredList = complexSeg instanceof CompiledPath.PathSegment.FilteredList;
+        boolean isAllElements = complexSeg instanceof CompiledPath.PathSegment.AllElements;
+        if (!isFilteredList && !isAllElements) {
+            return -1;
+        }
+
+        String leafKey = null;
+        if (complexIdx == n - 2) {
+            leafKey = resolveFieldSegKey(segs.get(n - 1), macroArgs, paramNames);
+            if (leafKey == null) return -1;
+        } else if (op != StorageOpKind.MERGE) {
+            return -1;
+        }
+
+        Tag cur = root;
+        for (int i = 0; i < complexIdx; i++) {
+            CompiledPath.PathSegment seg = segs.get(i);
+            if (seg instanceof CompiledPath.PathSegment.FieldKey fk) {
+                if (!(cur instanceof CompoundTag cmp)) return -1;
+                cur = cmp.get(fk.key());
+                if (cur == null) return -1;
+            } else if (seg instanceof CompiledPath.PathSegment.DynamicFieldKey dfk) {
+                String k = dfk.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
+                if (k == null || !(cur instanceof CompoundTag cmp)) return -1;
+                cur = cmp.get(k);
+                if (cur == null) return -1;
+            } else if (seg instanceof CompiledPath.PathSegment.Index ix) {
+                cur = readIndexedTag(cur, ix.index());
+                if (cur == null) return -1;
+            } else if (seg instanceof CompiledPath.PathSegment.DynamicIndex di) {
+                Integer r = di.resolveStrict(macroArgs, paramNames, NbtRuntimeOps::stringifyMacroArg);
+                if (r == null) return -1;
+                cur = readIndexedTag(cur, r);
+                if (cur == null) return -1;
+            } else {
+                return -1;
+            }
+        }
+        if (!(cur instanceof ListTag list) || list.isEmpty()) {
+            return -1;
+        }
+
+        CompoundTag filterPat = isFilteredList
+                ? resolveFilterTag(level, complexSeg, ((CompiledPath.PathSegment.FilteredList) complexSeg).filter())
+                : null;
+
+        int matched = 0;
+        for (int j = 0, sz = list.size(); j < sz; j++) {
+            Tag el = list.get(j);
+            if (filterPat != null && !NbtUtils.compareNbt(filterPat, el, true)) {
+                continue;
+            }
+            if (!(el instanceof CompoundTag c)) {
+                if (leafKey == null && op == StorageOpKind.MERGE) return 0;
+                continue;
+            }
+            if (op == StorageOpKind.MERGE && leafKey != null) {
+                Tag existing = c.get(leafKey);
+                if (existing != null && !(existing instanceof CompoundTag)) {
+                    return 0;
+                }
+            }
+            matched++;
+        }
+        if (matched == 0) {
+            return isFilteredList ? -1 : 0;
+        }
+
+        boolean changed = false;
+        boolean usedOwned = false;
+        if (op == StorageOpKind.SET) {
+            for (int j = 0, sz = list.size(); j < sz; j++) {
+                Tag el = list.get(j);
+                if (filterPat != null && !NbtUtils.compareNbt(filterPat, el, true)) continue;
+                if (!(el instanceof CompoundTag c)) continue;
+                Tag old = c.get(leafKey);
+                if (!Objects.equals(old, value)) {
+                    boolean canConsume = !usedOwned && ownedValue && value != root;
+                    c.put(leafKey, (canConsume || isImmutableTag(value)) ? value : value.copy());
+                    if (canConsume) usedOwned = true;
+                    changed = true;
+                }
+            }
+            return changed ? 1 : 0;
+        }
+
+        CompoundTag srcCmp = (CompoundTag) value;
+        boolean singleTargetOwn = matched == 1 && ownedValue && srcCmp != root;
+        if (matched > 1 && !ownedValue) {
+            srcCmp = srcCmp.copy();
+        }
+        for (int j = 0, sz = list.size(); j < sz; j++) {
+            Tag el = list.get(j);
+            if (filterPat != null && !NbtUtils.compareNbt(filterPat, el, true)) continue;
+            if (!(el instanceof CompoundTag c)) continue;
+            if (leafKey == null) {
+                if (mergeAndDetectChange(c, srcCmp, singleTargetOwn)) {
+                    changed = true;
+                }
+            } else {
+                Tag existing = c.get(leafKey);
+                if (existing == null) {
+                    c.put(leafKey, singleTargetOwn ? srcCmp : srcCmp.copy());
+                    changed = true;
+                } else if (mergeAndDetectChange((CompoundTag) existing, srcCmp, singleTargetOwn)) {
+                    changed = true;
+                }
+            }
+        }
+        return changed ? 1 : 0;
+    }
+
     private static boolean modifyViaVanillaNbtPath(
             ServerLevel level, CompoundTag root, CompiledPath path, StorageOpKind op, Tag value, int insertIdx,
-            Object[] macroArgs, List<String> paramNames
+            boolean ownedValue, Object[] macroArgs, List<String> paramNames
     ) {
         try {
             NbtPathArgument.NbtPath p = parseVanillaPathForEval(level, path, macroArgs, paramNames);
@@ -1943,9 +3711,13 @@ public final class NbtRuntimeOps {
                     for (Tag t : targets) {
                         if (!(t instanceof CompoundTag)) yield false;
                     }
+                    boolean singleOwn = targets.size() == 1 && ownedValue && cmp != root;
+                    if (targets.size() > 1 && !ownedValue) {
+                        cmp = cmp.copy();
+                    }
                     boolean changed = false;
                     for (Tag t : targets) {
-                        if (mergeAndDetectChange((CompoundTag) t, cmp)) {
+                        if (mergeAndDetectChange((CompoundTag) t, cmp, singleOwn)) {
                             changed = true;
                         }
                     }
@@ -2184,6 +3956,13 @@ public final class NbtRuntimeOps {
         return out;
     }
 
+    private static boolean isFreshOwnedNbtExpr(NbtValueExpr expr) {
+        return expr instanceof NbtValueExpr.MacroTemplateCompound
+                || expr instanceof NbtValueExpr.MacroTemplateList
+                || expr instanceof NbtValueExpr.StringSlice
+                || expr instanceof NbtValueExpr.MacroParam;
+    }
+
     static List<Tag> evalMcNbtExprAll(
             NbtValueExpr expr,
             ServerLevel level,
@@ -2192,19 +3971,32 @@ public final class NbtRuntimeOps {
             Object[] macroArgs,
             List<String> paramNames
     ) {
+        return evalMcNbtExprAll(expr, level, exec, x, y, z, macroArgs, paramNames, true);
+    }
+
+    static List<Tag> evalMcNbtExprAll(
+            NbtValueExpr expr,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object[] macroArgs,
+            List<String> paramNames,
+            boolean copyMutable
+    ) {
         return switch (expr) {
             case NbtValueExpr.FromStorage fs -> {
                 CompoundTag root = level.getServer().getCommandStorage()
                         .get(ServerRuntimeCaches.forLevel(level).toMcId(fs.ns()));
-                yield copyTagList(readAllMcTagPath(level, root, fs.path(), macroArgs, paramNames));
+                List<Tag> found = readAllMcTagPath(level, root, fs.path(), macroArgs, paramNames);
+                yield copyMutable ? copyTagList(found) : found;
             }
             case NbtValueExpr.FromEntity fe -> {
                 Entity e = SelectorRuntimeOps.resolveEntityRef(fe.target(), level, exec, x, y, z, macroArgs, paramNames);
                 if (e == null) yield List.of();
                 Tag fast = (fe.path() != null && !fe.path().hasDynamicSegments())
-                        ? tryFastReadEntityNbtPath(level, e, fe.path(), true) : null;
+                        ? tryFastReadEntityNbtPath(level, e, fe.path(), copyMutable) : null;
                 if (fast != null) yield List.of(fast);
-                CompoundTag partial = saveEntityForCompiledPath(e, fe.path());
+                CompoundTag partial = saveEntityForCompiledPath(e, fe.path(), macroArgs, paramNames);
                 yield readAllMcTagPath(level, partial, fe.path(), macroArgs, paramNames);
             }
             case NbtValueExpr.FromBlock fb -> {
@@ -2217,22 +4009,10 @@ public final class NbtRuntimeOps {
                 if (!BlockRuntimeOps.isPosLoaded(level, pos)) yield List.of();
                 BlockEntity be = level.getBlockEntity(pos);
                 if (be == null) yield List.of();
-                CompiledPath fp = fb.path();
-                if (fp != null && !fp.isEmpty() && !fp.hasDynamicSegments()) {
-                    Tag fast = tryFastReadBlockEntityNbtPath(level, be, fp, true);
-                    if (fast != null) yield List.of(fast);
-                    if (isDefinitivelyAbsentBlockEntityPath(be, fp)) yield List.of();
-                    String topKey = extractTopLevelKey(fp);
-                    CompoundTag tag = topKey != null
-                            ? EntityNbtFilterBridge.saveBlockEntityFilteredSingle(be, level.registryAccess(), topKey)
-                            : be.saveWithFullMetadata(level.registryAccess());
-                    yield readAllMcTagPath(level, tag, fp, macroArgs, paramNames);
-                }
-                CompoundTag tag = be.saveWithFullMetadata(level.registryAccess());
-                yield (fp == null || fp.isEmpty()) ? List.of(tag) : readAllMcTagPath(level, tag, fp, macroArgs, paramNames);
+                yield readBlockEntityPathAll(level, be, fb.path(), copyMutable, macroArgs, paramNames);
             }
             default -> {
-                Tag single = evalMcNbtExpr(expr, level, exec, x, y, z, macroArgs, paramNames);
+                Tag single = evalMcNbtExpr(expr, level, exec, x, y, z, macroArgs, paramNames, copyMutable);
                 yield single == null ? List.of() : List.of(single);
             }
         };
@@ -2279,24 +4059,36 @@ public final class NbtRuntimeOps {
             Object[] macroArgs,
             List<String> paramNames
     ) {
+        return evalMcNbtExpr(expr, level, exec, x, y, z, macroArgs, paramNames, true);
+    }
+
+    static Tag evalMcNbtExpr(
+            NbtValueExpr expr,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object[] macroArgs,
+            List<String> paramNames,
+            boolean copyMutable
+    ) {
         return switch (expr) {
             case NbtValueExpr.Literal l -> {
                 Tag cached = resolveCachedLiteralTag(ServerRuntimeCaches.forLevel(level), l.value());
-                yield isImmutableTag(cached) ? cached : cached.copy();
+                yield (!copyMutable || isImmutableTag(cached)) ? cached : cached.copy();
             }
             case NbtValueExpr.FromStorage fs -> {
                 CompoundTag root = level.getServer().getCommandStorage()
                         .get(ServerRuntimeCaches.forLevel(level).toMcId(fs.ns()));
                 Tag t = readMcTagPath(level, root, fs.path(), macroArgs, paramNames);
-                yield t == null ? null : t.copy();
+                yield (t == null || !copyMutable || isImmutableTag(t)) ? t : t.copy();
             }
             case NbtValueExpr.FromEntity fe -> {
                 Entity e = SelectorRuntimeOps.resolveEntityRef(fe.target(), level, exec, x, y, z, macroArgs, paramNames);
                 if (e == null) yield null;
                 Tag fast = (fe.path() != null && !fe.path().hasDynamicSegments())
-                        ? tryFastReadEntityNbtPath(level, e, fe.path(), true) : null;
+                        ? tryFastReadEntityNbtPath(level, e, fe.path(), copyMutable) : null;
                 if (fast != null) yield fast;
-                CompoundTag partial = saveEntityForCompiledPath(e, fe.path());
+                CompoundTag partial = saveEntityForCompiledPath(e, fe.path(), macroArgs, paramNames);
                 yield readMcTagPath(level, partial, fe.path(), macroArgs, paramNames);
             }
             case NbtValueExpr.FromBlock fb -> {
@@ -2309,11 +4101,10 @@ public final class NbtRuntimeOps {
                 if (!BlockRuntimeOps.isPosLoaded(level, pos)) yield null;
                 BlockEntity be = level.getBlockEntity(pos);
                 if (be == null) yield null;
-                CompoundTag tag = be.saveWithFullMetadata(level.registryAccess());
-                yield fb.path().isEmpty() ? tag : readMcTagPath(level, tag, fb.path(), macroArgs, paramNames);
+                yield readBlockEntityPathSingle(level, be, fb.path(), copyMutable, macroArgs, paramNames);
             }
             case NbtValueExpr.StringSlice ss -> {
-                List<Tag> srcs = evalMcNbtExprAll(ss.source(), level, exec, x, y, z, macroArgs, paramNames);
+                List<Tag> srcs = evalMcNbtExprAll(ss.source(), level, exec, x, y, z, macroArgs, paramNames, false);
                 if (srcs.size() != 1) yield null;
                 Tag src = srcs.get(0);
                 String str = (src instanceof StringTag st) ? st.value() : src.toString();
@@ -2457,6 +4248,22 @@ public final class NbtRuntimeOps {
         if (t instanceof DoubleTag d) return d.doubleValue();
         if (t instanceof StringTag s) return s.value();
         return t.copy();
+    }
+
+    /**
+     * Read-only variant of {@link #mcTagToJava(Tag)} that avoids deep-copying mutable tags
+     * ({@link CompoundTag}/{@link ListTag}/arrays) when compile-time {@code EffectAnalyzer}
+     * proves the callee cannot mutate the backing storage.
+     */
+    public static Object mcTagToJavaReadOnly(Tag t) {
+        if (t instanceof IntTag i) return i.intValue();
+        if (t instanceof ByteTag b) return (int) b.byteValue();
+        if (t instanceof ShortTag s) return (int) s.shortValue();
+        if (t instanceof LongTag l) return l.longValue();
+        if (t instanceof FloatTag f) return (double) f.floatValue();
+        if (t instanceof DoubleTag d) return d.doubleValue();
+        if (t instanceof StringTag s) return s.value();
+        return t;
     }
 
     public static Tag javaToMcTag(Object v) {

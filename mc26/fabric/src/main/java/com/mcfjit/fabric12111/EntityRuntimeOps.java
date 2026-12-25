@@ -723,17 +723,25 @@ public final class EntityRuntimeOps {
 
     private static boolean mergeEntityNbt(Entity entity, CompoundTag patch) {
         if (entity instanceof Player || patch == null || patch.isEmpty()) return false;
-        UUID savedUuid = entity.getUUID();
-        TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, entity.registryAccess());
-        entity.saveWithoutId(out);
-        CompoundTag full = out.buildResult();
-        CompoundTag before = full.copy();
-        full.merge(patch);
-        if (before.equals(full)) return false;
-        ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, entity.registryAccess(), full);
-        entity.load(in);
-        entity.setUUID(savedUuid);
-        return true;
+        Set<String> patchKeys = patch.keySet();
+        // Fast path: single-key `data` merge directly on Entity.customData (zero save/load!)
+        if (patchKeys.size() == 1 && patchKeys.contains("data")
+                && com.mcfjit.turbo.nbt.EntityNbtFilterBridge.hasDirectEntityDataKey(entity)
+                && com.mcfjit.turbo.nbt.EntityNbtFilterBridge.usesVanillaSaveWithoutId(entity)
+                && com.mcfjit.turbo.nbt.EntityNbtFilterBridge.usesVanillaLoad(entity)) {
+            Tag dataVal = patch.get("data");
+            if (dataVal instanceof CompoundTag srcData) {
+                CompoundTag cur = com.mcfjit.turbo.nbt.EntityNbtFilterBridge.readEntityCustomDataReadOnly(entity);
+                CompoundTag working = (cur == null || cur.isEmpty()) ? new CompoundTag() : cur.copy();
+                if (!NbtRuntimeOps.mergeAndDetectChange(working, srcData, false)) {
+                    return false;
+                }
+                com.mcfjit.turbo.nbt.EntityNbtFilterBridge.writeEntityCustomDataDirect(entity, working);
+                return true;
+            }
+        }
+        return com.mcfjit.turbo.nbt.EntityNbtFilterBridge.modifyEntitySelective(
+                entity, patchKeys, working -> NbtRuntimeOps.mergeAndDetectChange(working, patch, false));
     }
 
     // ---- Tags, Entity Data Exists, Teleport, Rotate, Facing, Summon, Kill, Items ----

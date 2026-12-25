@@ -11,7 +11,9 @@
     "AccessorEntityCustomData",
     "AccessorEntityDataAccessor",
     "AccessorPlayerAdvancements",
+    "InvokerBaseContainerBlockEntity",
     "InvokerRecipeCraftedInstance",
+    "MixinAbstractVillagerLoadGuard",
     "MixinAdvancementDonePredicate",
     "MixinConsumeItemTrigger",
     "MixinDataCommands",
@@ -43,7 +45,8 @@
     "MixinServerLevel",
     "MixinServerLevelEntityCallbacks",
     "MixinServerPlayerFilterGuard",
-    "MixinSimpleCriterionTrigger"
+    "MixinSimpleCriterionTrigger",
+    "MixinVillagerLoadGuard"
   ],
   "injectors": {
     "defaultRequire": 1

@@ -6,6 +6,7 @@ import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.analysis.SelectorAliasAnalysis;
+import com.mcfjit.ir.analysis.StorageEffect;
 import com.mcfjit.ir.lower.opt.CfgGraph;
 import com.mcfjit.ir.lower.opt.CfgSsaOptimizer;
 import com.mcfjit.ir.model.*;
@@ -78,7 +79,8 @@ public final class SemanticToCfgLowerer {
             List<String> targetParamNames,
             boolean isTag,
             CoordExpr argBlockPos,
-            CompiledPath argBlockPath
+            CompiledPath argBlockPath,
+            boolean argStorageBorrowSafe
     ) {
         public MacroCallDesc(
                 ResourceId target,
@@ -91,7 +93,24 @@ public final class SemanticToCfgLowerer {
                 List<String> targetParamNames
         ) {
             this(target, boundArgNames, boundArgExprs, argStorageNs, argStoragePath,
-                    argEntityTarget, argEntityPath, targetParamNames, false, null, null);
+                    argEntityTarget, argEntityPath, targetParamNames, false, null, null, false);
+        }
+
+        public MacroCallDesc(
+                ResourceId target,
+                List<String> boundArgNames,
+                List<Expr> boundArgExprs,
+                ResourceId argStorageNs,
+                CompiledPath argStoragePath,
+                EntityRef argEntityTarget,
+                CompiledPath argEntityPath,
+                List<String> targetParamNames,
+                boolean isTag,
+                CoordExpr argBlockPos,
+                CompiledPath argBlockPath
+        ) {
+            this(target, boundArgNames, boundArgExprs, argStorageNs, argStoragePath,
+                    argEntityTarget, argEntityPath, targetParamNames, isTag, argBlockPos, argBlockPath, false);
         }
     }
 
@@ -1573,8 +1592,11 @@ public final class SemanticToCfgLowerer {
                             List<String> targetParams = callee != null
                                     ? callee.params().stream().map(MacroParamSchema::name).toList()
                                     : pm.boundArgNames();
+                            boolean borrowSafe = isMacroStorageBorrowSafe(
+                                    pm.argStorageNs(), pm.argStoragePath(), pm.target(), false, pack, effects);
                             desc = new MacroCallDesc(pm.target(), pm.boundArgNames(), call.args(),
-                                    pm.argStorageNs(), pm.argStoragePath(), pm.argEntityTarget(), pm.argEntityPath(), targetParams);
+                                    pm.argStorageNs(), pm.argStoragePath(), pm.argEntityTarget(), pm.argEntityPath(),
+                                    targetParams, false, null, null, borrowSafe);
                             if (pm.argStorageNs() == null && pm.argEntityTarget() == null && !targetParams.isEmpty()) {
                                 prepacked = tryPrepackConstantMacroArgs(pm.boundArgNames(), call.args(), targetParams);
                             }
@@ -1587,9 +1609,11 @@ public final class SemanticToCfgLowerer {
                         }
                         case Callee.TagMacro tm -> {
                             emit(new LoweredInst.CtxMaterialize(line));
+                            boolean borrowSafe = isMacroStorageBorrowSafe(
+                                    tm.argStorageNs(), tm.argStoragePath(), tm.tagId(), true, pack, effects);
                             desc = new MacroCallDesc(tm.tagId(), tm.boundArgNames(), call.args(),
                                     tm.argStorageNs(), tm.argStoragePath(), tm.argEntityTarget(), tm.argEntityPath(),
-                                    List.of(), true, tm.argBlockPos(), tm.argBlockPath());
+                                    List.of(), true, tm.argBlockPos(), tm.argBlockPath(), borrowSafe);
                         }
                         case Callee.DynamicTarget dt -> {
                             containsOpaqueBarrier = true;
@@ -2638,6 +2662,42 @@ public final class SemanticToCfgLowerer {
                     yield m;
                 }
             };
+        }
+        private static boolean isMacroStorageBorrowSafe(
+                ResourceId argStorageNs,
+                CompiledPath argStoragePath,
+                ResourceId target,
+                boolean isTag,
+                IrPack pack,
+                EffectAnalyzer effects
+        ) {
+            if (argStorageNs == null || target == null || pack == null || effects == null) {
+                return false;
+            }
+            StorageEffect srcRead = StorageEffect.read(
+                    argStorageNs, argStoragePath == null ? CompiledPath.ROOT : argStoragePath);
+            if (isTag) {
+                List<ResourceId> targets = pack.tagTargets(target);
+                if (targets == null || targets.isEmpty()) {
+                    return false;
+                }
+                for (int i = 0; i < targets.size(); i++) {
+                    ResourceId tid = targets.get(i);
+                    if (pack.function(tid) == null) {
+                        return false;
+                    }
+                    EffectSummary eff = effects.functionEffect(tid);
+                    if (eff.opaqueWorldBarrier() || eff.storage().conflictsWith(srcRead)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (pack.function(target) == null) {
+                return false;
+            }
+            EffectSummary eff = effects.functionEffect(target);
+            return !eff.opaqueWorldBarrier() && !eff.storage().conflictsWith(srcRead);
         }
     }
 }

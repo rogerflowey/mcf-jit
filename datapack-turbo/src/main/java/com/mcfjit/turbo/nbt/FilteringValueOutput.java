@@ -95,7 +95,8 @@ public final class FilteringValueOutput implements ValueOutput {
      */
     public static boolean shouldSkipKey(ValueOutput output, String key) {
         return output == NoOpValueOutput.INSTANCE
-                || (output instanceof FilteringValueOutput f && !f.wants(key));
+                || (output instanceof FilteringValueOutput f && !f.wants(key))
+                || (output instanceof ExcludingValueOutput e && e.isExcluded(key));
     }
 
     @Override

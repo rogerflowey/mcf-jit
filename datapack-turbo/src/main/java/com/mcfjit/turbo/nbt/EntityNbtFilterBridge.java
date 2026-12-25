@@ -12,12 +12,17 @@ import net.minecraft.core.UUIDUtil;
 import net.minecraft.core.registries.BuiltInRegistries;
 //? if >=1.20.5 {
 import com.mcfjit.turbo.mixin.AccessorCustomDataTag;
+import com.mcfjit.turbo.mixin.InvokerBaseContainerBlockEntity;
+import net.minecraft.core.NonNullList;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.world.item.component.CustomData;
 //? }
 //? if >=1.21.6 {
 import com.mcfjit.turbo.mixin.AccessorEntityCustomData;
 import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.level.storage.TagValueInput;
+import net.minecraft.world.level.storage.ValueInput;
+import net.minecraft.world.level.storage.ValueInputContextHelper;
 //? } else {
 //import com.mcfjit.turbo.mixin.AccessorMarkerData;
 //import net.minecraft.world.entity.Marker;
@@ -48,11 +53,18 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Constructor;
 //? }
+import net.minecraft.world.entity.AgeableMob;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.core.BlockPos;
 //? if >=1.21.11 {
 import net.minecraft.world.entity.npc.villager.AbstractVillager;
 //? } else {
@@ -74,6 +86,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.WeakHashMap;
+import java.util.function.Predicate;
 
 /**
  * General, zero-special-case Entity NBT filtering bridge backed by
@@ -103,7 +116,15 @@ public final class EntityNbtFilterBridge {
 
     private static final Object EMPTY_PREDICATE_KEYS = new Object();
 
-    private record CachedRegistryOps(HolderLookup.Provider provider, RegistryOps<Tag> ops) {}
+    //? if >=1.21.6 {
+    private record CachedRegistryOps(
+            HolderLookup.Provider provider,
+            RegistryOps<Tag> ops,
+            ValueInputContextHelper inputContext
+    ) {}
+    //? } else {
+    //private record CachedRegistryOps(HolderLookup.Provider provider, RegistryOps<Tag> ops) {}
+    //? }
 
     private static volatile @Nullable CachedRegistryOps lastRegistryOps;
     private static final Map<HolderLookup.Provider, SoftReference<CachedRegistryOps>> REGISTRY_OPS_CACHE =
@@ -111,9 +132,11 @@ public final class EntityNbtFilterBridge {
 
     //? if >=1.21.6 {
     private static final @Nullable MethodHandle TAG_VALUE_OUTPUT_CTOR = resolveTagValueOutputCtor();
+    private static final @Nullable MethodHandle TAG_VALUE_INPUT_CTOR = resolveTagValueInputCtor();
     //? }
 
     private static final @Nullable String SAVE_WITHOUT_ID_METHOD_NAME = resolveSaveWithoutIdMethodName();
+    private static final @Nullable String LOAD_METHOD_NAME = resolveLoadMethodName();
 
     private static final ClassValue<Boolean> USES_VANILLA_SAVE_WITHOUT_ID = new ClassValue<>() {
         @Override
@@ -126,6 +149,24 @@ public final class EntityNbtFilterBridge {
                 return type.getMethod(SAVE_WITHOUT_ID_METHOD_NAME, ValueOutput.class).getDeclaringClass() == Entity.class;
                 //? } else {
                 //return type.getMethod(SAVE_WITHOUT_ID_METHOD_NAME, CompoundTag.class).getDeclaringClass() == Entity.class;
+                //? }
+            } catch (NoSuchMethodException e) {
+                return Boolean.FALSE;
+            }
+        }
+    };
+
+    private static final ClassValue<Boolean> USES_VANILLA_LOAD = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            if (LOAD_METHOD_NAME == null) {
+                return Boolean.FALSE;
+            }
+            try {
+                //? if >=1.21.6 {
+                return type.getMethod(LOAD_METHOD_NAME, net.minecraft.world.level.storage.ValueInput.class).getDeclaringClass() == Entity.class;
+                //? } else {
+                //return type.getMethod(LOAD_METHOD_NAME, CompoundTag.class).getDeclaringClass() == Entity.class;
                 //? }
             } catch (NoSuchMethodException e) {
                 return Boolean.FALSE;
@@ -175,29 +216,79 @@ public final class EntityNbtFilterBridge {
      * and falls back to a {@link SoftReference}-valued {@link WeakHashMap} (identity-verified)
      * so coexisting servers share zero contention while stopped servers are cleanly reclaimed by GC.
      */
-    public static RegistryOps<Tag> getOrCreateRegistryOps(HolderLookup.Provider registries) {
+    private static CachedRegistryOps getOrCreateCachedOps(HolderLookup.Provider registries) {
         CachedRegistryOps cached = lastRegistryOps;
         if (cached != null && cached.provider == registries) {
-            return cached.ops;
+            return cached;
         }
         synchronized (REGISTRY_OPS_CACHE) {
             SoftReference<CachedRegistryOps> ref = REGISTRY_OPS_CACHE.get(registries);
             CachedRegistryOps entry = (ref != null) ? ref.get() : null;
             if (entry != null && entry.provider == registries) {
                 lastRegistryOps = entry;
-                return entry.ops;
+                return entry;
             }
-            //? if >=1.20.5 {
+            //? if >=1.21.6 {
             RegistryOps<Tag> created = registries.createSerializationContext(NbtOps.INSTANCE);
+            ValueInputContextHelper inputCtx = new ValueInputContextHelper(registries, NbtOps.INSTANCE);
+            CachedRegistryOps newEntry = new CachedRegistryOps(registries, created, inputCtx);
+            //? } else if >=1.20.5 {
+            //RegistryOps<Tag> created = registries.createSerializationContext(NbtOps.INSTANCE);
+            //CachedRegistryOps newEntry = new CachedRegistryOps(registries, created);
             //? } else {
             //RegistryOps<Tag> created = RegistryOps.create(NbtOps.INSTANCE, registries);
+            //CachedRegistryOps newEntry = new CachedRegistryOps(registries, created);
             //? }
-            CachedRegistryOps newEntry = new CachedRegistryOps(registries, created);
             REGISTRY_OPS_CACHE.put(registries, new SoftReference<>(newEntry));
             lastRegistryOps = newEntry;
-            return created;
+            return newEntry;
         }
     }
+
+    public static RegistryOps<Tag> getOrCreateRegistryOps(HolderLookup.Provider registries) {
+        return getOrCreateCachedOps(registries).ops;
+    }
+
+    //? if >=1.21.6 {
+    public static ValueInputContextHelper getOrCreateValueInputContext(HolderLookup.Provider registries) {
+        return getOrCreateCachedOps(registries).inputContext;
+    }
+
+    @Nullable
+    private static MethodHandle resolveTagValueInputCtor() {
+        try {
+            Constructor<TagValueInput> ctor = TagValueInput.class.getDeclaredConstructor(
+                    ProblemReporter.class,
+                    ValueInputContextHelper.class,
+                    CompoundTag.class
+            );
+            ctor.setAccessible(true);
+            return MethodHandles.lookup()
+                    .unreflectConstructor(ctor)
+                    .asType(MethodType.methodType(
+                            ValueInput.class,
+                            ProblemReporter.class,
+                            ValueInputContextHelper.class,
+                            CompoundTag.class
+                    ));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static ValueInput createTagValueInput(HolderLookup.Provider registries, CompoundTag tag) {
+        MethodHandle ctor = TAG_VALUE_INPUT_CTOR;
+        if (ctor != null && registries != null) {
+            try {
+                ValueInputContextHelper helper = getOrCreateValueInputContext(registries);
+                return (ValueInput) ctor.invokeExact(ProblemReporter.DISCARDING, helper, tag);
+            } catch (Throwable ignored) {
+                /* Fall through cleanly to Vanilla factory */
+            }
+        }
+        return TagValueInput.create(ProblemReporter.DISCARDING, registries, tag);
+    }
+    //? }
 
     //? if >=1.21.6 {
     @Nullable
@@ -281,8 +372,52 @@ public final class EntityNbtFilterBridge {
         return anyCount == 1 ? anyMatch : null;
     }
 
-    static boolean usesVanillaSaveWithoutId(Entity entity) {
+    public static boolean usesVanillaSaveWithoutId(Entity entity) {
         return USES_VANILLA_SAVE_WITHOUT_ID.get(entity.getClass());
+    }
+
+    public static boolean usesVanillaLoad(Entity entity) {
+        return USES_VANILLA_LOAD.get(entity.getClass());
+    }
+
+    @Nullable
+    private static String resolveLoadMethodName() {
+        String intermediaryMatch = null;
+        int intermediaryCount = 0;
+        String anyMatch = null;
+        int anyCount = 0;
+        for (Method m : Entity.class.getDeclaredMethods()) {
+            int mods = m.getModifiers();
+            if (!Modifier.isPublic(mods) || Modifier.isStatic(mods) || m.isSynthetic() || m.isBridge()) {
+                continue;
+            }
+            if (m.getParameterCount() != 1 || m.getReturnType() != void.class) {
+                continue;
+            }
+            //? if >=1.21.6 {
+            if (m.getParameterTypes()[0] != net.minecraft.world.level.storage.ValueInput.class) {
+                continue;
+            }
+            //? } else {
+            //if (m.getParameterTypes()[0] != CompoundTag.class) {
+            //    continue;
+            //}
+            //? }
+            String name = m.getName();
+            if ("load".equals(name)) {
+                return name;
+            }
+            if (name.startsWith("method_")) {
+                intermediaryMatch = name;
+                intermediaryCount++;
+            }
+            anyMatch = name;
+            anyCount++;
+        }
+        if (intermediaryCount == 1) {
+            return intermediaryMatch;
+        }
+        return anyCount == 1 ? anyMatch : null;
     }
 
     /**
@@ -304,9 +439,14 @@ public final class EntityNbtFilterBridge {
     private static boolean canWriteDirectBaseKey(Entity entity, String key) {
         return switch (key) {
             case "OnGround", "Invulnerable", "NoGravity", "Silent", "Glowing",
-                 "Fire", "Air", "PortalCooldown", "UUID", "Pos", "Motion",
-                 "Rotation", "Tags" -> true;
-            case "Health" -> entity instanceof LivingEntity;
+                 "Fire", "Air", "PortalCooldown", "TicksFrozen", "CustomNameVisible",
+                 "UUID", "Pos", "Motion", "Rotation", "Tags" -> true;
+            case "Health", "HurtTime", "DeathTime", "HurtByTimestamp", "AbsorptionAmount", "FallFlying" ->
+                    entity instanceof LivingEntity;
+            case "NoAI", "LeftHanded", "CanPickUpLoot", "PersistenceRequired" ->
+                    entity instanceof Mob;
+            case "Age" -> entity instanceof AgeableMob || entity instanceof ItemEntity;
+            case "Sitting" -> entity instanceof TamableAnimal;
             case "SelectedItemSlot" -> entity instanceof Player;
             default -> false;
         };
@@ -350,6 +490,19 @@ public final class EntityNbtFilterBridge {
             }
             case "PortalCooldown" -> {
                 out.putInt("PortalCooldown", entity.getPortalCooldown());
+                return true;
+            }
+            case "TicksFrozen" -> {
+                int tf = entity.getTicksFrozen();
+                if (tf > 0) {
+                    out.putInt("TicksFrozen", tf);
+                }
+                return true;
+            }
+            case "CustomNameVisible" -> {
+                if (entity.isCustomNameVisible()) {
+                    out.putBoolean("CustomNameVisible", true);
+                }
                 return true;
             }
             case "UUID" -> {
@@ -431,6 +584,89 @@ public final class EntityNbtFilterBridge {
                     return false;
                 }
                 out.putFloat("Health", living.getHealth());
+                return true;
+            }
+            case "HurtTime" -> {
+                if (!(entity instanceof LivingEntity living)) {
+                    return false;
+                }
+                out.putShort("HurtTime", (short) living.hurtTime);
+                return true;
+            }
+            case "DeathTime" -> {
+                if (!(entity instanceof LivingEntity living)) {
+                    return false;
+                }
+                out.putShort("DeathTime", (short) living.deathTime);
+                return true;
+            }
+            case "HurtByTimestamp" -> {
+                if (!(entity instanceof LivingEntity living)) {
+                    return false;
+                }
+                out.putInt("HurtByTimestamp", living.getLastHurtByMobTimestamp());
+                return true;
+            }
+            case "AbsorptionAmount" -> {
+                if (!(entity instanceof LivingEntity living)) {
+                    return false;
+                }
+                out.putFloat("AbsorptionAmount", living.getAbsorptionAmount());
+                return true;
+            }
+            case "FallFlying" -> {
+                if (!(entity instanceof LivingEntity living)) {
+                    return false;
+                }
+                out.putBoolean("FallFlying", living.isFallFlying());
+                return true;
+            }
+            case "NoAI" -> {
+                if (!(entity instanceof Mob mob)) {
+                    return false;
+                }
+                if (mob.isNoAi()) {
+                    out.putBoolean("NoAI", true);
+                }
+                return true;
+            }
+            case "LeftHanded" -> {
+                if (!(entity instanceof Mob mob)) {
+                    return false;
+                }
+                out.putBoolean("LeftHanded", mob.isLeftHanded());
+                return true;
+            }
+            case "CanPickUpLoot" -> {
+                if (!(entity instanceof Mob mob)) {
+                    return false;
+                }
+                out.putBoolean("CanPickUpLoot", mob.canPickUpLoot());
+                return true;
+            }
+            case "PersistenceRequired" -> {
+                if (!(entity instanceof Mob mob)) {
+                    return false;
+                }
+                out.putBoolean("PersistenceRequired", mob.isPersistenceRequired());
+                return true;
+            }
+            case "Age" -> {
+                if (entity instanceof AgeableMob am) {
+                    out.putInt("Age", am.getAge());
+                    return true;
+                }
+                if (entity instanceof ItemEntity ie) {
+                    out.putShort("Age", (short) ie.getAge());
+                    return true;
+                }
+                return false;
+            }
+            case "Sitting" -> {
+                if (!(entity instanceof TamableAnimal ta)) {
+                    return false;
+                }
+                out.putBoolean("Sitting", ta.isOrderedToSit());
                 return true;
             }
             case "SelectedItemSlot" -> {
@@ -582,6 +818,27 @@ public final class EntityNbtFilterBridge {
     }
 
     /**
+     * Direct in-place write to an entity's {@code data} compound ({@link Entity#customData} on
+     * MC &gt;=1.21.6, {@link Marker#data} on MC &lt;1.21.6), bypassing {@code saveWithoutId} and
+     * {@code Entity.load} completely.
+     */
+    public static boolean writeEntityCustomDataDirect(Entity entity, @Nullable CompoundTag newTag) {
+        //? if >=1.21.6 {
+        if (((Object) entity) instanceof AccessorEntityCustomData acc) {
+            acc.dpturbo$setCustomData((newTag == null || newTag.isEmpty()) ? CustomData.EMPTY : CustomData.of(newTag));
+            return true;
+        }
+        return false;
+        //? } else {
+        //if (entity instanceof Marker marker && ((Object) marker) instanceof AccessorMarkerData acc) {
+        //    acc.dpturbo$setData(newTag == null ? new CompoundTag() : newTag.copy());
+        //    return true;
+        //}
+        //return false;
+        //? }
+    }
+
+    /**
      * Saves only a single top-level key from a {@link BlockEntity} using {@link FilteringValueOutput}
      * and the cached {@link RegistryOps}{@code <Tag>} (MC &gt;=1.21.6), eliminating unnecessary
      * container-slot and text-component serialization.
@@ -604,6 +861,183 @@ public final class EntityNbtFilterBridge {
         //return be.saveWithFullMetadata(registries);
         //? } else {
         //return be.saveWithFullMetadata();
+        //? }
+    }
+
+    // =========================================================================
+    // 1b. SELECTIVE ENTITY & BLOCK-ENTITY WRITE (DUAL OF FilteringValueOutput)
+    // =========================================================================
+
+    /**
+     * Saves {@code entity} while skipping unmodified heavy subtrees in {@code excludedMask}
+     * ({@link SelectiveNbtKeys}), retaining all cheap scalar fields, all modified keys, and
+     * 100% of unknown/modded entity fields.
+     */
+    public static CompoundTag saveEntityExcluding(Entity entity, int excludedMask) {
+        //? if >=1.21.6 {
+        TagValueOutput delegate = createTagValueOutput(entity.registryAccess());
+        if (excludedMask != 0) {
+            entity.saveWithoutId(ExcludingValueOutput.of(delegate, excludedMask));
+        } else {
+            entity.saveWithoutId(delegate);
+        }
+        return delegate.buildResult();
+        //? } else {
+        //if (excludedMask != 0) {
+        //    ExcludingCompoundTag ex = ExcludingCompoundTag.of(excludedMask);
+        //    entity.saveWithoutId(ex);
+        //    return ex.toPlainCompoundTag();
+        //}
+        //return entity.saveWithoutId(new CompoundTag());
+        //? }
+    }
+
+    /**
+     * Deserializes {@code tag} into {@code entity} while skipping unmodified heavy subtrees
+     * in {@code excludedMask} (paired with {@link #saveEntityExcluding(Entity, int)} and
+     * load-side Mixin guards) and preserving {@code entity}'s UUID identically to Vanilla.
+     */
+    public static void loadEntityExcluding(Entity entity, CompoundTag tag, int excludedMask) {
+        UUID savedUuid = entity.getUUID();
+        //? if >=1.21.6 {
+        ValueInput base = createTagValueInput(entity.registryAccess(), tag);
+        ValueInput input = excludedMask != 0
+                ? PatchingValueInput.of(base, getOrCreateValueInputContext(entity.registryAccess()), excludedMask)
+                : base;
+        entity.load(input);
+        //? } else {
+        //CompoundTag input = excludedMask != 0 ? PatchingCompoundTag.of(tag, excludedMask) : tag;
+        //entity.load(input);
+        //? }
+        entity.setUUID(savedUuid);
+    }
+
+    /**
+     * Performs a complete selective read-modify-write cycle on {@code entity} targeting a single
+     * top-level key {@code modifiedTopKey} (or full save+load when {@code modifiedTopKey == null}
+     * or filtering is disabled). Skips {@code Entity.load} completely if {@code mutator} returns
+     * {@code false}.
+     */
+    public static boolean modifyEntitySelectiveSingle(
+            Entity entity,
+            @Nullable String modifiedTopKey,
+            Predicate<CompoundTag> mutator
+    ) {
+        if (entity == null || entity instanceof Player) {
+            return false;
+        }
+        MinecraftServer server = TurboServerAccess.serverOf(entity);
+        int excludedMask = (modifiedTopKey != null && TurboConfig.isNbtFilterEnabled(server))
+                ? SelectiveNbtKeys.computeExcludedEntityMaskSingle(entity, modifiedTopKey)
+                : 0;
+        CompoundTag working = saveEntityExcluding(entity, excludedMask);
+        if (!mutator.test(working)) {
+            return false;
+        }
+        loadEntityExcluding(entity, working, excludedMask);
+        return true;
+    }
+
+    /**
+     * Performs a complete selective read-modify-write cycle on {@code entity} targeting the
+     * top-level keys in {@code modifiedTopKeys} (e.g. {@code data merge entity}).
+     */
+    public static boolean modifyEntitySelective(
+            Entity entity,
+            @Nullable Set<String> modifiedTopKeys,
+            Predicate<CompoundTag> mutator
+    ) {
+        if (entity == null || entity instanceof Player) {
+            return false;
+        }
+        MinecraftServer server = TurboServerAccess.serverOf(entity);
+        int excludedMask = (modifiedTopKeys != null && TurboConfig.isNbtFilterEnabled(server))
+                ? SelectiveNbtKeys.computeExcludedEntityMask(entity, modifiedTopKeys)
+                : 0;
+        CompoundTag working = saveEntityExcluding(entity, excludedMask);
+        if (!mutator.test(working)) {
+            return false;
+        }
+        loadEntityExcluding(entity, working, excludedMask);
+        return true;
+    }
+
+    /**
+     * Performs a selective read-modify-write cycle on {@code be}, skipping container {@code Items}
+     * serialization and deserialization whenever a {@code BaseContainerBlockEntity} is modified on
+     * a non-{@code Items}/non-{@code LootTable} key, and skipping {@code setChanged()} /
+     * {@code sendBlockUpdated(..., 3)} whenever {@code mutator} reports no change.
+     */
+    public static boolean modifyBlockEntitySelectiveSingle(
+            ServerLevel level,
+            BlockPos pos,
+            BlockEntity be,
+            @Nullable String modifiedTopKey,
+            Predicate<CompoundTag> mutator
+    ) {
+        if (be == null || level == null) {
+            return false;
+        }
+        boolean canSkipItems = false;
+        //? if >=1.21.6 {
+        if (modifiedTopKey != null
+                && !"Items".equals(modifiedTopKey)
+                && !"LootTable".equals(modifiedTopKey)
+                && !"LootTableSeed".equals(modifiedTopKey)
+                && ((Object) be) instanceof InvokerBaseContainerBlockEntity
+                && (!(be instanceof RandomizableContainer rc) || rc.getLootTable() == null)
+                && TurboConfig.isNbtFilterEnabled(level.getServer())) {
+            canSkipItems = true;
+        }
+        if (canSkipItems) {
+            InvokerBaseContainerBlockEntity inv = (InvokerBaseContainerBlockEntity) (Object) be;
+            NonNullList<ItemStack> savedItems = inv.dpturbo$getItems();
+            TagValueOutput out = createTagValueOutput(level.registryAccess());
+            be.saveWithFullMetadata(ExcludingValueOutput.of(out, SelectiveNbtKeys.BIT_ITEMS));
+            CompoundTag partial = out.buildResult();
+            if (!mutator.test(partial)) {
+                return false;
+            }
+            ValueInput in = createTagValueInput(level.registryAccess(), partial);
+            be.loadWithComponents(in);
+            inv.dpturbo$setItems(savedItems);
+            be.setChanged();
+            BlockState bs = level.getBlockState(pos);
+            level.sendBlockUpdated(be.getBlockPos(), bs, bs, 3);
+            return true;
+        }
+        TagValueOutput out = createTagValueOutput(level.registryAccess());
+        be.saveWithFullMetadata(out);
+        CompoundTag full = out.buildResult();
+        if (!mutator.test(full)) {
+            return false;
+        }
+        ValueInput in = createTagValueInput(level.registryAccess(), full);
+        be.loadWithComponents(in);
+        be.setChanged();
+        BlockState bs = level.getBlockState(pos);
+        level.sendBlockUpdated(be.getBlockPos(), bs, bs, 3);
+        return true;
+        //? } else if >=1.20.5 {
+        //CompoundTag full = be.saveWithFullMetadata(level.registryAccess());
+        //if (!mutator.test(full)) {
+        //    return false;
+        //}
+        //be.loadWithComponents(full, level.registryAccess());
+        //be.setChanged();
+        //BlockState bs = level.getBlockState(pos);
+        //level.sendBlockUpdated(be.getBlockPos(), bs, bs, 3);
+        //return true;
+        //? } else {
+        //CompoundTag full = be.saveWithFullMetadata();
+        //if (!mutator.test(full)) {
+        //    return false;
+        //}
+        //be.load(full);
+        //be.setChanged();
+        //BlockState bs = level.getBlockState(pos);
+        //level.sendBlockUpdated(be.getBlockPos(), bs, bs, 3);
+        //return true;
         //? }
     }
 
@@ -766,6 +1200,41 @@ public final class EntityNbtFilterBridge {
             case "Fire" -> matchShortTag(expectedTag, (short) entity.getRemainingFireTicks()) ? 1 : 0;
             case "Air" -> matchShortTag(expectedTag, (short) entity.getAirSupply()) ? 1 : 0;
             case "PortalCooldown" -> matchIntTag(expectedTag, entity.getPortalCooldown()) ? 1 : 0;
+            case "TicksFrozen" -> {
+                int tf = entity.getTicksFrozen();
+                yield (tf > 0 && matchIntTag(expectedTag, tf)) ? 1 : 0;
+            }
+            case "CustomNameVisible" -> (entity.isCustomNameVisible() && matchByteTag(expectedTag, (byte) 1)) ? 1 : 0;
+            case "CustomName" -> entity.getCustomName() == null ? 0 : -1;
+            case "HurtTime" -> (entity instanceof LivingEntity living)
+                    ? (matchShortTag(expectedTag, (short) living.hurtTime) ? 1 : 0) : -1;
+            case "DeathTime" -> (entity instanceof LivingEntity living)
+                    ? (matchShortTag(expectedTag, (short) living.deathTime) ? 1 : 0) : -1;
+            case "HurtByTimestamp" -> (entity instanceof LivingEntity living)
+                    ? (matchIntTag(expectedTag, living.getLastHurtByMobTimestamp()) ? 1 : 0) : -1;
+            case "AbsorptionAmount" -> (entity instanceof LivingEntity living)
+                    ? (matchFloatTag(expectedTag, living.getAbsorptionAmount()) ? 1 : 0) : -1;
+            case "FallFlying" -> (entity instanceof LivingEntity living)
+                    ? (matchByteTag(expectedTag, living.isFallFlying() ? (byte) 1 : (byte) 0) ? 1 : 0) : -1;
+            case "NoAI" -> (entity instanceof Mob mob)
+                    ? ((mob.isNoAi() && matchByteTag(expectedTag, (byte) 1)) ? 1 : 0) : -1;
+            case "LeftHanded" -> (entity instanceof Mob mob)
+                    ? (matchByteTag(expectedTag, mob.isLeftHanded() ? (byte) 1 : (byte) 0) ? 1 : 0) : -1;
+            case "CanPickUpLoot" -> (entity instanceof Mob mob)
+                    ? (matchByteTag(expectedTag, mob.canPickUpLoot() ? (byte) 1 : (byte) 0) ? 1 : 0) : -1;
+            case "PersistenceRequired" -> (entity instanceof Mob mob)
+                    ? (matchByteTag(expectedTag, mob.isPersistenceRequired() ? (byte) 1 : (byte) 0) ? 1 : 0) : -1;
+            case "Age" -> {
+                if (entity instanceof AgeableMob am) {
+                    yield matchIntTag(expectedTag, am.getAge()) ? 1 : 0;
+                }
+                if (entity instanceof ItemEntity ie) {
+                    yield matchShortTag(expectedTag, (short) ie.getAge()) ? 1 : 0;
+                }
+                yield -1;
+            }
+            case "Sitting" -> (entity instanceof TamableAnimal ta)
+                    ? (matchByteTag(expectedTag, ta.isOrderedToSit() ? (byte) 1 : (byte) 0) ? 1 : 0) : -1;
             case "UUID" -> {
                 UUID uuid = entity.getUUID();
                 if (uuid == null) {

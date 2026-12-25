@@ -2088,6 +2088,25 @@ public final class ServerJitManager implements AutoCloseable {
             boolean storeSuccessMode,
             boolean propagateReturnToState
     ) {
+        return tryInvokeFromRuntime(fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags,
+                macroArgsTag, storeHolder, storeObj, storeSuccessMode, propagateReturnToState, false);
+    }
+
+    public ExecOutcome tryInvokeFromRuntime(
+            ResourceId fnId,
+            JitExecState state,
+            ServerLevel level,
+            Entity executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            @Nullable CompoundTag macroArgsTag,
+            @Nullable String storeHolder,
+            @Nullable String storeObj,
+            boolean storeSuccessMode,
+            boolean propagateReturnToState,
+            boolean borrowSafeMacroArgs
+    ) {
         if (!isEnabled() || isClosed() || fnId == null || state == null) return ExecOutcome.PRE_EXEC_FALLBACK;
         if (level != null) {
             ScoreRuntimeOps.drainIfActive(level.getScoreboard());
@@ -2136,7 +2155,7 @@ public final class ServerJitManager implements AutoCloseable {
                     ? runtime.compiledMacroParams(fnId)
                     : macroParamsFor(fnId);
             if (params != null) {
-                boundArgs = bindCompoundToMacroArgsStrict(params, macroArgsTag);
+                boundArgs = bindCompoundToMacroArgsStrict(params, macroArgsTag, borrowSafeMacroArgs);
                 if (boundArgs == null) {
                     return ExecOutcome.PRE_EXEC_FALLBACK;
                 }
@@ -2200,7 +2219,7 @@ public final class ServerJitManager implements AutoCloseable {
                         restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
                         return ExecOutcome.PRE_EXEC_FALLBACK;
                     }
-                    boundArgs = bindCompoundToMacroArgsStrict(params, macroArgsTag);
+                    boundArgs = bindCompoundToMacroArgsStrict(params, macroArgsTag, borrowSafeMacroArgs);
                     if (boundArgs == null) {
                         restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
                         return ExecOutcome.PRE_EXEC_FALLBACK;
@@ -3251,6 +3270,12 @@ public final class ServerJitManager implements AutoCloseable {
     public static Object[] bindCompoundToMacroArgsStrict(
             @Nullable List<MacroParamSchema> params, @Nullable CompoundTag compound
     ) {
+        return bindCompoundToMacroArgsStrict(params, compound, false);
+    }
+
+    public static Object[] bindCompoundToMacroArgsStrict(
+            @Nullable List<MacroParamSchema> params, @Nullable CompoundTag compound, boolean borrowSafe
+    ) {
         if (params == null || compound == null) return null;
         if (params.isEmpty()) return EMPTY_ARGS;
         Object[] out = new Object[params.size()];
@@ -3260,7 +3285,7 @@ public final class ServerJitManager implements AutoCloseable {
             if (t == null || !isTagCompatibleWithParam(t, param.type())) {
                 return null;
             }
-            out[i] = NbtRuntimeOps.mcTagToJava(t);
+            out[i] = borrowSafe ? NbtRuntimeOps.mcTagToJavaReadOnly(t) : NbtRuntimeOps.mcTagToJava(t);
         }
         return out;
     }

@@ -47,4 +47,46 @@ public interface InvokerDisplay {
     @Invoker("getBrightnessOverride")
     @Nullable
     Brightness mcfjit$getBrightnessOverride();
+
+    @Invoker("getPosRotInterpolationDuration")
+    int mcfjit$getPosRotInterpolationDuration();
+
+    @Invoker("setPosRotInterpolationDuration")
+    void mcfjit$setPosRotInterpolationDuration(int duration);
+
+    @Invoker("getShadowRadius")
+    float mcfjit$getShadowRadius();
+
+    @Invoker("setShadowRadius")
+    void mcfjit$setShadowRadius(float radius);
+
+    @Invoker("getShadowStrength")
+    float mcfjit$getShadowStrength();
+
+    @Invoker("setShadowStrength")
+    void mcfjit$setShadowStrength(float strength);
+
+    @Invoker("getWidth")
+    float mcfjit$getWidth();
+
+    @Invoker("setWidth")
+    void mcfjit$setWidth(float width);
+
+    @Invoker("getHeight")
+    float mcfjit$getHeight();
+
+    @Invoker("setHeight")
+    void mcfjit$setHeight(float height);
+
+    @Invoker("getGlowColorOverride")
+    int mcfjit$getGlowColorOverride();
+
+    @Invoker("setGlowColorOverride")
+    void mcfjit$setGlowColorOverride(int color);
+
+    @Invoker("getBillboardConstraints")
+    Display.BillboardConstraints mcfjit$getBillboardConstraints();
+
+    @Invoker("setBillboardConstraints")
+    void mcfjit$setBillboardConstraints(Display.BillboardConstraints constraints);
 }

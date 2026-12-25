@@ -15,6 +15,9 @@ package com.mcfjit.turbo.mixin;
 //
 //    @Accessor("data")
 //    CompoundTag dpturbo$getData();
+//
+//    @Accessor("data")
+//    void dpturbo$setData(CompoundTag data);
 //}
 //? } else {
 /** Post-1.21.6 placeholder (gated off by {@link DatapackTurboMixinPlugin}). */

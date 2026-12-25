@@ -11,6 +11,7 @@
     "AccessorIntRange",
     "AccessorPlayerAdvancements",
     "InvokerRecipeCraftedInstance",
+    "MixinAbstractVillagerLoadGuard",
     "MixinAdvancementDonePredicate",
     "MixinConditionReference",
     "MixinConsumeItemTrigger",
@@ -43,7 +44,8 @@
     "MixinServerLevel",
     "MixinServerLevelEntityCallbacks",
     "MixinServerPlayerFilterGuard",
-    "MixinSimpleCriterionTrigger"
+    "MixinSimpleCriterionTrigger",
+    "MixinVillagerLoadGuard"
   ],
   "injectors": {
     "defaultRequire": 1
