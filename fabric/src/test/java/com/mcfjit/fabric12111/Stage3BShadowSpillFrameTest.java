@@ -1,17 +1,14 @@
 package com.mcfjit.fabric12111;
 
-import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.lower.BasicBlock;
 import com.mcfjit.ir.lower.LoweredFunction;
 import com.mcfjit.ir.lower.LoweredInst;
 import com.mcfjit.ir.lower.PromotedSlot;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
-import com.mcfjit.jit.abi.ShadowSpillMeta;
 import com.mcfjit.jit.codegen.CallSiteResolver;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
-import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import net.minecraft.SharedConstants;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.Bootstrap;
@@ -23,13 +20,9 @@ import net.minecraft.server.dedicated.DedicatedServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.scores.Objective;
-import net.minecraft.world.scores.PlayerScoreEntry;
-import net.minecraft.world.scores.ReadOnlyScoreInfo;
-import net.minecraft.world.scores.ScoreAccess;
 import net.minecraft.world.scores.ScoreHolder;
 import net.minecraft.world.scores.Scoreboard;
 import net.minecraft.world.scores.criteria.ObjectiveCriteria;
-import org.jetbrains.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -41,19 +34,15 @@ import java.lang.invoke.MutableCallSite;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Comprehensive Stage 3B.1 integration test suite for {@code :fabric} (MC 1.21.1–1.21.11)
- * exercising real Minecraft {@link ServerScoreboard}, {@link Objective}, {@link ObjectiveCriteria},
- * {@link ScoreRuntimeOps}, compiled HiddenClass bytecode targeting {@link ServerJitManager#ABI},
- * and Mixin target signature verification across all 8 required scenarios.
+ * Promoted-score barrier parity &amp; Mixin target signature verification suite for {@code :fabric}
+ * (MC 1.20.4–1.21.11) exercising real Minecraft {@link ServerScoreboard}, {@link Objective},
+ * {@link ScoreRuntimeOps}, and compiled HiddenClass bytecode targeting {@link ServerJitManager#ABI}.
  */
 class Stage3BShadowSpillFrameTest {
 
@@ -75,8 +64,6 @@ class Stage3BShadowSpillFrameTest {
             ServerJitManager.shutdown(s);
         }
         serversToClean.clear();
-        ServerJitManager.shutdown(null);
-        ServerRuntimeCaches.clearHeadlessCaches();
     }
 
     @SuppressWarnings("unchecked")
@@ -110,11 +97,11 @@ class Stage3BShadowSpillFrameTest {
         ServerScoreboard stubScoreboard;
 
         StubLevel() {
-            //? if >=1.21.9 {
-            super(null, null, null, null, null, null, false, 0L, List.of(), false, null);
-            //? } else {
-            //super(null, null, null, null, null, null, null, false, 0L, List.of(), false, null);
-            //? }
+            super(null, null, null, null, null, null,
+                    //? if <1.21.9 {
+                    //null,
+                    //? }
+                    false, 0L, List.of(), false, null);
         }
 
         @Override
@@ -128,271 +115,8 @@ class Stage3BShadowSpillFrameTest {
         }
     }
 
-    /**
-     * Real {@link ServerScoreboard} subclass mirroring every {@code MixinScoreboard} Stage 3B
-     * interceptor hook so Gradle JUnit tests (without Mixin runtime transformation) exercise
-     * the exact production {@link ScoreRuntimeOps} drain &amp; criterion-filter logic.
-     */
-    private static final class ShadowSpillTestScoreboard extends ServerScoreboard implements ShadowSpillScoreboardAccess {
-        @Nullable
-        private JitExecState activeSpillState;
-        int getOrCreateCalls;
-        int getInfoCalls;
-        int resetSingleCalls;
-
-        ShadowSpillTestScoreboard(MinecraftServer server) {
-            super(server);
-        }
-
-        @Override
-        @Nullable
-        public JitExecState mcfjit$getActiveSpillState() {
-            return activeSpillState;
-        }
-
-        @Override
-        public void mcfjit$setActiveSpillState(@Nullable JitExecState state) {
-            this.activeSpillState = state;
-        }
-
-        @Override
-        protected void setDirty() {
-            // Headless unit test stub (no SavedData listener)
-        }
-
-        @Override
-        protected void onScoreChanged(ScoreHolder holder, Objective objective, net.minecraft.world.scores.Score score) {}
-
-        @Override
-        protected void onScoreLockChanged(ScoreHolder holder, Objective objective) {}
-
-        @Override
-        public void onPlayerRemoved(ScoreHolder holder) {}
-
-        @Override
-        public void onPlayerScoreRemoved(ScoreHolder holder, Objective objective) {}
-
-        @Override
-        public ReadOnlyScoreInfo getPlayerScoreInfo(ScoreHolder holder, Objective objective) {
-            ScoreRuntimeOps.onScoreboardObjectiveAccess(this, objective);
-            getInfoCalls++;
-            return super.getPlayerScoreInfo(holder, objective);
-        }
-
-        @Override
-        public ScoreAccess getOrCreatePlayerScore(ScoreHolder holder, Objective objective, boolean forceWritable) {
-            ScoreRuntimeOps.onScoreboardObjectiveAccess(this, objective);
-            getOrCreateCalls++;
-            return super.getOrCreatePlayerScore(holder, objective, forceWritable);
-        }
-
-        @Override
-        public void resetSinglePlayerScore(ScoreHolder holder, Objective objective) {
-            ScoreRuntimeOps.onScoreboardObjectiveAccess(this, objective);
-            resetSingleCalls++;
-            super.resetSinglePlayerScore(holder, objective);
-        }
-
-        @Override
-        public void resetAllPlayerScores(ScoreHolder holder) {
-            ScoreRuntimeOps.drainIfActive(this);
-            super.resetAllPlayerScores(holder);
-        }
-
-        @Override
-        public Collection<PlayerScoreEntry> listPlayerScores(Objective objective) {
-            ScoreRuntimeOps.onScoreboardObjectiveAccess(this, objective);
-            return super.listPlayerScores(objective);
-        }
-
-        @Override
-        public Object2IntMap<Objective> listPlayerScores(ScoreHolder holder) {
-            ScoreRuntimeOps.drainIfActive(this);
-            return super.listPlayerScores(holder);
-        }
-
-        @Override
-        public void removeObjective(Objective objective) {
-            ScoreRuntimeOps.drainIfActive(this);
-            super.removeObjective(objective);
-        }
-
-        @Override
-        public Collection<ScoreHolder> getTrackedPlayers() {
-            ScoreRuntimeOps.drainIfActive(this);
-            return super.getTrackedPlayers();
-        }
-
-        /** Mirrors {@code MixinScoreboard.mcfjit$beforeForAllObjectives} (super method is {@code final}). */
-        void forAllObjectivesWithHook(ObjectiveCriteria criteria, ScoreHolder holder, Consumer<ScoreAccess> action) {
-            ScoreRuntimeOps.onScoreboardCriteriaAccess(this, criteria);
-            super.forAllObjectives(criteria, holder, action);
-        }
-
-        void resetCounters() {
-            getOrCreateCalls = 0;
-            getInfoCalls = 0;
-            resetSingleCalls = 0;
-        }
-    }
-
-    private record Env(StubServer server, ShadowSpillTestScoreboard sb, StubLevel level) {}
-
-    private Env newEnv() {
-        StubServer srv = alloc(StubServer.class);
-        ShadowSpillTestScoreboard sb = new ShadowSpillTestScoreboard(srv);
-        srv.sb = sb;
-        serversToClean.add(srv);
-        StubLevel lvl = alloc(StubLevel.class);
-        lvl.stubServer = srv;
-        lvl.stubScoreboard = sb;
-        return new Env(srv, sb, lvl);
-    }
-
-    // ---- 1-7. Full Stage 3B Runtime Scenarios on Real Minecraft ServerScoreboard ----
-
     @Test
-    void noCallbackCoalescingCallbackReadWriteDirtyResetCleanRegAndCriterionFilter() {
-        Env env = newEnv();
-        ShadowSpillTestScoreboard sb = env.sb;
-        StubLevel level = env.level;
-
-        Objective dummy = sb.addObjective("pts", ObjectiveCriteria.DUMMY, Component.literal("pts"),
-                ObjectiveCriteria.RenderType.INTEGER, false, null);
-        Objective deaths = sb.addObjective("deaths", ObjectiveCriteria.DEATH_COUNT, Component.literal("deaths"),
-                ObjectiveCriteria.RenderType.INTEGER, false, null);
-        Objective trig = sb.addObjective("trig", ObjectiveCriteria.TRIGGER, Component.literal("trig"),
-                ObjectiveCriteria.RenderType.INTEGER, false, null);
-
-        ScoreSlot slotX = ScoreSlot.dummyNamed("#x", "pts");
-        PromotedSlot psX = new PromotedSlot(0, slotX, "#x", "pts");
-        ShadowSpillMeta meta = (ShadowSpillMeta) ScoreRuntimeOps.linkConstPoolEntry(
-                ShadowSpillMeta.create(List.of(psX), 1L, 1L));
-        ScoreHolder holderX = ScoreHolder.forNameOnly("#x");
-
-        // Scenario 1: No-callback fast path -> 0 Scoreboard writes, callbackSeq unchanged, clean pop
-        JitExecState st = new JitExecState();
-        sb.resetCounters();
-        int seq0 = st.callbackSeq;
-        int base0 = ScoreRuntimeOps.beginShadowSpill(st, level, meta, 1L, 1L);
-        assertTrue(base0 >= 0);
-        st.spillVals[base0] = 42;
-        assertEquals(0, st.nonDummyActiveCount, "DUMMY objective must keep nonDummyActiveCount==0");
-        assertSame(st, sb.mcfjit$getActiveSpillState());
-        assertFalse(ScoreRuntimeOps.endShadowSpill(st, level, seq0, base0),
-                "No callback -> endShadowSpill MUST return false");
-        assertEquals(0, sb.getOrCreateCalls, "0 Scoreboard writes on no-callback barrier!");
-        assertNull(sb.mcfjit$getActiveSpillState());
-        assertEquals(0, st.spillDepth);
-
-        // Scenario 2: Callback READ triggers drain via Scoreboard.getPlayerScoreInfo -> sees 42!
-        int seq1 = st.callbackSeq;
-        int base1 = ScoreRuntimeOps.beginShadowSpill(st, level, meta, 1L, 1L);
-        st.spillVals[base1] = 42;
-        ReadOnlyScoreInfo readInfo = sb.getPlayerScoreInfo(holderX, dummy);
-        assertNotNull(readInfo);
-        assertEquals(42, readInfo.value(), "Callback read MUST drain pending #x=42 first!");
-        assertTrue(st.callbackSeq > seq1);
-        assertNull(sb.mcfjit$getActiveSpillState());
-        assertTrue(ScoreRuntimeOps.endShadowSpill(st, level, seq1, base1));
-
-        // Scenario 3: Callback WRITE triggers drain + exact WAW ordering (#x=10 drained before mod sets 99)
-        int seq2 = st.callbackSeq;
-        int base2 = ScoreRuntimeOps.beginShadowSpill(st, level, meta, 1L, 1L);
-        st.spillVals[base2] = 10;
-        ScoreAccess modWrite = sb.getOrCreatePlayerScore(holderX, dummy);
-        assertEquals(10, modWrite.get(), "Drain MUST flush 10 BEFORE mod reads/writes ScoreAccess!");
-        modWrite.set(99);
-        assertTrue(ScoreRuntimeOps.endShadowSpill(st, level, seq2, base2));
-        assertEquals(99, sb.getPlayerScoreInfo(holderX, dummy).value());
-
-        // Scenario 4: Dirty RESET (presentMask=0, dirtyMask=1) -> flushes as resetNamedScore, callback sees NULL!
-        int seq3 = st.callbackSeq;
-        int base3 = ScoreRuntimeOps.beginShadowSpill(st, level, meta, 1L, 0L);
-        assertTrue(base3 >= 0);
-        st.spillVals[base3] = 0;
-        assertNull(sb.getPlayerScoreInfo(holderX, dummy),
-                "Dirty reset (present=0, dirty=1) MUST drain via resetNamedScore so callback sees null!");
-        assertTrue(ScoreRuntimeOps.endShadowSpill(st, level, seq3, base3));
-
-        // Scenario 5: Clean register (dirtyMask=0, presentMask=1) mutated by callback -> bumps callbackSeq!
-        sb.getOrCreatePlayerScore(holderX, dummy).set(10);
-        int seq4 = st.callbackSeq;
-        int base4 = ScoreRuntimeOps.beginShadowSpill(st, level, meta, 0L, 1L);
-        assertEquals(-1, base4, "Clean register with reloadMask!=0 must attach sentinel and return -1");
-        assertSame(st, sb.mcfjit$getActiveSpillState());
-        sb.getOrCreatePlayerScore(holderX, dummy).set(77);
-        assertTrue(ScoreRuntimeOps.endShadowSpill(st, level, seq4, base4),
-                "Callback mutating clean register MUST bump callbackSeq and trigger reload!");
-        assertEquals(77, sb.getPlayerScoreInfo(holderX, dummy).value());
-
-        // Scenario 6: damage/kill non-DUMMY criterion (DEATH_COUNT) does NOT trigger drain for DUMMY-only frame!
-        int seq5 = st.callbackSeq;
-        int base5 = ScoreRuntimeOps.beginShadowSpill(st, level, meta, 1L, 1L);
-        st.spillVals[base5] = 555;
-        ScoreHolder victim = ScoreHolder.forNameOnly("Victim");
-        sb.forAllObjectivesWithHook(ObjectiveCriteria.DEATH_COUNT, victim, ScoreAccess::increment);
-        sb.getOrCreatePlayerScore(victim, deaths, true).increment();
-        assertSame(st, sb.mcfjit$getActiveSpillState(), "DEATH_COUNT update MUST NOT drain DUMMY-only shadow frame!");
-        assertEquals(seq5, st.callbackSeq, "callbackSeq MUST NOT bump on DEATH_COUNT update!");
-        assertFalse(ScoreRuntimeOps.endShadowSpill(st, level, seq5, base5));
-        assertEquals(77, sb.getPlayerScoreInfo(holderX, dummy).value(), "#x was never flushed mid-barrier!");
-        assertEquals(2, sb.getPlayerScoreInfo(victim, deaths).value());
-
-        // Scenario 7: Promoted non-DUMMY objective (TRIGGER) sets nonDummyActiveCount > 0 and DOES drain!
-        ScoreSlot trigSlot = new ScoreSlot(new com.mcfjit.ir.model.ScoreHolder.Named("#t"), "trig", false);
-        PromotedSlot psTrig = new PromotedSlot(0, trigSlot, "#t", "trig");
-        ShadowSpillMeta trigMeta = ShadowSpillMeta.create(List.of(psTrig), 1L, 1L);
-        int seq6 = st.callbackSeq;
-        int base6 = ScoreRuntimeOps.beginShadowSpill(st, level, trigMeta, 1L, 1L);
-        st.spillVals[base6] = 123;
-        assertEquals(1, st.nonDummyActiveCount, "Promoted TRIGGER objective MUST increment nonDummyActiveCount!");
-        ScoreAccess trigAcc = sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#t"), trig);
-        assertEquals(123, trigAcc.get(), "nonDummyActiveCount>0 MUST drain on TRIGGER objective access!");
-        assertTrue(ScoreRuntimeOps.endShadowSpill(st, level, seq6, base6));
-        assertEquals(0, st.nonDummyActiveCount);
-        assertNull(sb.mcfjit$getActiveSpillState());
-    }
-
-    // ---- 8. Nested Frames, ServerFunctionManager Drain, Unwind Scrub, & Non-Mixin Fallback ----
-
-    @Test
-    void nestedFramesServerFunctionDrainExceptionUnwindAndCompiledBytecodeFallback() throws Throwable {
-        Env env = newEnv();
-        ShadowSpillTestScoreboard sb = env.sb;
-        StubLevel level = env.level;
-        Objective pts = sb.addObjective("pts", ObjectiveCriteria.DUMMY, Component.literal("pts"),
-                ObjectiveCriteria.RenderType.INTEGER, false, null);
-        ScoreSlot slotX = ScoreSlot.dummyNamed("#x", "pts");
-        PromotedSlot psX = new PromotedSlot(0, slotX, "#x", "pts");
-        ShadowSpillMeta meta = ShadowSpillMeta.create(List.of(psX), 1L, 1L);
-
-        // Nested outer -> inner WAW + ServerFunctionManager-style drainIfActive
-        JitExecState st = new JitExecState();
-        int b0 = ScoreRuntimeOps.beginShadowSpill(st, level, meta, 1L, 1L);
-        st.spillVals[b0] = 10;
-        int b1 = ScoreRuntimeOps.beginShadowSpill(st, level, meta, 1L, 1L);
-        st.spillVals[b1] = 25;
-        assertEquals(2, st.spillDepth);
-
-        ScoreRuntimeOps.drainIfActive(sb); // Mirrors MixinServerFunctionManager.execute HEAD
-        assertEquals(25, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#x"), pts).value());
-        assertEquals(0, st.spillDepth);
-        assertNull(sb.mcfjit$getActiveSpillState());
-
-        // Exception unwind via JitExecState.scrub() drains & detaches with zero dangling refs
-        int b2 = ScoreRuntimeOps.beginShadowSpill(st, level, meta, 1L, 1L);
-        st.spillVals[b2] = 333;
-        assertSame(st, sb.mcfjit$getActiveSpillState());
-        st.scrub();
-        assertNull(sb.mcfjit$getActiveSpillState(), "scrub() MUST detach activeSpillState on unwind!");
-        assertEquals(0, st.spillDepth);
-        assertNull(st.spillLevel);
-        assertNull(st.spillDrainHook);
-        assertEquals(333, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#x"), pts).value(),
-                "scrub() unwind MUST drain pending dirty values!");
-
-        // Compiled HiddenClass targeting real ServerJitManager.ABI with non-mixin ServerScoreboard (-4 spill$eager fallback!)
+    void compiledPromotedScoreFlushAndReloadAcrossBarrierOnRealServerScoreboard() throws Throwable {
         StubServer plainSrv = alloc(StubServer.class);
         ServerScoreboard plainSb = new ServerScoreboard(plainSrv) {
             @Override
@@ -406,7 +130,9 @@ class Stage3BShadowSpillFrameTest {
         Objective plainPts = plainSb.addObjective("pts", ObjectiveCriteria.DUMMY, Component.literal("pts"),
                 ObjectiveCriteria.RenderType.INTEGER, false, null);
 
-        // Build a lowered function with a shadow-spill barrier (ENTITY_KILL with null target -> safe no-op!)
+        ScoreSlot slotX = ScoreSlot.dummyNamed("#x", "pts");
+        PromotedSlot psX = new PromotedSlot(0, slotX, "#x", "pts");
+
         List<LoweredInst> blk0 = List.of(
                 new LoweredInst.WriteStateInst(new StateLoc.Score(slotX), Expr.Const.ofInt(77), 0, false, 1),
                 new LoweredInst.SlotFlush(0, slotX, 2),
@@ -441,51 +167,35 @@ class Stage3BShadowSpillFrameTest {
                         double.class, double.class, double.class, float.class, float.class, int.class));
         MethodHandle mh = loaded.entryHandle();
 
-        // Run against ShadowSpillTestScoreboard (fast path: 0 mid-fn writes, 0 reloads!)
-        JitExecState stFast = new JitExecState();
-        sb.resetCounters();
-        mh.invoke(stFast, level, null, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0);
-        assertEquals(0, stFast.callbackSeq);
-        assertEquals(80, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#x"), pts).value());
-
-        // Run against plain non-mixin ServerScoreboard (automatic -4 spill$eager fallback!)
-        JitExecState stFallback = new JitExecState();
-        mh.invoke(stFallback, plainLvl, null, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0);
+        JitExecState st = new JitExecState();
+        mh.invoke(st, plainLvl, null, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0);
         assertEquals(80, plainSb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#x"), plainPts).value());
     }
 
-    // ---- Mixin Target Signature Verification Across MC 1.21.1–1.21.11 ----
-
     @Test
-    void allStage3BMixinTargetsExistOnRealMinecraftClasses() throws Exception {
-        // Verify every Scoreboard method targeted by MixinScoreboard exists with exact signature
-        assertNotNull(Scoreboard.class.getDeclaredMethod("getPlayerScoreInfo", ScoreHolder.class, Objective.class));
-        assertNotNull(Scoreboard.class.getDeclaredMethod("getOrCreatePlayerScore", ScoreHolder.class, Objective.class, boolean.class));
+    void allActiveScoreboardAndFunctionMixinTargetsExistOnRealMinecraftClasses() throws Exception {
         assertNotNull(Scoreboard.class.getDeclaredMethod("resetSinglePlayerScore", ScoreHolder.class, Objective.class));
         assertNotNull(Scoreboard.class.getDeclaredMethod("resetAllPlayerScores", ScoreHolder.class));
-        assertNotNull(Scoreboard.class.getDeclaredMethod("listPlayerScores", Objective.class));
-        assertNotNull(Scoreboard.class.getDeclaredMethod("listPlayerScores", ScoreHolder.class));
-        assertNotNull(Scoreboard.class.getDeclaredMethod("forAllObjectives", ObjectiveCriteria.class, ScoreHolder.class, Consumer.class));
         assertNotNull(Scoreboard.class.getDeclaredMethod("removeObjective", Objective.class));
-        assertNotNull(Scoreboard.class.getDeclaredMethod("getTrackedPlayers"));
+        assertNotNull(ServerScoreboard.class.getDeclaredMethod("onObjectiveAdded", Objective.class));
+        assertNotNull(ServerScoreboard.class.getDeclaredMethod("onObjectiveRemoved", Objective.class));
 
-        // Verify ServerFunctionManager.execute and FunctionCommand.instantiateAndQueueFunctions exist
-        boolean foundExecute = false;
+        boolean foundFnExecute = false;
         for (Method m : ServerFunctionManager.class.getDeclaredMethods()) {
             if ("execute".equals(m.getName()) && m.getParameterCount() == 2) {
-                foundExecute = true;
+                foundFnExecute = true;
                 break;
             }
         }
-        assertTrue(foundExecute, "ServerFunctionManager.execute(CommandFunction, CommandSourceStack) must exist");
+        assertTrue(foundFnExecute, "ServerFunctionManager.execute target must exist");
 
-        boolean foundQueue = false;
+        boolean foundFnCmd = false;
         for (Method m : FunctionCommand.class.getDeclaredMethods()) {
             if ("instantiateAndQueueFunctions".equals(m.getName())) {
-                foundQueue = true;
+                foundFnCmd = true;
                 break;
             }
         }
-        assertTrue(foundQueue, "FunctionCommand.instantiateAndQueueFunctions must exist");
+        assertTrue(foundFnCmd, "FunctionCommand.instantiateAndQueueFunctions target must exist");
     }
 }

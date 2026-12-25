@@ -335,16 +335,12 @@ final class Wave3IrP1RegressionTest {
                 "MiniJson must reject truncated JSON without closing '}'");
     }
 
-    // ---- P1-11: FunctionInlinePass pre-scans loop writtenLocals before checking body ----
+    // ---- P1-11: Layer-2 CFG inlining isolates callee CTX_X mutation via CtxSave/CtxRestore ----
 
     @Test
-    void p1_11_functionInlinePassRejectsCalleeLoopMutatingSavedCtxLocalBeforeContinue() {
+    void p1_11_cfgInliningIsolatesCalleeLoopMutatingCtxLocalBeforeContinue() {
         StateLoc.Local savedX = new StateLoc.Local(1, ValueType.DOUBLE);
         StateLoc.Score ctr = new StateLoc.Score(ScoreSlot.dummyNamed("#i", "obj"));
-        // Callee saves CTX_X into local 1, enters loop:
-        //   if #i == 0: mutate CTX_X = 999.0; overwrite local 1 = 999.0; CONTINUE
-        //   restore CTX_X = Load(local 1); BREAK
-        // On iter 2, local 1 holds 999.0 (NOT original CTX_X!), so restoring from local 1 leaks CTX_X = 999.0!
         IrOp.Loop loop = new IrOp.Loop(Region.of(
                 new IrOp.If(
                         Expr.eq(new Expr.Load(ctr, ValueType.INT), Expr.Const.ofInt(0)),
@@ -372,16 +368,19 @@ final class Wave3IrP1RegressionTest {
                 ), ConstPool.EMPTY);
 
         IrPack pack = IrPack.builder().addFunction(callee).addFunction(caller).build();
-        IrPack inlined = new FunctionInlinePass().run(pack);
+        LoweredFunction lf = new SemanticToCfgLowerer(true, true, true, false, false, true).lower(caller, pack);
+        IrVerifier.assertValid(lf);
 
-        // Must NOT inline callee (would leak CTX_X = 999.0 to caller!)
-        assertTrue(inlined.function(caller.id()).body().ops().stream().anyMatch(op -> op instanceof IrOp.Call),
-                "FunctionInlinePass MUST reject inlining callee whose loop mutates saved Ctx local before CONTINUE!");
+        // Layer-2 CFG inlining wraps callee CTX_X writes with CtxSave/CtxRestore!
+        boolean hasCtxSave = lf.blocks().stream().flatMap(b -> b.instructions().stream())
+                .anyMatch(i -> i instanceof LoweredInst.CtxSave cs && (cs.mask() & StateLoc.CTX_POS_MASK) != 0);
+        boolean hasCtxRestore = lf.blocks().stream().flatMap(b -> b.instructions().stream())
+                .anyMatch(i -> i instanceof LoweredInst.CtxRestore cr && (cr.mask() & StateLoc.CTX_POS_MASK) != 0);
+        assertTrue(hasCtxSave && hasCtxRestore, "Layer-2 CFG inlining must wrap callee CTX_X mutations with CtxSave/CtxRestore");
 
-        // Verify caller still observes original CTX_X = 10
         MockWorld w = new MockWorld();
         w.setScore("#i", "obj", 0);
-        new VanillaReferenceInterpreter(inlined).execute(caller.id(), w, null, 10.0, 64.0, 0.0, 0, 0,
+        new VanillaReferenceInterpreter(pack).execute(caller.id(), w, null, 10.0, 64.0, 0.0, 0, 0,
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
         assertEquals(10, w.getScore("#out", "obj"));
     }

@@ -37,9 +37,10 @@ class Tier2CallClusterRuntimeTest {
                 .tier1Threshold(tier1Threshold)
                 .asyncCompileOpThreshold(1000)
                 .strictQuota(strictQuota)
+                .enableCfgInlining(false)
                 .verifyIrOnCompile(true)
                 .verifyBytecodeOnCompile(true)
-                .pipeline(new IrPassPipeline(IrPassPipeline.Options.structuralOnly().withFunctionInline(false)))
+                .pipeline(IrPassPipeline.structuralOnly())
                 .build();
     }
 

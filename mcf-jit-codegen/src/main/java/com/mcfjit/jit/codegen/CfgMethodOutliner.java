@@ -3,7 +3,6 @@ package com.mcfjit.jit.codegen;
 import com.mcfjit.ir.lower.BasicBlock;
 import com.mcfjit.ir.lower.LoweredFunction;
 import com.mcfjit.ir.lower.LoweredInst;
-import com.mcfjit.ir.lower.ShadowSpillPolicy;
 import com.mcfjit.ir.lower.opt.CfgGraph;
 import com.mcfjit.ir.lower.opt.DominatorTree;
 import com.mcfjit.ir.lower.opt.NaturalLoops;
@@ -1487,13 +1486,11 @@ final class CfgMethodOutliner {
 
             boolean seenEarlyExit = false;
             List<LoweredInst> blockInsts = lf.blocks().get(b).instructions();
-            boolean[] shadowSlots = hasPromoted ? ShadowSpillPolicy.markShadowSpillSlotInsts(blockInsts) : null;
             for (int j = 0; j < blockInsts.size(); j++) {
                 LoweredInst inst = blockInsts.get(j);
-                boolean isShadow = shadowSlots != null && shadowSlots[j];
                 BitSet r = new BitSet(u.numVars);
                 BitSet w = new BitSet(u.numVars);
-                collectInstReadWrite(inst, b, nonPropMap, u, r, w, isShadow);
+                collectInstReadWrite(inst, b, nonPropMap, u, r, w);
 
                 allReads[b].or(r);
 
@@ -1502,7 +1499,7 @@ final class CfgMethodOutliner {
                 use[b].or(r);
 
                 mayDef[b].or(w);
-                if (!seenEarlyExit && !(isShadow && inst instanceof LoweredInst.SlotLoad)) {
+                if (!seenEarlyExit) {
                     mustDef[b].or(w);
                 }
                 if (inst instanceof LoweredInst.QuotaCheck
@@ -1546,16 +1543,11 @@ final class CfgMethodOutliner {
     }
 
     private static void collectInstReadWrite(
-            LoweredInst inst, int blockId, Map<Integer, int[]> nonPropMap, StateUniverse u, BitSet r, BitSet w,
-            boolean isShadowSlotInst
+            LoweredInst inst, int blockId, Map<Integer, int[]> nonPropMap, StateUniverse u, BitSet r, BitSet w
     ) {
         if (inst instanceof LoweredInst.SlotLoad sl) {
             r.set(u.ctxDim);
             r.set(u.dirtyMaskVar); r.set(u.presentMaskVar);
-            if (isShadowSlotInst) {
-                // Conditional reload: on fast path SlotLoad is skipped, so pre-barrier value stays live!
-                r.set(u.promotedVar(sl.promotedIdx()));
-            }
             w.set(u.dirtyMaskVar); w.set(u.presentMaskVar); w.set(u.promotedVar(sl.promotedIdx()));
         } else if (inst instanceof LoweredInst.SlotFlush sf) {
             r.set(u.ctxDim);
@@ -2187,8 +2179,7 @@ final class CfgMethodOutliner {
     }
 
     /**
-     * Groups instructions into atomic spans so we never split inside a Stage 3B Shadow Spill Frame
-     * window ({@code [SlotFlush*] -> [CtxMaterialize?] -> barrierInst -> [SlotLoad*]}) or between an
+     * Groups instructions into atomic spans so we never split between an
      * {@code OPAQUE_ACTION}/{@code MACRO_TEMPLATE_LINE} and its trailing {@code SlotLoad*}/{@code StoreCommit*}.
      */
     private static List<int[]> atomicInstGroups(List<LoweredInst> insts) {
@@ -2196,23 +2187,6 @@ final class CfgMethodOutliner {
         int i = 0;
         int n = insts.size();
         while (i < n) {
-            ShadowSpillPolicy.BarrierWindow w = ShadowSpillPolicy.matchWindowAt(insts, i);
-            if (w != null) {
-                int end = w.endExclusive();
-                if (insts.get(w.barrierIdx()) instanceof LoweredInst.IntrinsicInst ii
-                        && McfBytecodeCompiler.mayTriggerOpaqueReturn(ii)) {
-                    while (end < n && insts.get(end) instanceof LoweredInst.StoreCommit) {
-                        end++;
-                    }
-                    if (ii.explicitReturnCheck() && end < n
-                            && insts.get(end) instanceof LoweredInst.BranchIfCalleeReturned) {
-                        end++;
-                    }
-                }
-                groups.add(new int[]{w.startIdx(), end});
-                i = end;
-                continue;
-            }
             int start = i;
             LoweredInst inst = insts.get(i++);
             if (inst instanceof LoweredInst.IntrinsicInst ii

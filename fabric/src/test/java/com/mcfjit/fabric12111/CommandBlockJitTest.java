@@ -518,7 +518,6 @@ class CommandBlockJitTest {
 
             if (jitEnabled) {
                 this.mgr = ServerJitManager.getOrCreate(this.server);
-                this.mgr.commandBlockExecutor().setLevel1Threshold(4);
             }
         }
 
@@ -744,10 +743,8 @@ class CommandBlockJitTest {
         // Verify zero re-parses when switching from tracked -> silent blocks running the exact same commands!
         assertEquals(commands.size(), jit.dispatcher.parses.get(),
                 "Silent blocks with identical commands must reuse deduplicated cache with ZERO extra parses");
-        assertTrue(exec.compiledSilentCount() >= 4,
-                "Hot silent command blocks must promote to Level 1B MCF-JIT bytecode, got " + exec.compiledSilentCount());
-        assertTrue(exec.level1JitHits() >= 20,
-                "Steady-state silent command blocks must execute via Level 1B JIT, got " + exec.level1JitHits());
+        assertTrue(exec.level2Hits() >= commands.size() * 16L,
+                "All tracked & silent non-function commands must execute via zero-reparse Level 2 cached ContextChain, got " + exec.level2Hits());
     }
 
     // =========================================================================
@@ -815,8 +812,8 @@ class CommandBlockJitTest {
 
         assertEquals(forkCmds.size(), jit.dispatcher.parses.get(),
                 "Multi-fork commands must parse only once across 10 ticks");
-        assertTrue(exec.level1JitHits() >= 10,
-                "Hot silent multi-fork command blocks must execute via Level 1B JIT, got " + exec.level1JitHits());
+        assertTrue(exec.level2Hits() >= forkCmds.size() * 10L,
+                "Multi-fork command blocks must execute via zero-reparse Level 2 cached ContextChain, got " + exec.level2Hits());
     }
 
     // =========================================================================
@@ -989,23 +986,6 @@ class CommandBlockJitTest {
         assertTrue(block.tick());
         assertEquals(211, jit.score("#inv"));
         assertEquals(1, jit.dispatcher.parses.get(), "Execution after /reload must re-parse cleanly");
-
-        // 4. Scoreboard objective assumption change invalidates compiled silent Level 1B entry
-        for (int t = 0; t < 6; t++) {
-            jit.advanceTick();
-            assertTrue(block.tick());
-        }
-        assertTrue(exec.compiledSilentCount() >= 1, "Block must be Level-1B compiled before scoreboard deopt");
-        long epochPreDeopt = exec.epoch();
-        jit.mgr.onScoreboardObjectiveAssumptionChanged("s");
-        assertTrue(exec.epoch() > epochPreDeopt,
-                "Objective assumption change on assumed dummy objective MUST bump epoch");
-        assertEquals(0, exec.cacheSize());
-        assertEquals(0, exec.compiledSilentCount());
-        jit.advanceTick();
-        assertTrue(block.tick());
-        assertEquals(911, jit.score("#inv"));
-        assertEquals(2, jit.dispatcher.parses.get());
     }
 
     // =========================================================================

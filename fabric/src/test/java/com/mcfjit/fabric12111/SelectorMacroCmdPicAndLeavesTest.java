@@ -100,8 +100,8 @@ import static org.junit.jupiter.api.Assertions.*;
  *   <li>{@link CommandDispatchRuntimeOps} {@code MacroCmdPic} zero-{@code ExecutionContext} direct dispatch
  *       for {@code function <id> [with storage ...]} and {@code execute (if|unless) data storage ... run function ...},
  *       plus bounded 256-entry LRU eviction.</li>
- *   <li>Zero-exception silent {@code DirectNativeLeaf} fast paths for {@code attribute}, {@code clear},
- *       and {@code effect give} with non-silent Vanilla fallback parity.</li>
+ *   <li>Universal direct-leaf ({@code LinkedVanillaAction} + {@code MutableCssView}) parity for
+ *       {@code attribute}, {@code clear}, and {@code effect give} with non-silent feedback parity.</li>
  *   <li>{@link ScoreRuntimeOps#scoreOpComplex} linked 1-slot {@link Objective} cache and zero-allocation
  *       single-holder ({@code @s OP @s}, {@code @s OP <named>}, {@code @s[...]}) fast paths.</li>
  * </ol>
@@ -848,11 +848,11 @@ class SelectorMacroCmdPicAndLeavesTest {
     }
 
     // =========================================================================
-    // 3. DirectNativeLeaf Fast Paths (attribute, clear, effect give)
+    // 3. Universal Direct-Leaf Fast Paths (attribute, clear, effect give)
     // =========================================================================
 
     @Test
-    void testDirectNativeLeafAttributeClearAndEffectParity() {
+    void testUniversalDirectLeafAttributeClearAndEffectParity() {
         StubServer srv = newStubServer();
         IndexedTestScoreboard sb = new IndexedTestScoreboard(srv);
         srv.stubScoreboard = sb;
@@ -930,9 +930,9 @@ class SelectorMacroCmdPicAndLeavesTest {
         var attrGet = linkVanilla(disp, silentAdmin, "attribute @s " + maxHealthAttr + " get 10");
         var attrBaseSet = linkVanilla(disp, silentAdmin, "attribute @s " + maxHealthAttr + " base set 30.0");
         var attrBaseGet = linkVanilla(disp, silentAdmin, "attribute @s " + maxHealthAttr + " base get 10");
-        assertNotNull(attrGet.directNativeLeaf);
-        assertNotNull(attrBaseSet.directNativeLeaf);
-        assertNotNull(attrBaseGet.directNativeLeaf);
+        assertNotNull(attrGet.directLeafCmd);
+        assertNotNull(attrBaseSet.directLeafCmd);
+        assertNotNull(attrBaseGet.directLeafCmd);
 
         st.matExecutor = living;
         CommandDispatchRuntimeOps.invokeVanillaAction(st, lvl, attrBaseSet, false);
@@ -959,7 +959,7 @@ class SelectorMacroCmdPicAndLeavesTest {
         failures.clear();
         CommandDispatchRuntimeOps.invokeVanillaAction(st, lvl, attrGet, false);
         assertFalse(st.lastSuccess);
-        assertFalse(failures.isEmpty(), "Non-silent DirectNativeLeaf fallback must emit Vanilla failure message");
+        assertFalse(failures.isEmpty(), "Non-silent universal leaf must emit Vanilla failure message");
         st.baseSource = silentAdmin;
         st.invalidateCssCache();
 
@@ -971,9 +971,9 @@ class SelectorMacroCmdPicAndLeavesTest {
                 "attribute @s " + maxHealthAttr + " modifier value get test:bonus 10");
         var modRem = linkVanilla(disp, silentAdmin,
                 "attribute @s " + maxHealthAttr + " modifier remove test:bonus");
-        assertNotNull(modAdd.directNativeLeaf);
-        assertNotNull(modValGet.directNativeLeaf);
-        assertNotNull(modRem.directNativeLeaf);
+        assertNotNull(modAdd.directLeafCmd);
+        assertNotNull(modValGet.directLeafCmd);
+        assertNotNull(modRem.directLeafCmd);
 
         st.matExecutor = living;
         // Absent modifier value get -> silent false/0
@@ -1008,8 +1008,8 @@ class SelectorMacroCmdPicAndLeavesTest {
         // 3c. effect give (seconds, infinite, hideParticles polarity, rejection)
         var effSec = linkVanilla(disp, silentAdmin, "effect give @s minecraft:speed 10 1 true");
         var effInf = linkVanilla(disp, silentAdmin, "effect give @s minecraft:speed infinite 2 false");
-        assertNotNull(effSec.directNativeLeaf);
-        assertNotNull(effInf.directNativeLeaf);
+        assertNotNull(effSec.directLeafCmd);
+        assertNotNull(effInf.directLeafCmd);
 
         st.matExecutor = living;
         CommandDispatchRuntimeOps.invokeVanillaAction(st, lvl, effSec, false);
@@ -1036,9 +1036,9 @@ class SelectorMacroCmdPicAndLeavesTest {
         var clearCount = linkVanilla(disp, silentAdmin, "clear @s minecraft:stone 0");
         var clearTwo = linkVanilla(disp, silentAdmin, "clear @s minecraft:stone 2");
         var clearAll = linkVanilla(disp, silentAdmin, "clear");
-        assertNotNull(clearCount.directNativeLeaf);
-        assertNotNull(clearTwo.directNativeLeaf);
-        assertNotNull(clearAll.directNativeLeaf);
+        assertNotNull(clearCount.directLeafCmd);
+        assertNotNull(clearTwo.directLeafCmd);
+        assertNotNull(clearAll.directLeafCmd);
 
         st.matExecutor = player;
         CommandDispatchRuntimeOps.invokeVanillaAction(st, lvl, clearCount, false);

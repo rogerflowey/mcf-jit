@@ -9,7 +9,7 @@ import java.util.List;
 /**
  * Structured control-flow termination and dead-tail pruning helpers for Layer-1 {@link Region}s.
  * <p>
- * Shared by {@code IrVerifier}, {@code FunctionInlinePass}, {@code Mem2RegAndDsePass}, and
+ * Shared by {@code IrVerifier} and Layer-2 CFG analyses.
  * {@code LegacyIrSplitter} without introducing {@code verify -> pass} or {@code codegen -> pass}
  * package coupling.
  */

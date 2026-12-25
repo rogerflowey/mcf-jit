@@ -478,4 +478,66 @@ class Layer2CfgInliningTest {
         assertEquals(-1, begins.get(0).hoistedQuotaPerIter(), "Outer nested ForEachEntity must NOT batch remainingForks");
         assertEquals(0, begins.get(1).hoistedQuotaPerIter(), "Inner leaf ForEachEntity may still batch remainingForks");
     }
+
+    @Test
+    void tailRecLoopCallingPureScoreboardHelperFoldsQuotaAndInlinesWithoutTrampolineBlocks() {
+        IrPack raw = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("l2loop:helper", """
+                        scoreboard players add #a s 1
+                        scoreboard players add #b s 2
+                        scoreboard players operation #acc s += #a s
+                        scoreboard players operation #acc s += #b s
+                        scoreboard players add #c s 3
+                        scoreboard players operation #acc s += #c s
+                        scoreboard players remove #c s 1
+                        scoreboard players operation #acc s += #c s
+                        """)
+                .function("l2loop:loop", """
+                        function l2loop:helper
+                        scoreboard players remove #i s 1
+                        execute if score #i s matches 1.. run function l2loop:loop
+                        """)
+                .build();
+
+        IrPack opt = com.mcfjit.ir.pass.IrPassPipeline.structuralOnly().run(raw);
+        IrFunction loopFn = opt.function(ResourceId.parse("l2loop:loop"));
+        assertNotNull(loopFn);
+
+        SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true, false, false, true);
+        LoweredFunction lf = lowerer.lower(loopFn, opt);
+        IrVerifier.assertValid(lf);
+
+        List<LoweredInst> insts = allInsts(lf);
+        assertTrue(insts.stream().noneMatch(i -> i instanceof LoweredInst.CallInst),
+                "Tail-rec loop must inline pure 8-op scoreboard helper via Layer-2 CFG inlining");
+        long quotaCount = insts.stream().filter(i -> i instanceof LoweredInst.QuotaCheck).count();
+        assertEquals(1L, quotaCount,
+                "Inlined helper inside loop header must fold into the single loop-header QuotaCheck, got: " + quotaCount);
+        LoweredInst.QuotaCheck headerQc = insts.stream()
+                .filter(i -> i instanceof LoweredInst.QuotaCheck)
+                .map(i -> (LoweredInst.QuotaCheck) i).findFirst().orElseThrow();
+        assertTrue(headerQc.weight() >= 10,
+                "Folded loop-header QuotaCheck weight must include helper ops, got: " + headerQc.weight());
+
+        // PromotedSlotAnalyzer must promote all 5 shared scoreboard slots (#i, #a, #b, #c, #acc)
+        assertTrue(lf.promotedSlots().stream().anyMatch(p -> p.holderName().equals("#acc")),
+                "#acc from inlined loop helper must be promoted");
+        assertTrue(lf.promotedSlots().stream().anyMatch(p -> p.holderName().equals("#i")),
+                "#i loop counter must be promoted");
+
+        // The loop header block itself must contain the single folded QuotaCheck, all inlined helper writes,
+        // the loop counter decrement, and the CondBranch directly in ONE straight-line basic block!
+        BasicBlock headerBlock = lf.blocks().stream()
+                .filter(b -> b.instructions().stream().anyMatch(i -> i instanceof LoweredInst.QuotaCheck))
+                .findFirst().orElseThrow();
+        long headerScoreWrites = headerBlock.instructions().stream()
+                .filter(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target() instanceof StateLoc.Score)
+                .count();
+        assertTrue(headerScoreWrites >= 8,
+                "All inlined helper writes + counter update must stay directly inside loop header block, got: " + headerScoreWrites);
+        assertInstanceOf(LoweredInst.CondBranch.class,
+                headerBlock.instructions().get(headerBlock.instructions().size() - 1),
+                "Loop header must flow directly into CondBranch without intermediate inlining trampoline blocks");
+    }
 }

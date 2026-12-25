@@ -276,8 +276,6 @@ class CompilerDifferentialFuzzTest {
             st.reset(cfg.maxCommandChainLength(), cfg.maxCommandForkCount(), false);
             jitNormal.execute(entryId, st, wJitNormal, eJitNormal, 0.5, 64.0, 0.5, 15.0f, -10.0f);
 
-            assertEquals(0, st.spillDepth, "Normal JIT leaked spillDepth!");
-            assertNull(wJitNormal.getActiveSpillState(), "Normal JIT leaked activeSpillState!");
             wRaw.assertEquivalentTo(wJitNormal);
             assertEquals(resRaw.hasReturned(), st.hasReturned, "Normal JIT hasReturned mismatch");
             if (resRaw.hasReturned()) {
@@ -298,8 +296,6 @@ class CompilerDifferentialFuzzTest {
             st.reset(cfg.maxCommandChainLength(), cfg.maxCommandForkCount(), false);
             jitStress.execute(entryId, st, wJitStress, eJitStress, 0.5, 64.0, 0.5, 15.0f, -10.0f);
 
-            assertEquals(0, st.spillDepth, "Stress-outlined JIT leaked spillDepth!");
-            assertNull(wJitStress.getActiveSpillState(), "Stress-outlined JIT leaked activeSpillState!");
             wRaw.assertEquivalentTo(wJitStress);
             assertEquals(resRaw.hasReturned(), st.hasReturned, "Stress-outlined JIT hasReturned mismatch");
             if (resRaw.hasReturned()) {

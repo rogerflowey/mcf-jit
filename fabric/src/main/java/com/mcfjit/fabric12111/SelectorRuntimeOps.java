@@ -36,10 +36,6 @@ import net.minecraft.tags.TagKey;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.*;
 import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
-import net.minecraft.world.entity.decoration.GlowItemFrame;
-import net.minecraft.world.entity.decoration.ItemFrame;
-import net.minecraft.world.entity.item.FallingBlockEntity;
-import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.entity.EntitySection;
 import net.minecraft.world.level.entity.EntityTypeTest;
@@ -51,9 +47,6 @@ import net.minecraft.world.scores.ReadOnlyScoreInfo;
 import net.minecraft.world.scores.Score;
 import org.jetbrains.annotations.Nullable;
 
-import java.io.Serializable;
-import java.lang.invoke.SerializedLambda;
-import java.lang.reflect.Method;
 import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Predicate;
@@ -90,140 +83,6 @@ public final class SelectorRuntimeOps {
 
     /** Maximum {@code limit=K} eligible for streaming bounded Top-K selection on {@code sort=nearest/furthest}. */
     static final int TOP_K_MAX_LIMIT = 64;
-
-    // ---- Mod-safe megamorphic-free Entity.isAlive() fast path ----
-    static final byte ALIVE_KIND_ENTITY = 0; // !e.isRemoved()
-    static final byte ALIVE_KIND_LIVING = 1; // !e.isRemoved() && ((LivingEntity) e).getHealth() > 0.0F
-    static final byte ALIVE_KIND_CUSTOM = 2; // custom override -> e.isAlive()
-
-    @FunctionalInterface
-    private interface EntityBoolRef extends Serializable {
-        boolean test(Entity e);
-    }
-
-    @FunctionalInterface
-    private interface LivingFloatRef extends Serializable {
-        float get(LivingEntity e);
-    }
-
-    static final @Nullable String IS_ALIVE_METHOD_NAME =
-            resolveMethodRefName((EntityBoolRef) Entity::isAlive, Entity.class, boolean.class);
-    static final @Nullable String GET_HEALTH_METHOD_NAME =
-            resolveMethodRefName((LivingFloatRef) LivingEntity::getHealth, LivingEntity.class, float.class);
-
-    @Nullable
-    private static String resolveMethodRefName(Serializable ref, Class<?> expectedOwner, Class<?> expectedReturn) {
-        try {
-            Method writeReplace = ref.getClass().getDeclaredMethod("writeReplace");
-            writeReplace.setAccessible(true);
-            Object ser = writeReplace.invoke(ref);
-            if (ser instanceof SerializedLambda sl) {
-                String name = sl.getImplMethodName();
-                if (name != null && !name.isEmpty() && name.indexOf('$') < 0) {
-                    Method m = expectedOwner.getDeclaredMethod(name);
-                    if (m.getParameterCount() == 0 && m.getReturnType() == expectedReturn) {
-                        return name;
-                    }
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return null;
-    }
-
-    private static final ClassValue<Byte> ALIVE_KIND = new ClassValue<>() {
-        @Override
-        protected Byte computeValue(Class<?> type) {
-            if (IS_ALIVE_METHOD_NAME == null || !Entity.class.isAssignableFrom(type)) {
-                return ALIVE_KIND_CUSTOM;
-            }
-            try {
-                Class<?> isAliveDecl = type.getMethod(IS_ALIVE_METHOD_NAME).getDeclaringClass();
-                if (isAliveDecl == Entity.class) {
-                    return ALIVE_KIND_ENTITY;
-                }
-                if (isAliveDecl == LivingEntity.class
-                        && LivingEntity.class.isAssignableFrom(type)
-                        && GET_HEALTH_METHOD_NAME != null) {
-                    Class<?> getHealthDecl = type.getMethod(GET_HEALTH_METHOD_NAME).getDeclaringClass();
-                    if (getHealthDecl == LivingEntity.class) {
-                        return ALIVE_KIND_LIVING;
-                    }
-                }
-                return ALIVE_KIND_CUSTOM;
-            } catch (NoSuchMethodException e) {
-                return ALIVE_KIND_CUSTOM;
-            }
-        }
-    };
-
-    static byte classifyAliveKind(Class<?> type) {
-        return ALIVE_KIND.get(type);
-    }
-
-    /**
-     * Zero-allocation, mod-safe replacement for megamorphic {@link Entity#isAlive()}:
-     * eliminates C2 vtable stub misses across 30+ {@link Entity} subclasses by routing
-     * standard non-living entities to final {@link Entity#isRemoved()}, standard {@link LivingEntity}
-     * subclasses to monomorphic {@link LivingEntity#getHealth()}, and custom modded overrides to
-     * {@link Entity#isAlive()}.
-     */
-    static boolean fastIsAlive(Entity e) {
-        byte kind = ALIVE_KIND.get(e.getClass());
-        if (kind == ALIVE_KIND_ENTITY) {
-            return !e.isRemoved();
-        }
-        if (kind == ALIVE_KIND_LIVING) {
-            return !e.isRemoved() && ((LivingEntity) e).getHealth() > 0.0F;
-        }
-        return e.isAlive();
-    }
-
-    /**
-     * Ultra-fast overload when the selector statically constrains {@code positiveType} to a known
-     * non-living Vanilla {@link Entity} class (e.g. {@code Marker}, {@code ItemDisplay}, {@code ItemEntity}):
-     * checks exact class identity + final {@link Entity#isRemoved()} with zero {@code ClassValue} lookup.
-     */
-    static boolean fastIsAlive(Entity e, @Nullable Class<?> knownNonLivingClass) {
-        if (knownNonLivingClass != null && e.getClass() == knownNonLivingClass) {
-            return !e.isRemoved();
-        }
-        return fastIsAlive(e);
-    }
-
-    private static final class NonLivingTypeClasses {
-        static final IdentityHashMap<EntityType<?>, Class<?>> MAP = build();
-
-        private static IdentityHashMap<EntityType<?>, Class<?>> build() {
-            IdentityHashMap<EntityType<?>, Class<?>> m = new IdentityHashMap<>(16);
-            putIfStandard(m, EntityType.MARKER, Marker.class);
-            putIfStandard(m, EntityType.ITEM_DISPLAY, Display.ItemDisplay.class);
-            putIfStandard(m, EntityType.BLOCK_DISPLAY, Display.BlockDisplay.class);
-            putIfStandard(m, EntityType.TEXT_DISPLAY, Display.TextDisplay.class);
-            putIfStandard(m, EntityType.INTERACTION, Interaction.class);
-            putIfStandard(m, EntityType.ITEM, ItemEntity.class);
-            putIfStandard(m, EntityType.EXPERIENCE_ORB, ExperienceOrb.class);
-            putIfStandard(m, EntityType.AREA_EFFECT_CLOUD, AreaEffectCloud.class);
-            putIfStandard(m, EntityType.FALLING_BLOCK, FallingBlockEntity.class);
-            putIfStandard(m, EntityType.ITEM_FRAME, ItemFrame.class);
-            putIfStandard(m, EntityType.GLOW_ITEM_FRAME, GlowItemFrame.class);
-            return m;
-        }
-
-        private static void putIfStandard(
-                IdentityHashMap<EntityType<?>, Class<?>> m, EntityType<?> et, Class<?> cls
-        ) {
-            if (et != null && ALIVE_KIND.get(cls) == ALIVE_KIND_ENTITY) {
-                m.put(et, cls);
-            }
-        }
-    }
-
-    @Nullable
-    static Class<?> resolveKnownNonLivingClass(@Nullable EntityType<?> positiveType) {
-        if (positiveType == null) return null;
-        return NonLivingTypeClasses.MAP.get(positiveType);
-    }
 
     private static final EntityTypeTest<Entity, Entity> ANY_ENTITY_TYPE = new EntityTypeTest<>() {
         @Override
@@ -422,8 +281,6 @@ public final class SelectorRuntimeOps {
         final boolean canMatchDragonPart;
         final boolean hasHolderReverseFilter;
         final boolean simpleSpatialTagOnly;
-        @Nullable
-        final Class<?> knownNonLivingClass;
         final Predicate<EntityType<?>> typeExcludedPredicate = this::isTypeExcluded;
         private volatile EntityType<?>[] primaryTypeTagMembers;
         private record ResolvedObjCache(ServerScoreboard scoreboard, long objGen, Objective[] objectives) {}
@@ -812,7 +669,6 @@ public final class SelectorRuntimeOps {
                     && !hasPositiveName && this.excludedNamesArr.length == 0
                     && this.nbtFiltersArr.length == 0
                     && this.predicateFiltersArr.length == 0;
-            this.knownNonLivingClass = resolveKnownNonLivingClass(positiveType);
         }
 
         EntityType<?>[] resolvePrimaryTypeTagMembers() {
@@ -861,14 +717,6 @@ public final class SelectorRuntimeOps {
         CompiledSelector cached = caches.selectors.get(plan);
         if (cached != null) return cached;
         return caches.selectors.computeIfAbsent(plan, p -> buildCompiledSelector(caches, p));
-    }
-
-    /**
-     * Compiles a {@link SelectorPlan} for a link-time bound {@code DirectNativeLeaf} without inserting
-     * into {@link ServerRuntimeCaches#HEADLESS_FALLBACK}.
-     */
-    static CompiledSelector buildCompiledSelectorForLeaf(SelectorPlan plan) {
-        return buildCompiledSelector(ServerRuntimeCaches.HEADLESS_FALLBACK, plan);
     }
 
     /**
@@ -1457,7 +1305,6 @@ public final class SelectorRuntimeOps {
         int n = objs.length;
         if (n == 0) return NO_OBJECTIVES;
         if (sb == null) return null;
-        ScoreRuntimeOps.drainIfActive(sb);
         if (sb instanceof CachedServerScoreboard csb) {
             long objGen = csb.mcfjit$getObjectiveGeneration();
             CompiledSelector.ResolvedObjCache cached = cs.cachedResolvedObjs;
@@ -1535,7 +1382,6 @@ public final class SelectorRuntimeOps {
         int customNameSize = idx != null ? idx.customScoreboardNameEntities().size() : -1;
 
         if (hoistedObjs != null && hoistedObjs.length > 0 && sb instanceof TrackableScoreboard tsb) {
-            ScoreRuntimeOps.drainIfActive(sb);
             for (int i = 0; i < hoistedObjs.length; i++) {
                 HolderBucketIndex ohi = tsb.mcfjit$getObjectiveHolderIndex(hoistedObjs[i]);
                 if (ohi == null) continue;
@@ -1672,7 +1518,7 @@ public final class SelectorRuntimeOps {
                                 || (idx != null && ServerLevelEntityIndex.overridesNonPlayerScoreboardName(e.getClass())))) {
                     continue;
                 }
-                if ((!reqAlive || fastIsAlive(e, cs.knownNonLivingClass)) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                     if (!needTrackingOrder) {
                         out.add(e);
                         if (out.size() >= collectCap) return true;
@@ -1695,7 +1541,7 @@ public final class SelectorRuntimeOps {
                 ServerPlayer p = players.get(i);
                 String pName = p.getScoreboardName();
                 if (!bucket.containsNonUuid(pName) && !bucket.containsEntityUuid(p.getUUID())) continue;
-                if ((!reqAlive || fastIsAlive(p)) && matchesFast(searchLevel, p, x, y, z, cs, sb, hoistedObjs)) {
+                if ((!reqAlive || p.isAlive()) && matchesFast(searchLevel, p, x, y, z, cs, sb, hoistedObjs)) {
                     if (!needTrackingOrder) {
                         out.add(p);
                         if (out.size() >= collectCap) return true;
@@ -1714,7 +1560,7 @@ public final class SelectorRuntimeOps {
                 Collection<Entity> customNames = idx.customScoreboardNameEntities();
                 if (!customNames.isEmpty()) {
                     for (Entity e : customNames) {
-                        if ((!reqAlive || fastIsAlive(e, cs.knownNonLivingClass)) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                        if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                             if (!needTrackingOrder) {
                                 out.add(e);
                                 if (out.size() >= collectCap) return true;
@@ -1743,7 +1589,7 @@ public final class SelectorRuntimeOps {
                                     || ServerLevelEntityIndex.overridesNonPlayerScoreboardName(e.getClass()))) {
                         continue;
                     }
-                    if ((!reqAlive || fastIsAlive(e, cs.knownNonLivingClass)) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                    if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                         if (!needTrackingOrder) {
                             out.add(e);
                             if (out.size() >= collectCap) return true;
@@ -1815,7 +1661,7 @@ public final class SelectorRuntimeOps {
                                 || (idx != null && ServerLevelEntityIndex.overridesNonPlayerScoreboardName(e.getClass())))) {
                     continue;
                 }
-                if ((!reqAlive || fastIsAlive(e, cs.knownNonLivingClass)) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                     if (++found >= remainingCap) return found;
                 }
             }
@@ -1826,7 +1672,7 @@ public final class SelectorRuntimeOps {
                 ServerPlayer p = players.get(i);
                 String pName = p.getScoreboardName();
                 if (!bucket.containsNonUuid(pName) && !bucket.containsEntityUuid(p.getUUID())) continue;
-                if ((!reqAlive || fastIsAlive(p)) && matchesFast(searchLevel, p, x, y, z, cs, sb, hoistedObjs)) {
+                if ((!reqAlive || p.isAlive()) && matchesFast(searchLevel, p, x, y, z, cs, sb, hoistedObjs)) {
                     if (++found >= remainingCap) return found;
                 }
             }
@@ -1834,7 +1680,7 @@ public final class SelectorRuntimeOps {
                 Collection<Entity> customNames = idx.customScoreboardNameEntities();
                 if (!customNames.isEmpty()) {
                     for (Entity e : customNames) {
-                        if ((!reqAlive || fastIsAlive(e, cs.knownNonLivingClass)) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                        if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                             if (++found >= remainingCap) return found;
                         }
                     }
@@ -1851,7 +1697,7 @@ public final class SelectorRuntimeOps {
                                     || ServerLevelEntityIndex.overridesNonPlayerScoreboardName(e.getClass()))) {
                         continue;
                     }
-                    if ((!reqAlive || fastIsAlive(e, cs.knownNonLivingClass)) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                    if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                         if (++found >= remainingCap) return found;
                     }
                 }
@@ -1904,7 +1750,7 @@ public final class SelectorRuntimeOps {
                                 || (idx != null && ServerLevelEntityIndex.overridesNonPlayerScoreboardName(e.getClass())))) {
                     continue;
                 }
-                if ((!reqAlive || fastIsAlive(e, cs.knownNonLivingClass)) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                     if (needMinTrackingOrder) {
                         long seq = idx.trackingOrder(e);
                         if (minOrderBest == null || seq < minOrderSeq) {
@@ -1923,7 +1769,7 @@ public final class SelectorRuntimeOps {
                 ServerPlayer p = players.get(i);
                 String pName = p.getScoreboardName();
                 if (!bucket.containsNonUuid(pName) && !bucket.containsEntityUuid(p.getUUID())) continue;
-                if ((!reqAlive || fastIsAlive(p)) && matchesFast(searchLevel, p, x, y, z, cs, sb, hoistedObjs)) {
+                if ((!reqAlive || p.isAlive()) && matchesFast(searchLevel, p, x, y, z, cs, sb, hoistedObjs)) {
                     if (needMinTrackingOrder) {
                         long seq = idx.trackingOrder(p);
                         if (minOrderBest == null || seq < minOrderSeq) {
@@ -1939,7 +1785,7 @@ public final class SelectorRuntimeOps {
                 Collection<Entity> customNames = idx.customScoreboardNameEntities();
                 if (!customNames.isEmpty()) {
                     for (Entity e : customNames) {
-                        if ((!reqAlive || fastIsAlive(e, cs.knownNonLivingClass)) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                        if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                             if (needMinTrackingOrder) {
                                 long seq = idx.trackingOrder(e);
                                 if (minOrderBest == null || seq < minOrderSeq) {
@@ -1964,7 +1810,7 @@ public final class SelectorRuntimeOps {
                                     || ServerLevelEntityIndex.overridesNonPlayerScoreboardName(e.getClass()))) {
                         continue;
                     }
-                    if ((!reqAlive || fastIsAlive(e, cs.knownNonLivingClass)) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                    if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                         if (needMinTrackingOrder) {
                             long seq = idx.trackingOrder(e);
                             if (minOrderBest == null || seq < minOrderSeq) {
@@ -2380,13 +2226,13 @@ public final class SelectorRuntimeOps {
                 if (topK.nearest ? (d >= topK.cutoffDistSq) : (d <= topK.cutoffDistSq)) {
                     return false;
                 }
-                if (fastIsAlive(e, cs.knownNonLivingClass)
+                if (e.isAlive()
                         && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                     topK.offerWithDist(e, d);
                 }
                 return false;
             }
-            if (fastIsAlive(e, cs.knownNonLivingClass)
+            if (e.isAlive()
                     && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                 topK.offer(e);
             }
@@ -2441,7 +2287,7 @@ public final class SelectorRuntimeOps {
         @Override
         public boolean test(Entity e) {
             predInvoked = true;
-            return fastIsAlive(e, cs.knownNonLivingClass)
+            return e.isAlive()
                     && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags);
         }
     }
@@ -2487,7 +2333,7 @@ public final class SelectorRuntimeOps {
         @Override
         public boolean test(Entity e) {
             predInvoked = true;
-            if (fastIsAlive(e, cs.knownNonLivingClass)
+            if (e.isAlive()
                     && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                 if (++count >= cap) {
                     return true;
@@ -2641,7 +2487,7 @@ public final class SelectorRuntimeOps {
         @Override
         public boolean test(Entity e) {
             predInvoked = true;
-            if (fastIsAlive(e, cs.knownNonLivingClass)
+            if (e.isAlive()
                     && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, spatialSkipFlags)) {
                 return offer(e);
             }
@@ -2697,7 +2543,6 @@ public final class SelectorRuntimeOps {
             LazyEntityList out,
             int collectCap
     ) {
-        final Class<?> nonLivingCls = cs.knownNonLivingClass;
         final EntityType<?> posType = cs.positiveType;
         final boolean checkType = posType != null && (skipFlags & SKIP_POSITIVE_TYPE) == 0;
         final boolean hasMinDist = cs.hasMinDist;
@@ -2715,11 +2560,7 @@ public final class SelectorRuntimeOps {
 
         for (int i = 0, len = arr.length; i < len; i++) {
             Entity e = arr[i];
-            if (nonLivingCls != null && e.getClass() == nonLivingCls) {
-                if (e.isRemoved()) continue;
-            } else if (!fastIsAlive(e)) {
-                continue;
-            }
+            if (!e.isAlive()) continue;
             if (checkType && e.getType() != posType) continue;
             if (checkDist) {
                 double dx = e.getX() - ox;
@@ -2759,7 +2600,6 @@ public final class SelectorRuntimeOps {
             int skipFlags,
             TopKCollector topK
     ) {
-        final Class<?> nonLivingCls = cs.knownNonLivingClass;
         final EntityType<?> posType = cs.positiveType;
         final boolean checkType = posType != null && (skipFlags & SKIP_POSITIVE_TYPE) == 0;
         final boolean hasMinDist = cs.hasMinDist;
@@ -2781,11 +2621,7 @@ public final class SelectorRuntimeOps {
 
         for (int i = 0, len = arr.length; i < len; i++) {
             Entity e = arr[i];
-            if (nonLivingCls != null && e.getClass() == nonLivingCls) {
-                if (e.isRemoved()) continue;
-            } else if (!fastIsAlive(e)) {
-                continue;
-            }
+            if (!e.isAlive()) continue;
             if (checkType && e.getType() != posType) continue;
             double dx = e.getX() - ox;
             double dy = e.getY() - oy;
@@ -2837,7 +2673,6 @@ public final class SelectorRuntimeOps {
             int skipFlags,
             int remainingCap
     ) {
-        final Class<?> nonLivingCls = cs.knownNonLivingClass;
         final EntityType<?> posType = cs.positiveType;
         final boolean checkType = posType != null && (skipFlags & SKIP_POSITIVE_TYPE) == 0;
         final boolean hasMinDist = cs.hasMinDist;
@@ -2856,11 +2691,7 @@ public final class SelectorRuntimeOps {
         int found = 0;
         for (int i = 0, len = arr.length; i < len; i++) {
             Entity e = arr[i];
-            if (nonLivingCls != null && e.getClass() == nonLivingCls) {
-                if (e.isRemoved()) continue;
-            } else if (!fastIsAlive(e)) {
-                continue;
-            }
+            if (!e.isAlive()) continue;
             if (checkType && e.getType() != posType) continue;
             if (checkDist) {
                 double dx = e.getX() - ox;
@@ -2900,7 +2731,6 @@ public final class SelectorRuntimeOps {
             int skipFlags,
             @Nullable EntityIndexAccess tieBreakIdx
     ) {
-        final Class<?> nonLivingCls = cs.knownNonLivingClass;
         final EntityType<?> posType = cs.positiveType;
         final boolean checkType = posType != null && (skipFlags & SKIP_POSITIVE_TYPE) == 0;
         final boolean hasMinDist = cs.hasMinDist;
@@ -2920,11 +2750,7 @@ public final class SelectorRuntimeOps {
             case ARBITRARY -> {
                 for (int i = 0, len = arr.length; i < len; i++) {
                     Entity e = arr[i];
-                    if (nonLivingCls != null && e.getClass() == nonLivingCls) {
-                        if (e.isRemoved()) continue;
-                    } else if (!fastIsAlive(e)) {
-                        continue;
-                    }
+                    if (!e.isAlive()) continue;
                     if (checkType && e.getType() != posType) continue;
                     if (checkDist) {
                         double dx = e.getX() - ox;
@@ -2955,11 +2781,7 @@ public final class SelectorRuntimeOps {
                 long bestSeq = -1L;
                 for (int i = 0, len = arr.length; i < len; i++) {
                     Entity e = arr[i];
-                    if (nonLivingCls != null && e.getClass() == nonLivingCls) {
-                        if (e.isRemoved()) continue;
-                    } else if (!fastIsAlive(e)) {
-                        continue;
-                    }
+                    if (!e.isAlive()) continue;
                     if (checkType && e.getType() != posType) continue;
                     double dx = e.getX() - ox;
                     double dy = e.getY() - oy;
@@ -3004,11 +2826,7 @@ public final class SelectorRuntimeOps {
                 long bestSeq = -1L;
                 for (int i = 0, len = arr.length; i < len; i++) {
                     Entity e = arr[i];
-                    if (nonLivingCls != null && e.getClass() == nonLivingCls) {
-                        if (e.isRemoved()) continue;
-                    } else if (!fastIsAlive(e)) {
-                        continue;
-                    }
+                    if (!e.isAlive()) continue;
                     if (checkType && e.getType() != posType) continue;
                     double dx = e.getX() - ox;
                     double dy = e.getY() - oy;
@@ -3049,11 +2867,7 @@ public final class SelectorRuntimeOps {
                 ThreadLocalRandom rnd = ThreadLocalRandom.current();
                 for (int i = 0, len = arr.length; i < len; i++) {
                     Entity e = arr[i];
-                    if (nonLivingCls != null && e.getClass() == nonLivingCls) {
-                        if (e.isRemoved()) continue;
-                    } else if (!fastIsAlive(e)) {
-                        continue;
-                    }
+                    if (!e.isAlive()) continue;
                     if (checkType && e.getType() != posType) continue;
                     if (checkDist) {
                         double dx = e.getX() - ox;
@@ -3124,7 +2938,6 @@ public final class SelectorRuntimeOps {
         final CompiledSelector.TagMaskCache tm = hoistedTm != null ? hoistedTm
                 : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
         final EntityType<?> posType = cs.positiveType;
-        final Class<?> nonLivingCls = cs.knownNonLivingClass;
         final int skipFlags = (posType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE)
                 | (cs.hasDeltaBox ? SKIP_DELTA_BOX : SKIP_NONE);
         final int partSkipFlags = posType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE;
@@ -3170,8 +2983,7 @@ public final class SelectorRuntimeOps {
                             if (posType == null || e.getType() == posType) {
                                 boolean matched;
                                 if (useSimple) {
-                                    matched = (nonLivingCls != null && e.getClass() == nonLivingCls)
-                                            ? !e.isRemoved() : fastIsAlive(e);
+                                    matched = e.isAlive();
                                     if (matched && (hasMinDist || hasMaxDist)) {
                                         double dx = e.getX() - ox;
                                         double dy = e.getY() - oy;
@@ -3190,7 +3002,7 @@ public final class SelectorRuntimeOps {
                                         }
                                     }
                                 } else {
-                                    matched = fastIsAlive(e, nonLivingCls)
+                                    matched = e.isAlive()
                                             && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, tm, skipFlags);
                                 }
                                 if (matched) {
@@ -3203,7 +3015,7 @@ public final class SelectorRuntimeOps {
                                 for (int pi = 0; pi < parts.length; pi++) {
                                     Entity part = parts[pi];
                                     if ((posType == null || part.getType() == posType)
-                                            && fastIsAlive(part)
+                                            && part.isAlive()
                                             && matchesFast(searchLevel, part, ox, oy, oz, cs, sb, hoistedObjs, tm, partSkipFlags)) {
                                         out.add(part);
                                         if (out.size() >= collectCap) return true;
@@ -3258,7 +3070,6 @@ public final class SelectorRuntimeOps {
         final CompiledSelector.TagMaskCache tm = hoistedTm != null ? hoistedTm
                 : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
         final EntityType<?> posType = cs.positiveType;
-        final Class<?> nonLivingCls = cs.knownNonLivingClass;
         final int skipFlags = (posType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE)
                 | (cs.hasDeltaBox ? SKIP_DELTA_BOX : SKIP_NONE);
         final int partSkipFlags = posType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE;
@@ -3320,8 +3131,7 @@ public final class SelectorRuntimeOps {
                                 if (!rejectByDist) {
                                     boolean matched;
                                     if (useSimple) {
-                                        matched = (nonLivingCls != null && e.getClass() == nonLivingCls)
-                                                ? !e.isRemoved() : fastIsAlive(e);
+                                        matched = e.isAlive();
                                         if (matched && checkTags) {
                                             Set<String> tags = e.getTags();
                                             if (sIdx != null && tags instanceof ObservingTagSet obs && obs.isFastBitsetReady(sIdx)) {
@@ -3331,7 +3141,7 @@ public final class SelectorRuntimeOps {
                                             }
                                         }
                                     } else {
-                                        matched = fastIsAlive(e, nonLivingCls)
+                                        matched = e.isAlive()
                                                 && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, tm, skipFlags);
                                     }
                                     if (matched) {
@@ -3348,7 +3158,7 @@ public final class SelectorRuntimeOps {
                                 for (int pi = 0; pi < parts.length; pi++) {
                                     Entity part = parts[pi];
                                     if ((posType == null || part.getType() == posType)
-                                            && fastIsAlive(part)
+                                            && part.isAlive()
                                             && matchesFast(searchLevel, part, ox, oy, oz, cs, sb, hoistedObjs, tm, partSkipFlags)) {
                                         anyOffered = true;
                                         if (topK.offer(part)) {
@@ -3406,7 +3216,6 @@ public final class SelectorRuntimeOps {
         final CompiledSelector.TagMaskCache tm = hoistedTm != null ? hoistedTm
                 : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
         final EntityType<?> posType = cs.positiveType;
-        final Class<?> nonLivingCls = cs.knownNonLivingClass;
         final int skipFlags = (posType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE)
                 | (cs.hasDeltaBox ? SKIP_DELTA_BOX : SKIP_NONE);
         final int partSkipFlags = posType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE;
@@ -3443,8 +3252,7 @@ public final class SelectorRuntimeOps {
                         if (posType == null || e.getType() == posType) {
                             boolean matched;
                             if (useSimple) {
-                                matched = (nonLivingCls != null && e.getClass() == nonLivingCls)
-                                        ? !e.isRemoved() : fastIsAlive(e);
+                                matched = e.isAlive();
                                 if (matched && (hasMinDist || hasMaxDist)) {
                                     double dx = e.getX() - ox;
                                     double dy = e.getY() - oy;
@@ -3463,7 +3271,7 @@ public final class SelectorRuntimeOps {
                                     }
                                 }
                             } else {
-                                matched = fastIsAlive(e, nonLivingCls)
+                                matched = e.isAlive()
                                         && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, tm, skipFlags);
                             }
                             if (matched && ++found >= remainingCap) return found;
@@ -3473,7 +3281,7 @@ public final class SelectorRuntimeOps {
                             for (int pi = 0; pi < parts.length; pi++) {
                                 Entity part = parts[pi];
                                 if ((posType == null || part.getType() == posType)
-                                        && fastIsAlive(part)
+                                        && part.isAlive()
                                         && matchesFast(searchLevel, part, ox, oy, oz, cs, sb, hoistedObjs, tm, partSkipFlags)) {
                                     if (++found >= remainingCap) return found;
                                 }
@@ -3524,7 +3332,6 @@ public final class SelectorRuntimeOps {
         final CompiledSelector.TagMaskCache tm = hoistedTm != null ? hoistedTm
                 : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
         final EntityType<?> posType = cs.positiveType;
-        final Class<?> nonLivingCls = cs.knownNonLivingClass;
         final int skipFlags = (posType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE)
                 | (cs.hasDeltaBox ? SKIP_DELTA_BOX : SKIP_NONE);
         final int partSkipFlags = posType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE;
@@ -3570,8 +3377,7 @@ public final class SelectorRuntimeOps {
                             }
                             if (posType == null || e.getType() == posType) {
                                 if (useSimple) {
-                                    boolean alive = (nonLivingCls != null && e.getClass() == nonLivingCls)
-                                            ? !e.isRemoved() : fastIsAlive(e);
+                                    boolean alive = e.isAlive();
                                     if (alive) {
                                         double d = 0.0;
                                         boolean ok = true;
@@ -3601,7 +3407,7 @@ public final class SelectorRuntimeOps {
                                             }
                                         }
                                     }
-                                } else if (fastIsAlive(e, nonLivingCls)
+                                } else if (e.isAlive()
                                         && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, tm, skipFlags)) {
                                     anyOffered = true;
                                     if (stream.offer(e)) return true;
@@ -3612,7 +3418,7 @@ public final class SelectorRuntimeOps {
                                 for (int pi = 0; pi < parts.length; pi++) {
                                     Entity part = parts[pi];
                                     if ((posType == null || part.getType() == posType)
-                                            && fastIsAlive(part)
+                                            && part.isAlive()
                                             && matchesFast(searchLevel, part, ox, oy, oz, cs, sb, hoistedObjs, tm, partSkipFlags)) {
                                         anyOffered = true;
                                         if (stream.offer(part)) return true;
@@ -3804,7 +3610,7 @@ public final class SelectorRuntimeOps {
             boolean reqAlive = cs.requiresAlive;
             for (int i = 0, n = players.size(); i < n; i++) {
                 ServerPlayer p = players.get(i);
-                if ((!reqAlive || fastIsAlive(p)) && matchesFast(level, p, ox, oy, oz, cs, sb, hoistedObjs)) {
+                if ((!reqAlive || p.isAlive()) && matchesFast(level, p, ox, oy, oz, cs, sb, hoistedObjs)) {
                     matched.add(p);
                     if (matched.size() >= collectCap) break;
                 }
@@ -3883,7 +3689,6 @@ public final class SelectorRuntimeOps {
             int skipFlags,
             TopKCollector topK
     ) {
-        final Class<?> nonLivingCls = cs.knownNonLivingClass;
         final boolean nearest = topK.nearest;
         final boolean ordered = (topK.unorderedIdx == null);
         boolean full = topK.isFull();
@@ -3898,13 +3703,13 @@ public final class SelectorRuntimeOps {
                 if (nearest ? (ordered ? d >= cutoff : d > cutoff) : (ordered ? d <= cutoff : d < cutoff)) {
                     continue;
                 }
-                if (fastIsAlive(e, nonLivingCls)
+                if (e.isAlive()
                         && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                     if (topK.offerWithDist(e, d)) {
                         cutoff = topK.cutoffDistSq;
                     }
                 }
-            } else if (fastIsAlive(e, nonLivingCls)
+            } else if (e.isAlive()
                     && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                 if (topK.offer(e)) {
                     full = topK.isFull();
@@ -3928,7 +3733,6 @@ public final class SelectorRuntimeOps {
         boolean stubLevel = searchLevel.getClass() != ServerLevel.class;
         boolean hasNonUuid = bucket.hasNonUuid();
         boolean reqAlive = cs.requiresAlive;
-        Class<?> nonLivingCls = cs.knownNonLivingClass;
         topK.setUnorderedIndex(idx);
 
         Set<UUID> uuids = bucket.entityUuids();
@@ -3953,7 +3757,7 @@ public final class SelectorRuntimeOps {
                                 || (idx != null && ServerLevelEntityIndex.overridesNonPlayerScoreboardName(e.getClass())))) {
                     continue;
                 }
-                if ((!reqAlive || fastIsAlive(e, nonLivingCls)) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                     topK.offer(e);
                 }
             }
@@ -3964,7 +3768,7 @@ public final class SelectorRuntimeOps {
                 ServerPlayer p = players.get(i);
                 String pName = p.getScoreboardName();
                 if (!bucket.containsNonUuid(pName) && !bucket.containsEntityUuid(p.getUUID())) continue;
-                if ((!reqAlive || fastIsAlive(p)) && matchesFast(searchLevel, p, x, y, z, cs, sb, hoistedObjs)) {
+                if ((!reqAlive || p.isAlive()) && matchesFast(searchLevel, p, x, y, z, cs, sb, hoistedObjs)) {
                     topK.offer(p);
                 }
             }
@@ -3972,7 +3776,7 @@ public final class SelectorRuntimeOps {
                 Collection<Entity> customNames = idx.customScoreboardNameEntities();
                 if (!customNames.isEmpty()) {
                     for (Entity e : customNames) {
-                        if ((!reqAlive || fastIsAlive(e, nonLivingCls)) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                        if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                             topK.offer(e);
                         }
                     }
@@ -3989,7 +3793,7 @@ public final class SelectorRuntimeOps {
                                     || ServerLevelEntityIndex.overridesNonPlayerScoreboardName(e.getClass()))) {
                         continue;
                     }
-                    if ((!reqAlive || fastIsAlive(e, nonLivingCls)) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                    if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                         topK.offer(e);
                     }
                 }
@@ -4014,7 +3818,7 @@ public final class SelectorRuntimeOps {
         Collection<? extends Entity> parts = safeDragonParts(searchLevel);
         if (parts == null || parts.isEmpty()) return;
         for (Entity part : parts) {
-            if (fastIsAlive(part) && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
+            if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
                 topK.offer(part);
             }
         }
@@ -4025,7 +3829,7 @@ public final class SelectorRuntimeOps {
         //    for (Entity d : dragons) {
         //        if (d instanceof EnderDragon ed) {
         //            for (Entity part : ed.getSubEntities()) {
-        //                if (fastIsAlive(part) && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
+        //                if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
         //                    topK.offer(part);
         //                }
         //            }
@@ -4042,7 +3846,7 @@ public final class SelectorRuntimeOps {
         //}
         //for (int i = 0; i < dragons.size(); i++) {
         //    for (Entity part : dragons.get(i).getSubEntities()) {
-        //        if (fastIsAlive(part) && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
+        //        if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
         //            topK.offer(part);
         //        }
         //    }
@@ -4105,7 +3909,6 @@ public final class SelectorRuntimeOps {
         CompiledSelector.LevelBinding lb = (sIdx != null) ? cs.resolveLevelBinding(searchLevel, sIdx) : null;
         CompiledSelector.TagMaskCache hoistedTm = (lb != null) ? lb.tagMask
                 : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
-        final Class<?> nonLivingCls = cs.knownNonLivingClass;
 
         if (idx != null) {
             if (positiveType != null) {
@@ -4187,7 +3990,7 @@ public final class SelectorRuntimeOps {
                             handled = true;
                             topK.setUnorderedIndex(!requiredTags.isEmpty() ? idx : null);
                             for (Entity e : rawBucket) {
-                                if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, SKIP_NONE)) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, SKIP_NONE)) {
                                     topK.offer(e);
                                 }
                             }
@@ -4228,7 +4031,7 @@ public final class SelectorRuntimeOps {
                                     collectTopKFromGeneralArray(rawTagArr, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, topK);
                                 } else {
                                     for (Entity e : rawTagBucket) {
-                                        if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                             topK.offer(e);
                                         }
                                     }
@@ -4253,7 +4056,7 @@ public final class SelectorRuntimeOps {
                                         Collection<Entity> tb = idx.rawTypeBucket(members[i]);
                                         if (tb == null || tb.isEmpty()) continue;
                                         for (Entity e : tb) {
-                                            if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                            if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                                 topK.offer(e);
                                             }
                                         }
@@ -4327,7 +4130,7 @@ public final class SelectorRuntimeOps {
                             int skipFlags = tagDriveSkipFlags(cs);
                             topK.setUnorderedIndex(idx);
                             for (Entity e : rawBucket) {
-                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                     topK.offer(e);
                                 }
                             }
@@ -4368,7 +4171,7 @@ public final class SelectorRuntimeOps {
                         for (int i = 0; i < buckets.length; i++) {
                             if (cs.isTypeExcluded(buckets[i].type())) continue;
                             for (Entity e : buckets[i].entities()) {
-                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                                     topK.offer(e);
                                 }
                             }
@@ -4394,7 +4197,7 @@ public final class SelectorRuntimeOps {
         if (!handled) {
             topK.setUnorderedIndex(null);
             for (Entity e : searchLevel.getAllEntities()) {
-                if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                     topK.offer(e);
                 }
             }
@@ -4440,14 +4243,14 @@ public final class SelectorRuntimeOps {
         while (active > 0 && out.size() < collectCap) {
             if (active == 1) {
                 Entity e = heads[0];
-                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                     out.add(e);
                     if (out.size() >= collectCap) return;
                 }
                 Iterator<Entity> rem = iters[0];
                 while (rem.hasNext()) {
                     Entity next = rem.next();
-                    if (fastIsAlive(next) && matchesFast(searchLevel, next, x, y, z, cs, sb, hoistedObjs)) {
+                    if (next.isAlive() && matchesFast(searchLevel, next, x, y, z, cs, sb, hoistedObjs)) {
                         out.add(next);
                         if (out.size() >= collectCap) return;
                     }
@@ -4478,7 +4281,7 @@ public final class SelectorRuntimeOps {
                 iters[active] = null;
                 heads[active] = null;
             }
-            if (fastIsAlive(chosen) && matchesFast(searchLevel, chosen, x, y, z, cs, sb, hoistedObjs)) {
+            if (chosen.isAlive() && matchesFast(searchLevel, chosen, x, y, z, cs, sb, hoistedObjs)) {
                 out.add(chosen);
             }
         }
@@ -4565,7 +4368,6 @@ public final class SelectorRuntimeOps {
         CompiledSelector.LevelBinding lb = (sIdx != null) ? cs.resolveLevelBinding(searchLevel, sIdx) : null;
         CompiledSelector.TagMaskCache hoistedTm = (lb != null) ? lb.tagMask
                 : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
-        final Class<?> nonLivingCls = cs.knownNonLivingClass;
 
         if (idx != null) {
             if (positiveType != null) {
@@ -4630,7 +4432,7 @@ public final class SelectorRuntimeOps {
                                 } else {
                                     for (int i = 0; i < arr.length; i++) {
                                         Entity e = arr[i];
-                                        if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                             out.add(e);
                                             if (out.size() >= collectCap) {
                                                 if (unorderedSource) recordUnorderedCollect(out, beforeSize, multiLevel, idx);
@@ -4669,7 +4471,7 @@ public final class SelectorRuntimeOps {
                                 unorderedSource = true;
                             }
                             for (Entity e : bucket) {
-                                if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, SKIP_NONE)) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, SKIP_NONE)) {
                                     out.add(e);
                                     if (out.size() >= collectCap) {
                                         if (unorderedSource) recordUnorderedCollect(out, beforeSize, multiLevel, idx);
@@ -4717,7 +4519,7 @@ public final class SelectorRuntimeOps {
                                     if (arr == null) arr = rawTagArr;
                                     for (int i = 0; i < arr.length; i++) {
                                         Entity e = arr[i];
-                                        if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                             out.add(e);
                                             if (out.size() >= collectCap) return;
                                         }
@@ -4728,7 +4530,7 @@ public final class SelectorRuntimeOps {
                                             : rawTagBucket;
                                     if (tagBucket == null) tagBucket = rawTagBucket;
                                     for (Entity e : tagBucket) {
-                                        if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                             out.add(e);
                                             if (out.size() >= collectCap) return;
                                         }
@@ -4760,7 +4562,7 @@ public final class SelectorRuntimeOps {
                                             if (arr != null) {
                                                 for (int i = 0; i < arr.length; i++) {
                                                     Entity e = arr[i];
-                                                    if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                                         out.add(e);
                                                         if (out.size() >= collectCap) return;
                                                     }
@@ -4768,7 +4570,7 @@ public final class SelectorRuntimeOps {
                                             }
                                         } else {
                                             for (Entity e : firstBucket) {
-                                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                                     out.add(e);
                                                     if (out.size() >= collectCap) return;
                                                 }
@@ -4786,7 +4588,7 @@ public final class SelectorRuntimeOps {
                                             if (arr == null || arr.length == 0) continue;
                                             for (int j = 0; j < arr.length; j++) {
                                                 Entity e = arr[j];
-                                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                                     out.add(e);
                                                     if (out.size() >= collectCap) break;
                                                 }
@@ -4796,7 +4598,7 @@ public final class SelectorRuntimeOps {
                                     } else {
                                         for (int i = 0, n = nonEmpty.size(); i < n; i++) {
                                             for (Entity e : nonEmpty.get(i)) {
-                                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                                     out.add(e);
                                                     if (out.size() >= collectCap) break;
                                                 }
@@ -4856,7 +4658,7 @@ public final class SelectorRuntimeOps {
                             } else {
                                 for (int i = 0; i < arr.length; i++) {
                                     Entity e = arr[i];
-                                    if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                         out.add(e);
                                         if (out.size() >= collectCap) {
                                             if (unorderedSource) recordUnorderedCollect(out, beforeSize, multiLevel, idx);
@@ -4895,7 +4697,7 @@ public final class SelectorRuntimeOps {
                             }
                             int skipFlags = tagDriveSkipFlags(cs);
                             for (Entity e : bucket) {
-                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                     out.add(e);
                                     if (out.size() >= collectCap) return;
                                 }
@@ -4939,7 +4741,7 @@ public final class SelectorRuntimeOps {
                             handled = true;
                             if (singleBucket != null) {
                                 for (Entity e : singleBucket) {
-                                    if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                                         out.add(e);
                                         if (out.size() >= collectCap) return;
                                     }
@@ -4952,7 +4754,7 @@ public final class SelectorRuntimeOps {
                         for (int i = 0; i < buckets.length; i++) {
                             if (cs.isTypeExcluded(buckets[i].type())) continue;
                             for (Entity e : buckets[i].entities()) {
-                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                                     out.add(e);
                                     if (out.size() >= collectCap) break;
                                 }
@@ -4965,7 +4767,7 @@ public final class SelectorRuntimeOps {
                             cs.typeExcludedPredicate,
                             needTrackingOrder,
                             e -> {
-                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                                     out.add(e);
                                     if (out.size() >= collectCap) return false;
                                 }
@@ -4989,7 +4791,7 @@ public final class SelectorRuntimeOps {
 
         if (!handled) {
             for (Entity e : searchLevel.getAllEntities()) {
-                if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                     out.add(e);
                     if (out.size() >= collectCap) return;
                 }
@@ -5034,7 +4836,7 @@ public final class SelectorRuntimeOps {
         Collection<? extends Entity> parts = safeDragonParts(searchLevel);
         if (parts == null || parts.isEmpty()) return;
         for (Entity part : parts) {
-            if (fastIsAlive(part) && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
+            if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
                 out.add(part);
                 if (out.size() >= collectCap) return;
             }
@@ -5046,7 +4848,7 @@ public final class SelectorRuntimeOps {
         //    for (Entity d : dragons) {
         //        if (d instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragon ed) {
         //            for (Entity part : ed.getSubEntities()) {
-        //                if (fastIsAlive(part) && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
+        //                if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
         //                    out.add(part);
         //                    if (out.size() >= collectCap) return;
         //                }
@@ -5064,7 +4866,7 @@ public final class SelectorRuntimeOps {
         //}
         //for (int i = 0; i < dragons.size(); i++) {
         //    for (Entity part : dragons.get(i).getSubEntities()) {
-        //        if (fastIsAlive(part) && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
+        //        if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
         //            out.add(part);
         //            if (out.size() >= collectCap) return;
         //        }
@@ -5089,7 +4891,7 @@ public final class SelectorRuntimeOps {
         Collection<? extends Entity> parts = safeDragonParts(searchLevel);
         if (parts == null || parts.isEmpty()) return 0;
         for (Entity part : parts) {
-            if (fastIsAlive(part) && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
+            if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
                 if (++found >= remainingCap) return found;
             }
         }
@@ -5101,7 +4903,7 @@ public final class SelectorRuntimeOps {
         //    for (Entity d : dragons) {
         //        if (d instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragon ed) {
         //            for (Entity part : ed.getSubEntities()) {
-        //                if (fastIsAlive(part) && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
+        //                if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
         //                    if (++found >= remainingCap) return found;
         //                }
         //            }
@@ -5118,7 +4920,7 @@ public final class SelectorRuntimeOps {
         //}
         //for (int i = 0; i < dragons.size(); i++) {
         //    for (Entity part : dragons.get(i).getSubEntities()) {
-        //        if (fastIsAlive(part) && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
+        //        if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
         //            if (++found >= remainingCap) return found;
         //        }
         //    }
@@ -5142,7 +4944,7 @@ public final class SelectorRuntimeOps {
         Collection<? extends Entity> parts = safeDragonParts(searchLevel);
         if (parts == null || parts.isEmpty()) return;
         for (Entity part : parts) {
-            if (fastIsAlive(part) && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
+            if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
                 if (stream.offer(part)) return;
             }
         }
@@ -5153,7 +4955,7 @@ public final class SelectorRuntimeOps {
         //    for (Entity d : dragons) {
         //        if (d instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragon ed) {
         //            for (Entity part : ed.getSubEntities()) {
-        //                if (fastIsAlive(part) && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
+        //                if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
         //                    if (stream.offer(part)) return;
         //                }
         //            }
@@ -5170,7 +4972,7 @@ public final class SelectorRuntimeOps {
         //}
         //for (int i = 0; i < dragons.size(); i++) {
         //    for (Entity part : dragons.get(i).getSubEntities()) {
-        //        if (fastIsAlive(part) && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
+        //        if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
         //            if (stream.offer(part)) return;
         //        }
         //    }
@@ -5239,7 +5041,6 @@ public final class SelectorRuntimeOps {
         CompiledSelector.LevelBinding lb = (sIdx != null) ? cs.resolveLevelBinding(searchLevel, sIdx) : null;
         CompiledSelector.TagMaskCache hoistedTm = (lb != null) ? lb.tagMask
                 : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
-        final Class<?> nonLivingCls = cs.knownNonLivingClass;
 
         if (idx != null) {
             if (positiveType != null) {
@@ -5304,7 +5105,7 @@ public final class SelectorRuntimeOps {
                                 } else {
                                     for (int i = 0; i < arr.length; i++) {
                                         Entity e = arr[i];
-                                        if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                             if (++found >= remainingCap) return found;
                                         }
                                     }
@@ -5337,7 +5138,7 @@ public final class SelectorRuntimeOps {
                         if (!handled) {
                             handled = true;
                             for (Entity e : bucket) {
-                                if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, SKIP_NONE)) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, SKIP_NONE)) {
                                     if (++found >= remainingCap) return found;
                                 }
                             }
@@ -5382,13 +5183,13 @@ public final class SelectorRuntimeOps {
                                 if (tagArr != null) {
                                     for (int i = 0; i < tagArr.length; i++) {
                                         Entity e = tagArr[i];
-                                        if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                             if (++found >= remainingCap) return found;
                                         }
                                     }
                                 } else {
                                     for (Entity e : tagBucket) {
-                                        if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                             if (++found >= remainingCap) return found;
                                         }
                                     }
@@ -5401,7 +5202,7 @@ public final class SelectorRuntimeOps {
                                         if (arr == null || arr.length == 0) continue;
                                         for (int j = 0; j < arr.length; j++) {
                                             Entity e = arr[j];
-                                            if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                            if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                                 if (++found >= remainingCap) return found;
                                             }
                                         }
@@ -5411,7 +5212,7 @@ public final class SelectorRuntimeOps {
                                         Collection<Entity> tb = idx.rawTypeBucket(members[i]);
                                         if (tb == null) continue;
                                         for (Entity e : tb) {
-                                            if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                            if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                                 if (++found >= remainingCap) return found;
                                             }
                                         }
@@ -5468,7 +5269,7 @@ public final class SelectorRuntimeOps {
                             } else {
                                 for (int i = 0; i < arr.length; i++) {
                                     Entity e = arr[i];
-                                    if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                         if (++found >= remainingCap) return found;
                                     }
                                 }
@@ -5501,7 +5302,7 @@ public final class SelectorRuntimeOps {
                             handled = true;
                             int skipFlags = tagDriveSkipFlags(cs);
                             for (Entity e : bucket) {
-                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                     if (++found >= remainingCap) return found;
                                 }
                             }
@@ -5542,7 +5343,7 @@ public final class SelectorRuntimeOps {
                         for (int i = 0; i < buckets.length; i++) {
                             if (cs.isTypeExcluded(buckets[i].type())) continue;
                             for (Entity e : buckets[i].entities()) {
-                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                                     if (++found >= remainingCap) return found;
                                 }
                             }
@@ -5552,7 +5353,7 @@ public final class SelectorRuntimeOps {
                         for (int i = 0; i < buckets.length; i++) {
                             if (cs.isTypeExcluded(buckets[i].type())) continue;
                             for (Entity e : buckets[i].entities()) {
-                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                                     if (++found >= remainingCap) return found;
                                 }
                             }
@@ -5561,7 +5362,7 @@ public final class SelectorRuntimeOps {
                 } else if (!hasSpatial || !shouldUseSpatialWithoutPositiveBucket(cs, sectionVolume, spanX, trackedCount)) {
                     int counted = idx.countEntitiesExcludingTypes(
                             cs.typeExcludedPredicate,
-                            e -> fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs),
+                            e -> e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs),
                             remainingCap);
                     if (counted >= 0) {
                         handled = true;
@@ -5592,7 +5393,7 @@ public final class SelectorRuntimeOps {
 
         if (!handled) {
             for (Entity e : searchLevel.getAllEntities()) {
-                if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                     if (++found >= remainingCap) return found;
                 }
             }
@@ -5618,12 +5419,11 @@ public final class SelectorRuntimeOps {
             int skipFlags,
             EntityIndexAccess tieBreakIdx
     ) {
-        final Class<?> nonLivingCls = cs.knownNonLivingClass;
         switch (cs.plan.sort()) {
             case ARBITRARY -> {
                 for (int i = 0; i < arr.length; i++) {
                     Entity e = arr[i];
-                    if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                    if (e.isAlive() && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                         return e;
                     }
                 }
@@ -5635,7 +5435,7 @@ public final class SelectorRuntimeOps {
                 long bestSeq = -1L;
                 for (int i = 0; i < arr.length; i++) {
                     Entity e = arr[i];
-                    if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                    if (e.isAlive() && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                         double d = e.distanceToSqr(ox, oy, oz);
                         if (best == null || d < bestDistSq) {
                             best = e;
@@ -5660,7 +5460,7 @@ public final class SelectorRuntimeOps {
                 long bestSeq = -1L;
                 for (int i = 0; i < arr.length; i++) {
                     Entity e = arr[i];
-                    if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                    if (e.isAlive() && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                         double d = e.distanceToSqr(ox, oy, oz);
                         if (best == null || d > bestDistSq) {
                             best = e;
@@ -5684,7 +5484,7 @@ public final class SelectorRuntimeOps {
                 ThreadLocalRandom rnd = ThreadLocalRandom.current();
                 for (int i = 0; i < arr.length; i++) {
                     Entity e = arr[i];
-                    if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                    if (e.isAlive() && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                         if (rnd.nextInt(++seen) == 0) {
                             best = e;
                         }
@@ -5722,11 +5522,10 @@ public final class SelectorRuntimeOps {
             int skipFlags,
             EntityIndexAccess tieBreakIdx
     ) {
-        final Class<?> nonLivingCls = cs.knownNonLivingClass;
         switch (cs.plan.sort()) {
             case ARBITRARY -> {
                 for (Entity e : source) {
-                    if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                    if (e.isAlive() && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                         return e;
                     }
                 }
@@ -5737,7 +5536,7 @@ public final class SelectorRuntimeOps {
                 double bestDistSq = Double.POSITIVE_INFINITY;
                 long bestSeq = -1L;
                 for (Entity e : source) {
-                    if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                    if (e.isAlive() && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                         double d = e.distanceToSqr(ox, oy, oz);
                         if (best == null || d < bestDistSq) {
                             best = e;
@@ -5761,7 +5560,7 @@ public final class SelectorRuntimeOps {
                 double bestDistSq = -1.0;
                 long bestSeq = -1L;
                 for (Entity e : source) {
-                    if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                    if (e.isAlive() && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                         double d = e.distanceToSqr(ox, oy, oz);
                         if (best == null || d > bestDistSq) {
                             best = e;
@@ -5784,7 +5583,7 @@ public final class SelectorRuntimeOps {
                 int seen = 0;
                 ThreadLocalRandom rnd = ThreadLocalRandom.current();
                 for (Entity e : source) {
-                    if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                    if (e.isAlive() && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                         if (rnd.nextInt(++seen) == 0) {
                             best = e;
                         }
@@ -5864,7 +5663,6 @@ public final class SelectorRuntimeOps {
         CompiledSelector.LevelBinding lb = (sIdx != null) ? cs.resolveLevelBinding(searchLevel, sIdx) : null;
         CompiledSelector.TagMaskCache hoistedTm = (lb != null) ? lb.tagMask
                 : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
-        final Class<?> nonLivingCls = cs.knownNonLivingClass;
 
         if (idx != null) {
             if (positiveType != null) {
@@ -5939,7 +5737,7 @@ public final class SelectorRuntimeOps {
                                 if (tieBreakIdx != null) stream.setUnorderedIndex(tieBreakIdx);
                                 for (int i = 0; i < arr.length; i++) {
                                     Entity e = arr[i];
-                                    if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                         if (stream.offer(e)) {
                                             if (tieBreakIdx != null) stream.setUnorderedIndex(null);
                                             return stream.best;
@@ -5989,7 +5787,7 @@ public final class SelectorRuntimeOps {
                             handled = true;
                             if (tieBreakIdx != null) stream.setUnorderedIndex(tieBreakIdx);
                             for (Entity e : bucket) {
-                                if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, SKIP_NONE)) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, SKIP_NONE)) {
                                     if (stream.offer(e)) {
                                         if (tieBreakIdx != null) stream.setUnorderedIndex(null);
                                         return stream.best;
@@ -6049,7 +5847,7 @@ public final class SelectorRuntimeOps {
                                     if (tieBreakIdx != null) stream.setUnorderedIndex(tieBreakIdx);
                                     for (int i = 0; i < arr.length; i++) {
                                         Entity e = arr[i];
-                                        if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                             if (stream.offer(e)) {
                                                 if (tieBreakIdx != null) stream.setUnorderedIndex(null);
                                                 return stream.best;
@@ -6068,7 +5866,7 @@ public final class SelectorRuntimeOps {
                                     if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
                                     if (tieBreakIdx != null) stream.setUnorderedIndex(tieBreakIdx);
                                     for (Entity e : tagBucket) {
-                                        if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                             if (stream.offer(e)) {
                                                 if (tieBreakIdx != null) stream.setUnorderedIndex(null);
                                                 return stream.best;
@@ -6101,7 +5899,7 @@ public final class SelectorRuntimeOps {
                                             if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
                                             for (int i = 0; i < arr.length; i++) {
                                                 Entity e = arr[i];
-                                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                                     if (stream.offer(e)) return stream.best;
                                                 }
                                             }
@@ -6112,7 +5910,7 @@ public final class SelectorRuntimeOps {
                                         }
                                         if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
                                         for (Entity e : singleBucket) {
-                                            if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                            if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                                 if (stream.offer(e)) return stream.best;
                                             }
                                         }
@@ -6127,7 +5925,7 @@ public final class SelectorRuntimeOps {
                                             for (Entity e : tb) {
                                                 long seq = trackingOrderOrMax(idx, e);
                                                 if (best != null && seq >= bestSeq) break;
-                                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                                     if (best == null || seq < bestSeq) {
                                                         best = e;
                                                         bestSeq = seq;
@@ -6148,7 +5946,7 @@ public final class SelectorRuntimeOps {
                                             Collection<Entity> tb = idx.rawTypeBucket(members[i]);
                                             if (tb == null || tb.isEmpty()) continue;
                                             for (Entity e : tb) {
-                                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                                     if (stream.offer(e)) {
                                                         stream.setUnorderedIndex(null);
                                                         return stream.best;
@@ -6219,7 +6017,7 @@ public final class SelectorRuntimeOps {
                             if (tieBreakIdx != null) stream.setUnorderedIndex(tieBreakIdx);
                             for (int i = 0; i < arr.length; i++) {
                                 Entity e = arr[i];
-                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                     if (stream.offer(e)) {
                                         if (tieBreakIdx != null) stream.setUnorderedIndex(null);
                                         return stream.best;
@@ -6269,7 +6067,7 @@ public final class SelectorRuntimeOps {
                             handled = true;
                             if (tieBreakIdx != null) stream.setUnorderedIndex(tieBreakIdx);
                             for (Entity e : bucket) {
-                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
                                     if (stream.offer(e)) {
                                         if (tieBreakIdx != null) stream.setUnorderedIndex(null);
                                         return stream.best;
@@ -6332,7 +6130,7 @@ public final class SelectorRuntimeOps {
                                     }
                                     if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
                                     for (Entity e : singleBucket) {
-                                        if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                                             if (stream.offer(e)) return stream.best;
                                         }
                                     }
@@ -6348,7 +6146,7 @@ public final class SelectorRuntimeOps {
                             for (int i = 0; i < buckets.length; i++) {
                                 if (cs.isTypeExcluded(buckets[i].type())) continue;
                                 for (Entity e : buckets[i].entities()) {
-                                    if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                                         if (stream.offer(e)) {
                                             stream.setUnorderedIndex(null);
                                             return stream.best;
@@ -6365,7 +6163,7 @@ public final class SelectorRuntimeOps {
                             cs.typeExcludedPredicate,
                             needTrackingOrder,
                             e -> {
-                                if (fastIsAlive(e) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                                     return !s.offer(e);
                                 }
                                 return true;
@@ -6399,7 +6197,7 @@ public final class SelectorRuntimeOps {
             }
             if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
             for (Entity e : searchLevel.getAllEntities()) {
-                if (fastIsAlive(e, nonLivingCls) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
                     if (stream.offer(e)) return stream.best;
                 }
             }
@@ -6449,7 +6247,7 @@ public final class SelectorRuntimeOps {
                 case ARBITRARY -> {
                     for (int i = 0, n = players.size(); i < n; i++) {
                         ServerPlayer p = players.get(i);
-                        if ((!reqAlive || fastIsAlive(p)) && matchesFast(level, p, ox, oy, oz, cs, sb, hoistedObjs)) yield p;
+                        if ((!reqAlive || p.isAlive()) && matchesFast(level, p, ox, oy, oz, cs, sb, hoistedObjs)) yield p;
                     }
                     yield null;
                 }
@@ -6458,7 +6256,7 @@ public final class SelectorRuntimeOps {
                     double bestDistSq = Double.POSITIVE_INFINITY;
                     for (int i = 0, n = players.size(); i < n; i++) {
                         ServerPlayer p = players.get(i);
-                        if ((!reqAlive || fastIsAlive(p)) && matchesFast(level, p, ox, oy, oz, cs, sb, hoistedObjs)) {
+                        if ((!reqAlive || p.isAlive()) && matchesFast(level, p, ox, oy, oz, cs, sb, hoistedObjs)) {
                             double d = p.distanceToSqr(ox, oy, oz);
                             if (best == null || d < bestDistSq) {
                                 best = p;
@@ -6474,7 +6272,7 @@ public final class SelectorRuntimeOps {
                     double bestDistSq = -1.0;
                     for (int i = 0, n = players.size(); i < n; i++) {
                         ServerPlayer p = players.get(i);
-                        if ((!reqAlive || fastIsAlive(p)) && matchesFast(level, p, ox, oy, oz, cs, sb, hoistedObjs)) {
+                        if ((!reqAlive || p.isAlive()) && matchesFast(level, p, ox, oy, oz, cs, sb, hoistedObjs)) {
                             double d = p.distanceToSqr(ox, oy, oz);
                             if (best == null || d > bestDistSq) {
                                 best = p;
@@ -6490,7 +6288,7 @@ public final class SelectorRuntimeOps {
                     ThreadLocalRandom rnd = ThreadLocalRandom.current();
                     for (int i = 0, n = players.size(); i < n; i++) {
                         ServerPlayer p = players.get(i);
-                        if ((!reqAlive || fastIsAlive(p)) && matchesFast(level, p, ox, oy, oz, cs, sb, hoistedObjs)) {
+                        if ((!reqAlive || p.isAlive()) && matchesFast(level, p, ox, oy, oz, cs, sb, hoistedObjs)) {
                             if (rnd.nextInt(++seen) == 0) {
                                 best = p;
                             }
@@ -7225,7 +7023,7 @@ public final class SelectorRuntimeOps {
             boolean reqAlive = cs.requiresAlive;
             for (int i = 0, n = players.size(); i < n; i++) {
                 ServerPlayer p = players.get(i);
-                if ((!reqAlive || fastIsAlive(p)) && matchesFast(level, p, ox, oy, oz, cs, sb, hoistedObjs)) return true;
+                if ((!reqAlive || p.isAlive()) && matchesFast(level, p, ox, oy, oz, cs, sb, hoistedObjs)) return true;
             }
             return false;
         }
@@ -7290,7 +7088,7 @@ public final class SelectorRuntimeOps {
             boolean reqAlive = cs.requiresAlive;
             for (int i = 0, n = players.size(); i < n; i++) {
                 ServerPlayer p = players.get(i);
-                if ((!reqAlive || fastIsAlive(p)) && matchesFast(level, p, ox, oy, oz, cs, sb, hoistedObjs)) {
+                if ((!reqAlive || p.isAlive()) && matchesFast(level, p, ox, oy, oz, cs, sb, hoistedObjs)) {
                     if (++count >= cap) return cap;
                 }
             }

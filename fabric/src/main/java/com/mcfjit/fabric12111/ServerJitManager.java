@@ -169,7 +169,7 @@ public final class ServerJitManager implements AutoCloseable {
                 JitExecState state, ServerLevel level, Entity executor,
                 double x, double y, double z, float yaw, float pitch, int ctxFlags, Object[] macroArgs
         ) throws Throwable {
-            if (macroArgs != null && state != null && state.spillDepth == 0) {
+            if (macroArgs != null && state != null) {
                 Object permSrcObj = (state.cachedEffectivePermSource != null && state.cachedPermBaseRef == state.baseSource)
                         ? state.cachedEffectivePermSource
                         : mgr.resolveDirectPermSource(state);
@@ -212,7 +212,7 @@ public final class ServerJitManager implements AutoCloseable {
                 JitExecState state, ServerLevel level, Entity executor,
                 double x, double y, double z, float yaw, float pitch, int ctxFlags, Object[] macroArgs
         ) throws Throwable {
-            if (macroArgs != null && state != null && state.spillDepth == 0) {
+            if (macroArgs != null && state != null) {
                 Object permSrcObj = (state.cachedEffectivePermSource != null && state.cachedPermBaseRef == state.baseSource)
                         ? state.cachedEffectivePermSource
                         : mgr.resolveDirectPermSource(state);
@@ -1279,10 +1279,6 @@ public final class ServerJitManager implements AutoCloseable {
         return mapped;
     }
 
-    IrPack buildClosurePackForExternalIr(IrFunction rootFn, Map<String, ObjectiveKind> objKinds) {
-        return buildLazyClosurePack(this.activeGeneration, rootFn.id(), rootFn, objKinds);
-    }
-
     private IrPack buildTier4ClosurePack(ServerGeneration gen, IrFunction irFn, Map<String, ObjectiveKind> objKinds) {
         IrPack rawPack = buildLazyClosurePack(gen, irFn.id(), irFn, objKinds);
         IrFunction relinked = relinkTier4ParamMacros(irFn, rawPack);
@@ -1397,7 +1393,6 @@ public final class ServerJitManager implements AutoCloseable {
     public void onScoreboardObjectiveAssumptionChanged(@Nullable String objectiveName) {
         invalidateObjectiveSnapshotCache();
         caches.clearScoreCache();
-        commandBlockExecutor.onScoreboardAssumptionChanged(objectiveName);
         boolean global = (objectiveName == null || objectiveName.isEmpty());
         int invCount = runtime.invalidateObjectiveAssumption(
                 objectiveName, global ? "scoreboard_objective_changed" : ("scoreboard_objective:" + objectiveName));
@@ -1539,7 +1534,6 @@ public final class ServerJitManager implements AutoCloseable {
         if (level == null) {
             return false;
         }
-        ScoreRuntimeOps.drainIfActive(level.getScoreboard());
 
         ServerLevel cachedRespawnLevel = currentRespawnLevel(this.server);
         BlockPos cachedSpawnPos = currentSpawnPos(this.server, cachedRespawnLevel != null ? cachedRespawnLevel : level);
@@ -1560,9 +1554,6 @@ public final class ServerJitManager implements AutoCloseable {
                     continue;
                 }
                 if (!first) {
-                    if (state.spillDepth > 0) {
-                        ScoreRuntimeOps.drainPendingSpillsForState(state);
-                    }
                     if (batchFrame != null && batchFrame.ownedSharedCtx != null) {
                         ExecutionContext<CommandSourceStack> owned = batchFrame.ownedSharedCtx;
                         batchFrame.ownedSharedCtx = null;
@@ -1895,7 +1886,6 @@ public final class ServerJitManager implements AutoCloseable {
         if (boundArgs == null || state == null || level == null) {
             return null;
         }
-        ScoreRuntimeOps.drainIfActive(level.getScoreboard());
         Tier4FusedMacroFunction<CommandSourceStack> fnTier4 =
                 preResolvedFnTier4 != null ? preResolvedFnTier4 : getOrCreateTier4MacroFunction(fnId);
         if (fnTier4 == null) {
@@ -1917,7 +1907,6 @@ public final class ServerJitManager implements AutoCloseable {
         if (tier4Source == null) {
             return null;
         }
-        final int savedSpillDepth = state.spillDepth;
         boolean hit;
         try {
             hit = (tier4Source == state.cachedEffectivePermSource)
@@ -1929,13 +1918,6 @@ public final class ServerJitManager implements AutoCloseable {
         } catch (VirtualMachineError vme) {
             throw vme;
         } catch (Throwable t) {
-            if (state.spillDepth > savedSpillDepth) {
-                if (state.spillDrainHook != null) {
-                    state.spillDrainHook.drainPendingSpillsForState(state);
-                } else {
-                    ScoreRuntimeOps.drainPendingSpillsForState(state);
-                }
-            }
             LOGGER.error("Tier-4 fused macro execution error in {}", fnId, t);
             return ExecOutcome.MID_EXEC_FAILED;
         }
@@ -1955,13 +1937,6 @@ public final class ServerJitManager implements AutoCloseable {
     private void handleDirectTier4Exception(ResourceId fnId, JitExecState state, Throwable t) throws Throwable {
         if (TieredCallSiteRuntime.isCalleeExecutionFailure(t)) {
             throw t;
-        }
-        if (state != null && state.spillDepth > 0) {
-            if (state.spillDrainHook != null) {
-                state.spillDrainHook.drainPendingSpillsForState(state);
-            } else {
-                ScoreRuntimeOps.drainPendingSpillsForState(state);
-            }
         }
         runtime.resetDirectMacroCallSite(fnId);
         LOGGER.error("Tier-4 direct macro execution error in {}", fnId, t);
@@ -2081,9 +2056,6 @@ public final class ServerJitManager implements AutoCloseable {
             boolean deductEntryQuota
     ) {
         ServerLevel level = source.getLevel();
-        if (level != null) {
-            ScoreRuntimeOps.drainIfActive(level.getScoreboard());
-        }
         Entity executor = source.getEntity();
         Vec3 pos = source.getPosition();
         Vec2 rot = source.getRotation();
@@ -2195,9 +2167,6 @@ public final class ServerJitManager implements AutoCloseable {
             boolean borrowSafeMacroArgs
     ) {
         if (!isEnabled() || isClosed() || fnId == null || state == null) return ExecOutcome.PRE_EXEC_FALLBACK;
-        if (level != null) {
-            ScoreRuntimeOps.drainIfActive(level.getScoreboard());
-        }
         if (state.callDepth >= state.safeStackDepth) {
             return ExecOutcome.PRE_EXEC_FALLBACK;
         }
@@ -2394,9 +2363,6 @@ public final class ServerJitManager implements AutoCloseable {
     ) {
         if (!isEnabled() || isClosed() || targetIdStr == null || state == null) {
             return ExecOutcome.PRE_EXEC_FALLBACK;
-        }
-        if (level != null) {
-            ScoreRuntimeOps.drainIfActive(level.getScoreboard());
         }
         if (state.callDepth >= state.safeStackDepth) {
             return ExecOutcome.PRE_EXEC_FALLBACK;
@@ -2625,7 +2591,6 @@ public final class ServerJitManager implements AutoCloseable {
         boolean savedHasRet = state.hasReturned;
         boolean savedRetSucc = state.returnSuccess;
         int savedRetVal = state.returnValue;
-        final int savedSpillDepth = state.spillDepth;
         boolean matched = false;
         try {
             for (int i = 0; i < targets.size(); i++) {
@@ -2658,9 +2623,6 @@ public final class ServerJitManager implements AutoCloseable {
             LOGGER.warn("JIT execute if function error on {}: {}", callee, t.toString());
             return matched;
         } finally {
-            if (state.spillDepth > savedSpillDepth && state.spillDrainHook != null) {
-                state.spillDrainHook.drainPendingSpillsForState(state);
-            }
             restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
             state.invalidateBlockCache();
         }
@@ -3296,10 +3258,6 @@ public final class ServerJitManager implements AutoCloseable {
     }
 
     void releaseState(JitExecState state, @Nullable ExecutionContext<?> enclosingCtx) {
-        // Stage 3B exception-unwind safety: flush & detach any pending shadow spill frames FIRST
-        if (state.spillDepth > 0) {
-            ScoreRuntimeOps.drainPendingSpillsForState(state);
-        }
         ArrayDeque<ActiveFrame> stack = activeStack.get();
         ActiveFrame frame = stack.isEmpty() ? null : stack.pop();
 

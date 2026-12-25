@@ -5,12 +5,12 @@ import com.mcfjit.ir.analysis.CallGraph;
 import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.analysis.EffectSummary;
+import com.mcfjit.ir.analysis.RegionSizeEstimator;
 import com.mcfjit.ir.analysis.SelectorAliasAnalysis;
 import com.mcfjit.ir.analysis.StorageEffect;
 import com.mcfjit.ir.lower.opt.CfgGraph;
 import com.mcfjit.ir.lower.opt.CfgSsaOptimizer;
 import com.mcfjit.ir.model.*;
-import com.mcfjit.ir.pass.FunctionInlinePass;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -450,7 +450,7 @@ public final class SemanticToCfgLowerer {
         if (regionHasDirectOpaqueBarrier(callee.body(), pack)) return null;
 
         int opCount = weightedInlineCost(callee.body());
-        int calleeBytes = FunctionInlinePass.estimateRegionBytes(callee.body());
+        int calleeBytes = RegionSizeEstimator.estimateRegionBytes(callee.body());
         int deltaBytes = Math.max(0, calleeBytes - CALL_SITE_SAVED_BYTES);
 
         if (callerStartedOversized) {
@@ -482,7 +482,7 @@ public final class SemanticToCfgLowerer {
     }
 
     static int estimatedInlineByteDelta(Region calleeBody) {
-        return Math.max(0, FunctionInlinePass.estimateRegionBytes(calleeBody) - CALL_SITE_SAVED_BYTES);
+        return Math.max(0, RegionSizeEstimator.estimateRegionBytes(calleeBody) - CALL_SITE_SAVED_BYTES);
     }
 
     /**
@@ -811,7 +811,7 @@ public final class SemanticToCfgLowerer {
     }
 
     private record ActiveStore(StoreMode mode, StateLoc sink, NumericType numType, double scale, int promotedIdx, int boundCtxSaveSlot, int sourceLine) {}
-    private record LoopTarget(int loopId, int headerBlockId, int exitBlockId, boolean propagateReturn) {}
+    private record LoopTarget(int loopId, int headerBlockId, int exitBlockId, boolean propagateReturn, int headerQuotaIdx) {}
     private record InlineFrame(ResourceId fnId, int rawReturnBlockId, boolean needReturnValues) {}
 
     /**
@@ -974,6 +974,7 @@ public final class SemanticToCfgLowerer {
         int exitBlockId = -1;
         int nextLoopId = 0;
         int nextSyntheticLocalId = 0;
+        int enclosingLoopDepth = 0;
         int forkLoopDepth = 0;
         int totalInlinedOps = 0;
         int estimatedMethodBytes = 0;
@@ -1025,7 +1026,7 @@ public final class SemanticToCfgLowerer {
             if (fn.id() != null) {
                 this.activeInlineFns.add(fn.id());
             }
-            this.estimatedMethodBytes = enableCfgInlining ? FunctionInlinePass.estimateRegionBytes(fn.body()) : 0;
+            this.estimatedMethodBytes = enableCfgInlining ? RegionSizeEstimator.estimateRegionBytes(fn.body()) : 0;
             this.callerStartedOversized = this.estimatedMethodBytes > MAX_COMBINED_INLINE_BYTES;
             this.nextSyntheticLocalId = findMaxLocalId(fn.body()) + 1;
         }
@@ -1303,11 +1304,17 @@ public final class SemanticToCfgLowerer {
 
                     setCurrent(headerBlock);
                     // Fast-mode batched quota check once per loop iteration (skipped when strictQuota=true)
+                    int headerQuotaIdx = blocks.get(headerBlock).size();
                     emit(new LoweredInst.QuotaCheck(l.quotaWeight(), exitBlockId, false, false, line));
 
-                    loopStack.push(new LoopTarget(loopId, headerBlock, exitBlock, l.propagateReturn()));
-                    lowerRegion(l.body(), false);
-                    loopStack.pop();
+                    loopStack.push(new LoopTarget(loopId, headerBlock, exitBlock, l.propagateReturn(), headerQuotaIdx));
+                    enclosingLoopDepth++;
+                    try {
+                        lowerRegion(l.body(), false);
+                    } finally {
+                        enclosingLoopDepth--;
+                        loopStack.pop();
+                    }
 
                     if (!isTerminated()) {
                         emit(new LoweredInst.Jump(exitBlock, line));
@@ -1743,7 +1750,7 @@ public final class SemanticToCfgLowerer {
 
         private IrFunction findInlinableCallee(ResourceId targetId, Callee.ParamMacro pm, List<Expr> callArgs) {
             if (!canInlineNow()) return null;
-            boolean inLoopOrFork = !loopStack.isEmpty() || forkLoopDepth > 0;
+            boolean inLoopOrFork = enclosingLoopDepth > 0 || forkLoopDepth > 0;
             return checkInlinableCallee(
                     targetId, pm, callArgs, pack, callGraph, activeInlineFns,
                     inlineStack.size(), inLoopOrFork, totalInlinedOps,
@@ -1825,7 +1832,42 @@ public final class SemanticToCfgLowerer {
                 emit(new LoweredInst.ReadLastResult(savedSucc, savedVal, line));
             }
 
-            emit(new LoweredInst.QuotaCheck(1, exitBlockId, false, true, line));
+            // Inside an IrOp.Loop's unconditional header block (non-strictQuota, outside ForEachEntity),
+            // fold the inlined helper's quota cost into the loop header's batched QuotaCheck so tight
+            // tail-rec loops calling pure helpers avoid a redundant per-iteration QuotaCheck & DSE barrier.
+            boolean foldedLoopQuota = false;
+            if (!strictQuota && forkLoopDepth == 0 && !loopStack.isEmpty()) {
+                LoopTarget enclosingLoop = loopStack.peek();
+                if (currentBlock == enclosingLoop.headerBlockId() && enclosingLoop.headerQuotaIdx() >= 0) {
+                    List<LoweredInst> hdrInsts = blocks.get(enclosingLoop.headerBlockId());
+                    if (enclosingLoop.headerQuotaIdx() < hdrInsts.size()
+                            && hdrInsts.get(enclosingLoop.headerQuotaIdx()) instanceof LoweredInst.QuotaCheck hdrQc) {
+                        int addedWeight = Math.max(1, callee.body().totalOpCount());
+                        hdrInsts.set(enclosingLoop.headerQuotaIdx(), new LoweredInst.QuotaCheck(
+                                hdrQc.weight() + addedWeight, hdrQc.bailoutBlockId(),
+                                hdrQc.strictOnly(), hdrQc.unconditional(), hdrQc.sourceLine()));
+                        foldedLoopQuota = true;
+                    }
+                }
+            }
+            if (!foldedLoopQuota) {
+                emit(new LoweredInst.QuotaCheck(1, exitBlockId, false, true, line));
+            }
+
+            // Straight-line fast path: when caller doesn't capture results or preserve lastResult,
+            // and the callee has no Ctx writes and no direct Return / opaque-return exit, inline
+            // straight into currentBlock with zero trampoline blocks or jumps.
+            if (!needResult && !preserveLR) {
+                if (collectDirectCtxWriteMask(callee.body()) == 0
+                        && !regionHasDirectReturnOrOpaqueReturn(callee.body(), pack)) {
+                    lowerInlinedBody(callee, macroSubst, -1, -1, false, line);
+                    return;
+                }
+                int mergeBlock = newBlock();
+                lowerInlinedBody(callee, macroSubst, mergeBlock, mergeBlock, false, line);
+                setCurrent(mergeBlock);
+                return;
+            }
 
             int retBlock = newBlock();
             int noRetBlock = newBlock();
@@ -2177,7 +2219,7 @@ public final class SemanticToCfgLowerer {
             activeInlineFns.add(callee.id());
             try {
                 lowerRegion(preparedBody, false);
-                if (!isTerminated()) {
+                if (rawNoRetBlock >= 0 && !isTerminated()) {
                     emit(new LoweredInst.Jump(rawNoRetBlock, line));
                 }
             } finally {
@@ -2200,6 +2242,23 @@ public final class SemanticToCfgLowerer {
                 }
                 releaseCtxSaveSlot(ctxSaveSlot);
             }
+        }
+
+        private static boolean regionHasDirectReturnOrOpaqueReturn(Region region, IrPack pack) {
+            for (IrOp op : region.ops()) {
+                if (op instanceof IrOp.Return) {
+                    return true;
+                }
+                if (op instanceof IrOp.Intrinsic intr && mayTriggerOpaqueReturn(intr.desc(), intr.args(), pack)) {
+                    return true;
+                }
+                for (Region child : op.childRegions()) {
+                    if (regionHasDirectReturnOrOpaqueReturn(child, pack)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         private static int collectDirectCtxWriteMask(Region region) {
@@ -2521,11 +2580,7 @@ public final class SemanticToCfgLowerer {
                         if (mayTriggerOpaqueReturn(desc, ii.args(), pack)) {
                             bodyMayReturn = true;
                             canBatch = false;
-                        } else if (ShadowSpillPolicy.isEligibleBarrier(ii)
-                                || desc == OpRegistry.FN_INVOKE_RESOLVED
-                                || desc == OpRegistry.FN_INVOKE_RESOLVED_WITH_DATA
-                                || desc == OpRegistry.CALL_FUNCTION_PRED
-                                || desc == OpRegistry.QUERY_CALL_FUNCTION_DYN
+                        } else if (mayMutateExecutionBudget(desc)
                                 || desc.computeEffect(ii.args(), pack).opaqueWorldBarrier()) {
                             canBatch = false;
                         }
@@ -2579,6 +2634,20 @@ public final class SemanticToCfgLowerer {
                 }
             }
             return new ForkBodyGuardInfo(false, -1, -1);
+        }
+
+        private static boolean mayMutateExecutionBudget(OpDesc desc) {
+            return desc == OpRegistry.VANILLA_ACTION_CMD
+                    || desc == OpRegistry.TEMPLATE_ACTION_CMD
+                    || desc == OpRegistry.ANNOTATED_OPAQUE_CMD
+                    || desc == OpRegistry.OPAQUE_ACTION
+                    || desc == OpRegistry.MACRO_TEMPLATE_LINE
+                    || desc == OpRegistry.ENTITY_KILL
+                    || desc == OpRegistry.ITEM_ENTITY_OP
+                    || desc == OpRegistry.FN_INVOKE_RESOLVED
+                    || desc == OpRegistry.FN_INVOKE_RESOLVED_WITH_DATA
+                    || desc == OpRegistry.CALL_FUNCTION_PRED
+                    || desc == OpRegistry.QUERY_CALL_FUNCTION_DYN;
         }
 
         private static boolean targetsStayWithinForkBody(LoweredInst inst, int bodyBlock, int bodyEndExclusive) {

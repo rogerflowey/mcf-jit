@@ -23,12 +23,33 @@ public record RuntimeConfig(
         boolean enableLayer2Opt,
         UnaryOperator<Object> constPoolLinker,
         boolean strictQuota,
-        boolean verifyIrOnCompile
+        boolean verifyIrOnCompile,
+        boolean enableCfgInlining
 ) {
     public static final int DEFAULT_TIER1_THRESHOLD = 4;
     public static final int DEFAULT_ASYNC_COMPILE_OP_THRESHOLD = 200;
     public static final int DEFAULT_MAX_PENDING_ASYNC_QUEUE = 1024;
     public static final int DEFAULT_STATE_POOL_MAX_SIZE = 16;
+
+    public RuntimeConfig(
+            RuntimeAbiSpec abi,
+            IrPassPipeline pipeline,
+            boolean enableSlotPromotion,
+            int splitBudgetBytes,
+            int tier1Threshold,
+            int asyncCompileOpThreshold,
+            boolean verifyBytecodeOnCompile,
+            int maxPendingAsyncQueue,
+            int statePoolMaxSize,
+            boolean enableLayer2Opt,
+            UnaryOperator<Object> constPoolLinker,
+            boolean strictQuota,
+            boolean verifyIrOnCompile
+    ) {
+        this(abi, pipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
+                asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize,
+                enableLayer2Opt, constPoolLinker, strictQuota, verifyIrOnCompile, true);
+    }
 
     public RuntimeConfig(
             RuntimeAbiSpec abi,
@@ -133,6 +154,7 @@ public record RuntimeConfig(
         private boolean enableLayer2Opt = true;
         private UnaryOperator<Object> constPoolLinker = UnaryOperator.identity();
         private boolean strictQuota = false;
+        private boolean enableCfgInlining = true;
 
         private Builder(RuntimeAbiSpec abi) {
             this.abi = Objects.requireNonNull(abi, "abi");
@@ -153,6 +175,7 @@ public record RuntimeConfig(
             return this;
         }
         public Builder strictQuota(boolean v) { this.strictQuota = v; return this; }
+        public Builder enableCfgInlining(boolean v) { this.enableCfgInlining = v; return this; }
 
         public RuntimeConfig build() {
             IrPassPipeline effectivePipeline = pipeline != null
@@ -161,7 +184,7 @@ public record RuntimeConfig(
             return new RuntimeConfig(
                     abi, effectivePipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
                     asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize,
-                    enableLayer2Opt, constPoolLinker, strictQuota, verifyIrOnCompile);
+                    enableLayer2Opt, constPoolLinker, strictQuota, verifyIrOnCompile, enableCfgInlining);
         }
     }
 }

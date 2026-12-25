@@ -13,10 +13,8 @@ import com.mcfjit.jit.macro.IrPhase2Compiler;
 import com.mcfjit.runtime.HolderBucketIndex;
 import com.mcfjit.jit.macro.Tier4FusedMacroFunction;
 import com.mcfjit.frontend.template.StringTemplateParser;
-import com.mcfjit.ir.lower.PromotedSlot;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
-import com.mcfjit.jit.abi.ShadowSpillMeta;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.runtime.ExecOutcome;
 import com.mcfjit.turbo.entity.IndexedServerLevel;
@@ -309,11 +307,10 @@ class Pre050FabricFixesTest {
     }
 
     private static final class FullTestScoreboard extends ServerScoreboard
-            implements CachedServerScoreboard, ShadowSpillScoreboardAccess {
+            implements CachedServerScoreboard {
         final Map<String, TestTrackablePlayerScores> map = new HashMap<>();
         final Reference2ObjectOpenHashMap<Objective, HolderBucketIndex> byObj = new Reference2ObjectOpenHashMap<>();
         final Reference2ObjectOpenHashMap<PlayerTeam, HolderBucketIndex> byTeam = new Reference2ObjectOpenHashMap<>();
-        @Nullable JitExecState activeSpillState;
         long objGen = 1L;
         long newHolderEpoch = ScoreRuntimeOps.nextInitialHolderEpoch();
         long nonUuidInsertEpoch = ScoreRuntimeOps.nextInitialHolderEpoch();
@@ -327,9 +324,6 @@ class Pre050FabricFixesTest {
         }
 
         @Override protected void setDirty() {}
-
-        @Override @Nullable public JitExecState mcfjit$getActiveSpillState() { return activeSpillState; }
-        @Override public void mcfjit$setActiveSpillState(@Nullable JitExecState s) { activeSpillState = s; }
 
         @Override public Objective getObjective(String name) {
             getObjectiveCalls++;
@@ -361,14 +355,12 @@ class Pre050FabricFixesTest {
         }
 
         @Override public ReadOnlyScoreInfo getPlayerScoreInfo(ScoreHolder holder, Objective objective) {
-            if (activeSpillState != null) ScoreRuntimeOps.drainPendingSpills(this);
             getPlayerScoreInfoCalls++;
             TestTrackablePlayerScores ps = map.get(holder.getScoreboardName());
             return ps == null ? null : ps.scores.get(objective);
         }
 
         @Override public ScoreAccess getOrCreatePlayerScore(ScoreHolder holder, Objective objective, boolean forceWritable) {
-            if (activeSpillState != null) ScoreRuntimeOps.drainPendingSpills(this);
             getOrCreateCalls++;
             String name = holder.getScoreboardName();
             TestTrackablePlayerScores ps = map.get(name);
@@ -399,7 +391,6 @@ class Pre050FabricFixesTest {
         }
 
         @Override public void resetSinglePlayerScore(ScoreHolder holder, Objective objective) {
-            if (activeSpillState != null) ScoreRuntimeOps.drainPendingSpills(this);
             String name = holder.getScoreboardName();
             TestTrackablePlayerScores ps = map.get(name);
             if (ps == null) return;
@@ -454,7 +445,6 @@ class Pre050FabricFixesTest {
         }
 
         @Override public HolderBucketIndex mcfjit$getObjectiveHolderIndex(Objective objective) {
-            if (activeSpillState != null) ScoreRuntimeOps.drainPendingSpills(this);
             HolderBucketIndex b = byObj.get(objective);
             return b != null ? b : HolderBucketIndex.EMPTY;
         }
@@ -905,97 +895,62 @@ class Pre050FabricFixesTest {
     }
 
     // =========================================================================
-    // 1. B-P0-1: evalFunctionPredicate Shadow Spill Unwind
+    // 1. B-P0-1: evalFunctionPredicate Exception Isolation
     // =========================================================================
 
     @SuppressWarnings("unused")
-    private static void spillAndThrowFn(
-            ShadowSpillMeta meta,
+    private static void throwMidPredFn(
             JitExecState state, ServerLevel level, Entity exec,
             double x, double y, double z, float yaw, float pitch, int flags
     ) {
-        int base = ScoreRuntimeOps.beginShadowSpill(state, level, meta, 1L, 1L);
-        state.spillVals[base] = 999;
+        ScoreRuntimeOps.setNamedScore(level, "#pred_ran", "pts", 999);
         throw new IllegalStateException("simulated mid-predicate failure");
     }
 
     @Test
-    void bP0_1_evalFunctionPredicateDrainsLeakedShadowSpillsOnExceptionUnwind() throws Exception {
+    void bP0_1_evalFunctionPredicateIsolatesMidPredicateException() throws Exception {
         TestEnv env = newEnv();
         Objective pts = env.sb.addObjective("pts", ObjectiveCriteria.DUMMY, Component.literal("pts"),
                 ObjectiveCriteria.RenderType.INTEGER, false, null);
-        ScoreSlot slot = ScoreSlot.dummyNamed("#spilled", "pts");
-        ShadowSpillMeta meta = ShadowSpillMeta.create(
-                List.of(new PromotedSlot(0, slot, "#spilled", "pts")), 1L, 1L);
 
-        ResourceId fnId = ResourceId.of("p050", "pred_spill_throw");
+        ResourceId fnId = ResourceId.of("p050", "pred_throw");
         ServerJitManager mgr = ServerJitManager.getOrCreate(env.server);
         StubFnLib lib = alloc(StubFnLib.class);
         lib.functions = Map.of(McIds.toMcId(fnId), new StubPlainFn(McIds.toMcId(fnId)));
         lib.tags = Map.of();
         mgr.onReload(lib);
 
-        MethodHandle raw = MethodHandles.lookup().findStatic(
-                Pre050FabricFixesTest.class, "spillAndThrowFn",
-                MethodType.methodType(void.class, ShadowSpillMeta.class,
+        MethodHandle mh = MethodHandles.lookup().findStatic(
+                Pre050FabricFixesTest.class, "throwMidPredFn",
+                MethodType.methodType(void.class,
                         JitExecState.class, ServerLevel.class, Entity.class,
                         double.class, double.class, double.class, float.class, float.class, int.class));
-        MethodHandle bound = raw.bindTo(meta);
 
-        // Install throwing target directly into TieredCallSiteRuntime's call site for fnId
         com.mcfjit.runtime.TieredCallSiteRuntime<?, ?> rt =
                 (com.mcfjit.runtime.TieredCallSiteRuntime<?, ?>) getField(mgr, ServerJitManager.class, "runtime");
-        rt.resolveDirectCallSite(fnId).setTarget(bound);
+        rt.resolveDirectCallSite(fnId).setTarget(mh);
 
         JitExecState st = new JitExecState();
         st.remainingQuota = 100;
-        assertEquals(0, st.spillDepth);
 
         boolean ok = mgr.evalFunctionPredicate(
                 new Callee.Direct(fnId), st, env.level, null, 0, 64, 0, 0f, 0f, 0);
         assertFalse(ok);
-        assertEquals(0, st.spillDepth, "B-P0-1: evalFunctionPredicate MUST drain leaked shadow spills on unwind");
-        assertNull(env.sb.mcfjit$getActiveSpillState(), "B-P0-1: activeSpillState MUST be detached on unwind");
-        ReadOnlyScoreInfo info = env.sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#spilled"), pts);
+        ReadOnlyScoreInfo info = env.sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#pred_ran"), pts);
         assertNotNull(info);
-        assertEquals(999, info.value(), "B-P0-1: dirty shadow spill value MUST be flushed to scoreboard");
+        assertEquals(999, info.value());
     }
 
     // =========================================================================
-    // 2. B-P0-2 & P2-3 & P3: MixinScoreboard / MixinPlayerScores targets & drain
+    // 2. B-P0-2 & P2-3: MixinScoreboard / MixinPlayerScores targets
     // =========================================================================
 
     @Test
-    void bP0_2_and_p2_3_mixinScoreboardAndPlayerScoresTargetsExistAndDrain() throws Exception {
-        // B-P0-2: Real Scoreboard targets exist with exact descriptors on every MC 1.21.x version
-        assertNotNull(Scoreboard.class.getDeclaredMethod("addObjective",
-                String.class, ObjectiveCriteria.class, Component.class,
-                ObjectiveCriteria.RenderType.class, boolean.class,
-                net.minecraft.network.chat.numbers.NumberFormat.class));
-        //? if >=1.21.5 {
-        assertNotNull(Scoreboard.class.getDeclaredMethod("packPlayerScores"));
-        assertNotNull(MixinScoreboard.class.getDeclaredMethod(
-                "mcfjit$beforePackPlayerScores",
-                org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable.class));
-        //? } else if >=1.20.5 {
-        //assertNotNull(Scoreboard.class.getDeclaredMethod("savePlayerScores",
-        //        net.minecraft.core.HolderLookup.Provider.class));
-        //assertNotNull(MixinScoreboard.class.getDeclaredMethod(
-        //        "mcfjit$beforeSavePlayerScores",
-        //        net.minecraft.core.HolderLookup.Provider.class,
-        //        org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable.class));
-        //? } else {
-        //assertNotNull(Scoreboard.class.getDeclaredMethod("savePlayerScores"));
-        //assertNotNull(MixinScoreboard.class.getDeclaredMethod(
-        //        "mcfjit$beforeSavePlayerScores",
-        //        org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable.class));
-        //? }
-        assertNotNull(MixinScoreboard.class.getDeclaredMethod(
-                "mcfjit$beforeAddObjective",
-                String.class, ObjectiveCriteria.class, Component.class,
-                ObjectiveCriteria.RenderType.class, boolean.class,
-                net.minecraft.network.chat.numbers.NumberFormat.class,
-                org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable.class));
+    void bP0_2_and_p2_3_mixinScoreboardAndPlayerScoresTargetsExist() throws Exception {
+        // Verify MixinScoreboard's live lifecycle hooks exist on real Scoreboard
+        assertNotNull(Scoreboard.class.getDeclaredMethod("removeObjective", Objective.class));
+        assertNotNull(Scoreboard.class.getDeclaredMethod("resetAllPlayerScores", ScoreHolder.class));
+        assertNotNull(Scoreboard.class.getDeclaredMethod("resetSinglePlayerScore", ScoreHolder.class, Objective.class));
 
         // P2-3: MixinPlayerScores snapshots pre-size before getOrCreate so updates don't re-notify onScoreAdded
         boolean foundBefore = false;
@@ -1006,21 +961,6 @@ class Pre050FabricFixesTest {
         }
         assertTrue(foundBefore, "P2-3: MixinPlayerScores MUST have mcfjit$beforeGetOrCreate");
         assertTrue(foundAfter, "P2-3: MixinPlayerScores MUST have mcfjit$afterGetOrCreate");
-
-        // P3 defense-in-depth: mcfjit$getObjectiveHolderIndex drains active spills before returning bucket
-        TestEnv env = newEnv();
-        Objective pts = env.sb.addObjective("pts", ObjectiveCriteria.DUMMY, Component.literal("pts"),
-                ObjectiveCriteria.RenderType.INTEGER, false, null);
-        JitExecState st = new JitExecState();
-        ScoreSlot lazySlot = ScoreSlot.dummyNamed("#lazy", "pts");
-        ShadowSpillMeta meta = ShadowSpillMeta.create(
-                List.of(new PromotedSlot(0, lazySlot, "#lazy", "pts")), 1L, 1L);
-        int base = ScoreRuntimeOps.beginShadowSpill(st, env.level, meta, 1L, 1L);
-        st.spillVals[base] = 42;
-        assertSame(st, env.sb.mcfjit$getActiveSpillState());
-        HolderBucketIndex bucket = env.sb.mcfjit$getObjectiveHolderIndex(pts);
-        assertNull(env.sb.mcfjit$getActiveSpillState());
-        assertTrue(bucket.containsNonUuid("#lazy"));
     }
 
     // =========================================================================
@@ -1028,13 +968,10 @@ class Pre050FabricFixesTest {
     // =========================================================================
 
     @Test
-    void bP0_3_tryExecuteWholeFunctionTier4IsolatesMidExecExceptionAndDrainsSpills() throws Exception {
+    void bP0_3_tryExecuteWholeFunctionTier4IsolatesMidExecException() throws Exception {
         TestEnv env = newEnv();
         Objective pts = env.sb.addObjective("pts", ObjectiveCriteria.DUMMY, Component.literal("pts"),
                 ObjectiveCriteria.RenderType.INTEGER, false, null);
-        ScoreSlot t4Slot = ScoreSlot.dummyNamed("#t4err", "pts");
-        ShadowSpillMeta meta = ShadowSpillMeta.create(
-                List.of(new PromotedSlot(0, t4Slot, "#t4err", "pts")), 1L, 1L);
 
         CommandDispatcher<CommandSourceStack> disp = env.server.getCommands().getDispatcher();
         disp.register(Commands.literal("t4boom")
@@ -1055,9 +992,7 @@ class Pre050FabricFixesTest {
                     boolean writeBackLastResultToState
             ) {
                 return (src, permKey, args, gs, execState, level, executor, x, y, z, yaw, pitch, flags) -> {
-                    JitExecState js = (JitExecState) execState;
-                    int base = ScoreRuntimeOps.beginShadowSpill(js, (ServerLevel) level, meta, 1L, 1L);
-                    js.spillVals[base] = 777;
+                    ScoreRuntimeOps.setNamedScore((ServerLevel) level, "#t4err", "pts", 777);
                     throw new RuntimeException("simulated mid-exec Tier-4 throw");
                 };
             }
@@ -1088,8 +1023,6 @@ class Pre050FabricFixesTest {
 
         assertEquals(ExecOutcome.MID_EXEC_FAILED, outcome,
                 "B-P0-3: Mid-exec exception in Tier-4 macro MUST isolate to MID_EXEC_FAILED (never unwind caller!)");
-        assertEquals(0, st.spillDepth, "B-P0-3: Leaked shadow spill MUST be drained on Tier-4 exception");
-        assertNull(env.sb.mcfjit$getActiveSpillState());
         assertEquals(777, env.sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#t4err"), pts).value());
     }
 
@@ -1460,23 +1393,6 @@ class Pre050FabricFixesTest {
         assertFalse(st.lastSuccess, "D-P1-3: scoreOpDyn SWAP with read-only srcObj MUST fail");
         assertEquals(11, env.sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#a"), writable).value());
         assertEquals(22, env.sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#b"), readOnly).value());
-
-        // B-P2-3: drainStateFrames depth==1 clean path (0 writes) and dirty path (flushes cleanly)
-        ScoreSlot sfSlot = ScoreSlot.dummyNamed("#sf", "w");
-        ShadowSpillMeta meta = ShadowSpillMeta.create(
-                List.of(new PromotedSlot(0, sfSlot, "#sf", "w")), 1L, 1L);
-        ScoreRuntimeOps.beginShadowSpill(st, env.level, meta, 0L, 0L); // clean frame (dirty == 0L)
-        env.sb.getOrCreateCalls = 0;
-        ScoreRuntimeOps.drainPendingSpillsForState(st);
-        assertEquals(0, st.spillDepth);
-        assertNull(env.sb.mcfjit$getActiveSpillState());
-        assertEquals(0, env.sb.getOrCreateCalls, "B-P2-3: Clean shadow spill drain MUST make 0 scoreboard writes");
-
-        int base = ScoreRuntimeOps.beginShadowSpill(st, env.level, meta, 1L, 1L); // depth==1 dirty
-        st.spillVals[base] = 123;
-        ScoreRuntimeOps.drainPendingSpillsForState(st);
-        assertEquals(0, st.spillDepth);
-        assertEquals(123, env.sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#sf"), writable).value());
 
         // D-P2-5: hasSelectedScore / getSelectedScore with snapshot=false
         TestStand s = addStand(env, new UUID(55L, 1L), 0, 64, 0, "sel");

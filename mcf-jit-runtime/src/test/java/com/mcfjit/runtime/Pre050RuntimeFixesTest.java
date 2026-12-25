@@ -7,13 +7,8 @@ import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.abi.MockRuntimeOps;
-import com.mcfjit.jit.abi.RuntimeAbiSpec;
-import com.mcfjit.jit.codegen.HiddenClassLoader;
 import org.junit.jupiter.api.Test;
 
-import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -22,8 +17,8 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * Targeted unit tests for pre-0.5.0 stabilization fixes in {@code :mcf-jit-runtime}:
  * <ul>
- *   <li><b>B-P0-1</b>: Shadow spill frame drain &amp; cleanup on exception unwind in
- *       {@code tryExecuteCompiledSlot}, {@code tryExecuteInternal}, and {@code invokeCalleeCompiled}</li>
+ *   <li><b>B-P0-1</b>: Pre-barrier promoted score flush persists across exception unwind in
+ *       {@code tryExecuteInternal} and {@code tryExecuteCompiledSlot}</li>
  *   <li><b>B-P0-3</b>: {@code macroTrampoline}, {@code macroTrampolineSlow}, and
  *       {@code interceptedMacroDispatch} propagate {@link ExecOutcome#MID_EXEC_FAILED} via
  *       {@link TieredCallSiteRuntime.CalleeExecutionFailure} without double execution or
@@ -35,29 +30,10 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class Pre050RuntimeFixesTest {
 
-    // Helper for synthetic compiled entry that leaks a shadow spill frame without a drain hook and throws
-    @SuppressWarnings("unused")
-    public static void leakSpillWithoutHookAndThrow(
-            JitExecState state, MockWorld level, MockEntity exec,
-            double x, double y, double z, float yaw, float pitch, int ctxFlags
-    ) {
-        int d = state.spillDepth;
-        state.spillSlotsMeta[d] = "leaked_meta";
-        state.spillDirtyMasks[d] = 1L;
-        state.spillPresentMasks[d] = 1L;
-        state.spillLevels[d] = level;
-        state.spillLevel = level;
-        state.spillHasNonDummy[d] = true;
-        state.nonDummyActiveCount++;
-        state.spillDepth = d + 1;
-        state.spillDrainHook = null;
-        throw new IllegalStateException("simulated crash with null spillDrainHook");
-    }
-
-    // ---- B-P0-1: Shadow spill frame drain on exception unwind ----
+    // ---- B-P0-1: Promoted scores flushed before crashing barrier persist on exception unwind ----
 
     @Test
-    void b_p0_1_tryExecuteInternalAndCompiledSlotDrainShadowSpillOnExceptionUnwind() {
+    void b_p0_1_tryExecuteInternalAndCompiledSlotPreserveFlushedScoresOnExceptionUnwind() {
         ResourceId crashFn1 = ResourceId.parse("bp01:crash_internal");
         ResourceId crashFn2 = ResourceId.parse("bp01:crash_slot");
         IrPack pack = new McFunctionParser.PackSourceBuilder()
@@ -77,7 +53,8 @@ class Pre050RuntimeFixesTest {
         Tier0FallbackInvoker<MockWorld, MockEntity> noopFallback =
                 (fnId, isMacro, st, lvl, ex, x, y, z, yaw, pitch, flags, args) -> {};
         RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
-                .pipeline(new IrPassPipeline(IrPassPipeline.Options.allEnabled().withFunctionInline(false)))
+                .pipeline(IrPassPipeline.allEnabled())
+                .enableCfgInlining(false)
                 .tier1Threshold(1)
                 .asyncCompileOpThreshold(1000)
                 .build();
@@ -87,28 +64,22 @@ class Pre050RuntimeFixesTest {
             rt.compileNow(crashFn1);
             rt.compileNow(crashFn2);
 
-            // 1. tryExecute (tryExecuteInternal) unwinds shadow spill frame via spillDrainHook!
             MockWorld w1 = new MockWorld();
             w1.setOpaqueHandler((world, rec) -> {
-                assertNotNull(world.getActiveSpillState(), "Shadow spill frame must be active during barrier");
-                throw new RuntimeException("barrier threw inside shadow spill frame");
+                throw new RuntimeException("barrier threw");
             });
             JitExecState st1 = new JitExecState();
             st1.remainingQuota = 1000;
             ExecOutcome out1 = rt.tryExecute(crashFn1, st1, w1, null, 0, 64, 0, 0f, 0f, 0);
 
             assertEquals(ExecOutcome.MID_EXEC_FAILED, out1);
-            assertEquals(0, st1.spillDepth, "tryExecuteInternal MUST drain leaked spillDepth on exception unwind");
-            assertNull(w1.getActiveSpillState(), "Scoreboard activeSpillState MUST be detached on unwind");
             assertEquals(42, w1.getScore("#x", "obj"),
-                    "Dirty promoted score written before crashing barrier MUST be flushed by unwind drain");
+                    "Dirty promoted score written before crashing barrier MUST be flushed");
 
-            // 2. tryExecuteCompiledSlot unwinds shadow spill frame via spillDrainHook!
             TieredCallSiteRuntime.FunctionSlot slot2 = rt.getCompiledSlot(crashFn2, false);
             assertNotNull(slot2);
             MockWorld w2 = new MockWorld();
             w2.setOpaqueHandler((world, rec) -> {
-                assertNotNull(world.getActiveSpillState());
                 throw new RuntimeException("barrier threw inside compiled slot");
             });
             JitExecState st2 = new JitExecState();
@@ -117,52 +88,8 @@ class Pre050RuntimeFixesTest {
                     slot2, st2, w2, null, 0, 64, 0, 0f, 0f, 0, null, (List<MacroParamSchema>) null);
 
             assertEquals(ExecOutcome.MID_EXEC_FAILED, out2);
-            assertEquals(0, st2.spillDepth, "tryExecuteCompiledSlot MUST drain leaked spillDepth on exception unwind");
-            assertNull(w2.getActiveSpillState(), "Scoreboard activeSpillState MUST be detached on slot unwind");
             assertEquals(77, w2.getScore("#y", "obj"),
-                    "Dirty promoted score written before crashing barrier MUST be flushed by slot unwind drain");
-        }
-    }
-
-    @Test
-    void b_p0_1_nullSpillDrainHookStillRestoresSpillDepthAndClearsLeakedRefs() throws Throwable {
-        ResourceId fnId = ResourceId.parse("bp01:null_hook");
-        IrPack pack = new McFunctionParser.PackSourceBuilder()
-                .dummyObjective("obj")
-                .function("bp01:null_hook", "scoreboard players set #x obj 1\n")
-                .build();
-        Tier0FallbackInvoker<MockWorld, MockEntity> noopFallback =
-                (id, isMacro, st, lvl, ex, x, y, z, yaw, pitch, flags, args) -> {};
-        RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec()).tier1Threshold(1).build();
-
-        MethodHandle mh = MethodHandles.lookup().findStatic(
-                Pre050RuntimeFixesTest.class,
-                "leakSpillWithoutHookAndThrow",
-                MethodType.methodType(void.class,
-                        JitExecState.class, MockWorld.class, MockEntity.class,
-                        double.class, double.class, double.class, float.class, float.class, int.class));
-        HiddenClassLoader.LoadedClass syntheticLoaded =
-                new HiddenClassLoader.LoadedClass(Pre050RuntimeFixesTest.class, mh, 64, 0);
-
-        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt =
-                     new TieredCallSiteRuntime<>(cfg, LazyFunctionProvider.fromStaticPack(pack), noopFallback)) {
-            TieredCallSiteRuntime.FunctionSlot slot = rt.installCompiledSlotForTest(fnId, false, syntheticLoaded, List.of());
-
-            MockWorld world = new MockWorld();
-            JitExecState st = new JitExecState();
-            st.remainingQuota = 1000;
-            int seqBefore = st.callbackSeq;
-
-            ExecOutcome out = rt.tryExecuteCompiledSlot(
-                    slot, st, world, null, 0, 64, 0, 0f, 0f, 0, null, (List<MacroParamSchema>) null);
-
-            assertEquals(ExecOutcome.MID_EXEC_FAILED, out);
-            assertEquals(0, st.spillDepth, "spillDepth MUST reset to savedSpillDepth even when spillDrainHook is null");
-            assertEquals(0, st.nonDummyActiveCount, "nonDummyActiveCount MUST be decremented for leaked frames");
-            assertNull(st.spillSlotsMeta[0], "Leaked frame metadata ref MUST be cleared");
-            assertNull(st.spillLevels[0], "Leaked frame level ref MUST be cleared");
-            assertNull(st.spillLevel, "spillLevel MUST be cleared when unwinding back to depth 0");
-            assertNotEquals(seqBefore, st.callbackSeq, "callbackSeq MUST bump when leaked frames are cleared");
+                    "Dirty promoted score written before crashing barrier MUST be flushed");
         }
     }
 
@@ -194,7 +121,8 @@ class Pre050RuntimeFixesTest {
                 };
 
         RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
-                .pipeline(new IrPassPipeline(IrPassPipeline.Options.allEnabled().withFunctionInline(false)))
+                .pipeline(IrPassPipeline.allEnabled())
+                .enableCfgInlining(false)
                 .tier1Threshold(1)
                 .asyncCompileOpThreshold(1000)
                 .build();

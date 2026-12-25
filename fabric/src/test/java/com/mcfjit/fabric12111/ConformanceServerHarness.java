@@ -289,9 +289,6 @@ final class ConformanceServerHarness {
         if (!(sb instanceof TrackableScoreboard)) {
             failures.add("MixinScoreboard (TrackableScoreboard) NOT applied!");
         }
-        if (!(sb instanceof ShadowSpillScoreboardAccess)) {
-            failures.add("MixinScoreboard (ShadowSpillScoreboardAccess) NOT applied!");
-        }
         EntityIndexAccess idx = EntityIndexRegistry.get(server.overworld());
         if (idx == null) {
             failures.add("MixinServerLevel (EntityIndexRegistry) NOT attached on overworld!");

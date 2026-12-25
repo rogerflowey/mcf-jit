@@ -89,16 +89,17 @@ final class CompilerP0P1AuditRegressionTest {
         }
     }
 
-    // ---- P0-04: FunctionInlinePass rejects callees with opaque/fallback return-capable intrinsics ----
+    // ---- P0-04: Layer-2 CFG inlining rejects callees with opaque/fallback return-capable intrinsics ----
 
     @Test
-    void p0_04_functionInlineRejectsOpaqueAndFallbackIntrinsics() {
+    void p0_04_cfgInliningRejectsOpaqueAndFallbackIntrinsics() {
         List<IrOp.Intrinsic> unsafeIntrinsics = List.of(
                 new IrOp.Intrinsic(OpRegistry.OPAQUE_ACTION, List.of(Expr.Const.ofString("return 1")), -1, 1),
-                new IrOp.Intrinsic(OpRegistry.VANILLA_ACTION_CMD, List.of(Expr.Const.ofObj(new Object()), Expr.FALSE, Expr.Const.ofObj(EffectSummary.PURE)), -1, 1),
+                new IrOp.Intrinsic(OpRegistry.VANILLA_ACTION_CMD, List.of(Expr.Const.ofObj(new Object()), Expr.FALSE, Expr.Const.ofObj(EffectSummary.OPAQUE_BARRIER)), -1, 1),
                 new IrOp.Intrinsic(OpRegistry.MACRO_TEMPLATE_LINE, List.of(Expr.Const.ofString("$return $(x)"), Expr.Const.ofObj(List.of()), Expr.Const.ofObj(EffectSummary.PURE)), -1, 1),
-                new IrOp.Intrinsic(OpRegistry.TEMPLATE_ACTION_CMD, List.of(Expr.Const.ofObj(new Object()), Expr.FALSE, Expr.Const.ofObj(EffectSummary.PURE)), -1, 1)
+                new IrOp.Intrinsic(OpRegistry.TEMPLATE_ACTION_CMD, List.of(Expr.Const.ofObj(new Object()), Expr.FALSE, Expr.Const.ofObj(EffectSummary.OPAQUE_BARRIER)), -1, 1)
         );
+        SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true, false, false, true);
         for (int i = 0; i < unsafeIntrinsics.size(); i++) {
             ResourceId calleeId = ResourceId.of("p004", "callee_" + i);
             ResourceId callerId = ResourceId.of("p004", "caller_" + i);
@@ -111,10 +112,11 @@ final class CompilerP0P1AuditRegressionTest {
                                     Expr.Const.ofInt(1), true, 2)),
                     ConstPool.EMPTY);
             IrPack pack = IrPack.builder().dummyObjective("s").addFunction(callee).addFunction(caller).build();
-            IrPack opt = new FunctionInlinePass().run(pack);
-            IrVerifier.assertValid(opt);
-            boolean stillCalls = opt.function(callerId).body().ops().stream()
-                    .anyMatch(op -> op instanceof IrOp.Call c && c.target().equals(new Callee.Direct(calleeId)));
+            LoweredFunction lf = lowerer.lower(caller, pack);
+            IrVerifier.assertValid(lf);
+            boolean stillCalls = lf.blocks().stream().flatMap(b -> b.instructions().stream())
+                    .anyMatch(inst -> inst instanceof LoweredInst.CallInst ci
+                            && ci.target().equals(new Callee.Direct(calleeId)));
             assertTrue(stillCalls, "Callee containing " + unsafeIntrinsics.get(i).desc().name() + " MUST NOT be inlined!");
         }
     }

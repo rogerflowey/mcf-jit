@@ -8,7 +8,6 @@ import com.mcfjit.ir.lower.LoweredFunction;
 import com.mcfjit.ir.lower.LoweredInst;
 import com.mcfjit.ir.lower.PromotedSlot;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
-import com.mcfjit.ir.lower.ShadowSpillPolicy;
 import com.mcfjit.ir.model.*;
 
 import java.util.ArrayList;
@@ -438,7 +437,7 @@ public final class ClusterPlanner {
 
     /**
      * Collects estimated deduplicated {@link ConstPool} keys not yet in {@code existing} into {@code delta},
-     * and returns the count of non-deduplicated entries (e.g. {@code ShadowSpillMeta}, prepacked static args).
+     * and returns the count of non-deduplicated entries (e.g. prepacked static args).
      */
     private static int collectConstKeys(LoweredFunction lf, Set<Object> existing, Set<Object> delta) {
         int nonDedup = 0;
@@ -449,12 +448,6 @@ public final class ClusterPlanner {
             List<LoweredInst> insts = block.instructions();
             for (int i = 0; i < insts.size(); i++) {
                 LoweredInst inst = insts.get(i);
-                if (!lf.promotedSlots().isEmpty()) {
-                    ShadowSpillPolicy.BarrierWindow win = ShadowSpillPolicy.matchWindowAt(insts, i);
-                    if (win != null) {
-                        nonDedup++; // ShadowSpillMeta entry
-                    }
-                }
                 if (inst instanceof LoweredInst.WriteStateInst ws) {
                     collectLocConstKeys(ws.target(), existing, delta);
                     collectExprConstKeys(ws.value(), existing, delta);

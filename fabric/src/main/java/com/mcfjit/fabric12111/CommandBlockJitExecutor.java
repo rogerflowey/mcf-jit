@@ -1,20 +1,7 @@
 package com.mcfjit.fabric12111;
 
 import com.mcfjit.fabric12111.mixin.AccessorCommandSourceStack;
-import com.mcfjit.frontend.FrontendOps;
-import com.mcfjit.frontend.VanillaCommandPayload;
-import com.mcfjit.frontend.lift.BrigadierToIrLifter;
-import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
-import com.mcfjit.ir.analysis.AnalysisManager;
-import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
-import com.mcfjit.ir.analysis.EffectAnalyzer;
-import com.mcfjit.ir.lower.SemanticToCfgLowerer;
-import com.mcfjit.ir.model.*;
-import com.mcfjit.ir.pass.IrPassPipeline;
-import com.mcfjit.ir.verify.IrVerifier;
-import com.mcfjit.jit.abi.JitExecState;
-import com.mcfjit.jit.codegen.HiddenClassLoader;
-import com.mcfjit.jit.codegen.McfBytecodeCompiler;
+import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.runtime.BoundedReadCache;
 import com.mcfjit.runtime.ExecOutcome;
 import com.mcfjit.runtime.TieredCallSiteRuntime;
@@ -37,10 +24,8 @@ import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
-import net.minecraft.commands.arguments.EntityAnchorArgument;
 import net.minecraft.commands.execution.CustomCommandExecutor;
 import net.minecraft.commands.execution.ExecutionContext;
-import net.minecraft.commands.execution.tasks.BuildContexts;
 import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.commands.functions.MacroFunction;
 import net.minecraft.network.chat.ClickEvent;
@@ -51,12 +36,13 @@ import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.Style;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.ServerFunctionLibrary;
 import net.minecraft.server.ServerFunctionManager;
 import net.minecraft.server.commands.FunctionCommand;
-import net.minecraft.server.level.ServerLevel;
 //? if >=1.21.11 {
 import net.minecraft.server.permissions.PermissionSet;
+//? } else {
+//import net.minecraft.world.phys.Vec2;
+//import net.minecraft.world.phys.Vec3;
 //? }
 //? if >=1.21.2 {
 import net.minecraft.util.profiling.Profiler;
@@ -64,38 +50,29 @@ import net.minecraft.util.profiling.Profiler;
 //import net.minecraft.util.profiling.InactiveProfiler;
 //? }
 import net.minecraft.util.profiling.ProfilerFiller;
-import net.minecraft.world.entity.Entity;
-import net.minecraft.world.phys.Vec2;
-import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
-import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Field;
-import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
- * First-class deduplicated two-level compilation &amp; zero-reparse executor for
- * {@link net.minecraft.world.level.BaseCommandBlock} (MC 1.20.4–1.21.11).
+ * Deduplicated fast executor for {@link net.minecraft.world.level.BaseCommandBlock} (MC 1.20.4–1.21.11):
  * <ul>
  *   <li><b>Per-block intrinsic inline cache</b> ({@link CommandBlockJitCacheAccess}): steady-state
  *       repeating command blocks execute with zero map lookup, zero Brigadier parse, and automatic
- *       invalidation on {@code setCommand}, {@code load}, {@code /reload}, and scoreboard objective deopt.</li>
+ *       invalidation on {@code setCommand}, {@code load}, and {@code /reload}.</li>
  *   <li><b>Level 1A (Direct Function Fast-Path)</b>: plain {@code function <id>} command blocks
  *       bypass {@code ExecutionContext}/{@code BuildContexts}/{@code FunctionCommand} and invoke
  *       MCF-JIT compiled functions directly while emitting 100% bit-exact {@code lastOutput},
  *       admin broadcasts, and {@code successCount}.</li>
- *   <li><b>Level 1B (Full MCF-JIT Bytecode Compilation)</b>: hot silent command blocks
- *       ({@code isOutputSuppressed(source)}) are lifted directly from their cached {@link ContextChain}
- *       through MCF-JIT's Brigadier &rarr; Orthogonal IR v2 ({@link StoreMode#COUNT_SUCCESS}) &rarr;
- *       {@link McfBytecodeCompiler} pipeline for exact {@code successCount} parity at native JVM speed.</li>
  *   <li><b>Level 2 (Universal Zero-Reparse Cached {@link ContextChain})</b>: every command block
  *       (including output-tracking blocks, modded commands, and cached syntax errors) parses at most
- *       once per {@code (normalizedCommand, permKey)} inside a bounded 4096-entry cache and executes
- *       via {@link Commands#executeCommandInContext}.</li>
+ *       once per {@code (normalizedCommand, permKey)} with a detached parse source inside a bounded
+ *       4096-entry cache and executes via {@link Commands#executeCommandInContext}.</li>
  * </ul>
  */
 public final class CommandBlockJitExecutor {
@@ -103,10 +80,6 @@ public final class CommandBlockJitExecutor {
     /** Bounded per-server deduplication cache cap preventing leaks from self-modifying command blocks. */
     public static final int MAX_CACHE_ENTRIES = 4096;
 
-    /** Default silent execution warmup threshold before promoting a command block to Level 1B JIT bytecode. */
-    public static final int DEFAULT_LEVEL1_THRESHOLD = ServerJitManager.T1_THRESHOLD;
-
-    private static final AtomicLong SYNTHETIC_ID_SEQ = new AtomicLong(0L);
     private static final Mc121ArgUnpacker DEFAULT_PERM_UNPACKER = new Mc121ArgUnpacker();
     @Nullable
     private static final Field F_CSS_SOURCE = findCssSourceField();
@@ -114,7 +87,7 @@ public final class CommandBlockJitExecutor {
     private record CacheKey(String normalizedCommand, @Nullable Object permKey) {}
 
     /**
-     * Deduplicated compiled/parsed entry for one {@code (normalizedCommand, permKey)} pair within an epoch.
+     * Deduplicated parsed entry for one {@code (normalizedCommand, permKey)} pair within an epoch.
      */
     public static final class CompiledCommandEntry {
         final long epoch;
@@ -123,10 +96,6 @@ public final class CommandBlockJitExecutor {
         @Nullable final ContextChain<CommandSourceStack> chain;
         @Nullable final CommandSyntaxException syntaxError;
         @Nullable final net.minecraft.resources.Identifier directFunctionId;
-        volatile @Nullable MethodHandle compiledSilentHandle;
-        /** 0 = eligible/uncompiled, 1 = compiled Level 1B active, -1 = permanently ineligible/demoted. */
-        volatile int silentCompileState;
-        final AtomicInteger silentExecCount = new AtomicInteger(0);
 
         CompiledCommandEntry(
                 long epoch,
@@ -142,23 +111,17 @@ public final class CommandBlockJitExecutor {
             this.chain = chain;
             this.syntaxError = syntaxError;
             this.directFunctionId = directFunctionId;
-            if (chain == null) {
-                this.silentCompileState = -1;
-            }
         }
 
         public boolean isSyntaxError() { return syntaxError != null; }
-        public boolean isCompiledSilent() { return compiledSilentHandle != null; }
         public String normalizedCommand() { return normalizedCommand; }
     }
 
     private final ServerJitManager mgr;
     private final BoundedReadCache<CacheKey, CompiledCommandEntry> cache = new BoundedReadCache<>(MAX_CACHE_ENTRIES);
     private final AtomicLong epoch = new AtomicLong(1L);
-    private final Set<String> assumedDummyObjectives = ConcurrentHashMap.newKeySet();
 
     private volatile boolean enabled = !"false".equalsIgnoreCase(System.getProperty("mcfjit.enabled"));
-    private volatile int level1Threshold = DEFAULT_LEVEL1_THRESHOLD;
 
     // Telemetry counters
     private final LongAdder totalExecutions = new LongAdder();
@@ -166,10 +129,8 @@ public final class CommandBlockJitExecutor {
     private final LongAdder dedupCacheHits = new LongAdder();
     private final LongAdder parseCount = new LongAdder();
     private final LongAdder level1FunctionHits = new LongAdder();
-    private final LongAdder level1JitHits = new LongAdder();
     private final LongAdder level2Hits = new LongAdder();
     private final LongAdder syntaxErrorHits = new LongAdder();
-    private final AtomicInteger compiledSilentCount = new AtomicInteger(0);
 
     CommandBlockJitExecutor(ServerJitManager mgr) {
         this.mgr = Objects.requireNonNull(mgr, "mgr");
@@ -180,8 +141,6 @@ public final class CommandBlockJitExecutor {
     public long epoch() { return epoch.get(); }
     public boolean isEnabled() { return enabled && mgr.isEnabled() && !mgr.isClosed(); }
     public void setEnabled(boolean enabled) { this.enabled = enabled; }
-    public int level1Threshold() { return level1Threshold; }
-    public void setLevel1Threshold(int threshold) { this.level1Threshold = Math.max(1, threshold); }
 
     public int cacheSize() { return cache.size(); }
     public long totalExecutions() { return totalExecutions.sum(); }
@@ -189,33 +148,17 @@ public final class CommandBlockJitExecutor {
     public long dedupCacheHits() { return dedupCacheHits.sum(); }
     public long parseCount() { return parseCount.sum(); }
     public long level1FunctionHits() { return level1FunctionHits.sum(); }
-    public long level1JitHits() { return level1JitHits.sum(); }
     public long level2Hits() { return level2Hits.sum(); }
     public long syntaxErrorHits() { return syntaxErrorHits.sum(); }
-    public int compiledSilentCount() { return compiledSilentCount.get(); }
 
     void onReload() {
         epoch.incrementAndGet();
         cache.clear();
-        assumedDummyObjectives.clear();
-        compiledSilentCount.set(0);
-    }
-
-    void onScoreboardAssumptionChanged(@Nullable String objectiveName) {
-        boolean global = (objectiveName == null || objectiveName.isEmpty());
-        if (global || assumedDummyObjectives.contains(objectiveName)) {
-            epoch.incrementAndGet();
-            cache.clear();
-            assumedDummyObjectives.clear();
-            compiledSilentCount.set(0);
-        }
     }
 
     void close() {
         epoch.incrementAndGet();
         cache.clear();
-        assumedDummyObjectives.clear();
-        compiledSilentCount.set(0);
     }
 
     // ---- Primary Entrypoint (Invoked by MixinBaseCommandBlock & Tests) ----
@@ -268,7 +211,7 @@ public final class CommandBlockJitExecutor {
             }
         }
         if (entry == null) {
-            entry = exec.resolveOrCompile(commands, source, rawCommand, permKey, curEpoch);
+            entry = exec.resolveOrParse(commands, source, rawCommand, permKey, curEpoch);
             if (entry == null) {
                 return false;
             }
@@ -296,7 +239,7 @@ public final class CommandBlockJitExecutor {
 
     // ---- Deduplicated Resolution & Parsing ----
 
-    CompiledCommandEntry resolveOrCompile(
+    CompiledCommandEntry resolveOrParse(
             Commands commands,
             CommandSourceStack source,
             String rawCommand,
@@ -343,7 +286,7 @@ public final class CommandBlockJitExecutor {
         return entry;
     }
 
-    // ---- Execution Dispatch (Level 1A -> Level 1B -> Level 2) ----
+    // ---- Execution Dispatch (Level 1A -> Level 2) ----
 
     void execute(CompiledCommandEntry entry, CommandSourceStack source) {
         totalExecutions.increment();
@@ -362,18 +305,11 @@ public final class CommandBlockJitExecutor {
             return;
         }
 
-        boolean canDirectExecute = ServerJitManager.currentVanillaExecutionContext() == null
-                && !mgr.isAtSafeStackDepth();
-
         // Level 1A: Direct plain `function <id>` fast-path (bit-exact for BOTH trackOutput=true & false!)
-        if (canDirectExecute && entry.directFunctionId != null
+        if (entry.directFunctionId != null
+                && ServerJitManager.currentVanillaExecutionContext() == null
+                && !mgr.isAtSafeStackDepth()
                 && tryExecuteDirectFunction(entry, source)) {
-            return;
-        }
-
-        // Level 1B: Full MCF-JIT bytecode compilation for hot silent command blocks
-        if (canDirectExecute && entry.silentCompileState >= 0 && isOutputSuppressed(source)
-                && tryExecuteSilentJit(entry, source)) {
             return;
         }
 
@@ -424,8 +360,6 @@ public final class CommandBlockJitExecutor {
                 return false;
             }
         }
-
-        ScoreRuntimeOps.drainIfActive(source.getLevel().getScoreboard());
 
         // Match Vanilla FunctionCommand$FunctionCustomExecutor.runGuarded + queueFunctionsNoReturn:
         // 1. Emit `commands.function.scheduled.single` (no-op when output suppressed).
@@ -484,344 +418,6 @@ public final class CommandBlockJitExecutor {
         } finally {
             profiler.pop();
         }
-    }
-
-    // ---- Level 1B: Full MCF-JIT Compilation for Silent Command Blocks ----
-
-    private boolean tryExecuteSilentJit(CompiledCommandEntry entry, CommandSourceStack source) {
-        MethodHandle mh = entry.compiledSilentHandle;
-        if (mh == null) {
-            if (entry.silentCompileState != 0 || entry.chain == null) {
-                return false;
-            }
-            if (entry.silentExecCount.incrementAndGet() < level1Threshold) {
-                return false;
-            }
-            mh = compileSilentCommandBlock(entry, source);
-            if (mh == null) {
-                return false;
-            }
-        }
-
-        ServerLevel level = source.getLevel();
-        if (level == null) {
-            return false;
-        }
-        ScoreRuntimeOps.drainIfActive(level.getScoreboard());
-
-        Entity executor = source.getEntity();
-        Vec3 pos = source.getPosition();
-        Vec2 rot = source.getRotation();
-        int ctxFlags = source.getAnchor() == EntityAnchorArgument.Anchor.EYES
-                ? AnchorKind.EYES.flagBit() : AnchorKind.FEET.flagBit();
-
-        CommandSourceStack silentBase = source.withSuppressedOutput().withCallback(CommandResultCallback.EMPTY);
-        ProfilerFiller profiler = activeProfiler(source);
-        profiler.push(() -> "/" + entry.normalizedCommand);
-        JitExecState state = mgr.borrowState(level, null, silentBase);
-        try {
-            if (state.remainingQuota < 1) {
-                state.remainingQuota = 1;
-            }
-            state.successCount = 0;
-            mh.invokeExact(state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags);
-            int count = state.successCount;
-            if (count > 0) {
-                CommandResultCallback cb = source.callback();
-                if (cb != null && cb != CommandResultCallback.EMPTY) {
-                    for (int i = 0; i < count; i++) {
-                        cb.onSuccess(1);
-                    }
-                }
-            }
-            level1JitHits.increment();
-            return true;
-        } catch (VirtualMachineError vme) {
-            throw vme;
-        } catch (Throwable t) {
-            // Permanently demote future executions; NEVER re-execute partially completed side effects!
-            entry.compiledSilentHandle = null;
-            entry.silentCompileState = -1;
-            ServerJitManager.LOGGER.error(
-                    "Command-block Level-1 JIT execution failed for '/{}', falling back to cached ContextChain",
-                    entry.normalizedCommand, t);
-            return true;
-        } finally {
-            mgr.releaseState(state, null);
-            profiler.pop();
-        }
-    }
-
-    @Nullable
-    private MethodHandle compileSilentCommandBlock(CompiledCommandEntry entry, CommandSourceStack source) {
-        synchronized (entry) {
-            if (entry.compiledSilentHandle != null) {
-                return entry.compiledSilentHandle;
-            }
-            if (entry.silentCompileState != 0 || entry.chain == null) {
-                return null;
-            }
-            long expectedEpoch = entry.epoch;
-            if (this.epoch.get() != expectedEpoch || mgr.isClosed()) {
-                return null;
-            }
-            try {
-                IdentityHashMap<Object, String> slices = new IdentityHashMap<>(8);
-                Mc121ArgUnpacker.indexPlainChainSlices(entry.chain, slices);
-                Mc121ArgUnpacker unpacker = mgr.activeArgUnpacker().withSliceIndex(slices);
-
-                long objSnapStamp = mgr.runtime().currentObjectiveChangeStamp();
-                Map<String, ObjectiveKind> objKinds = mgr.snapshotObjectiveKinds();
-                BrigadierToIrLifter.LiftOptions liftOpts = new BrigadierToIrLifter.LiftOptions(
-                        Map.of(), mgr::resolvePredicate, JsonPredicateLowerer.DEFAULT);
-                BuildContexts.Unbound<CommandSourceStack> unboundAction =
-                        new BuildContexts.Unbound<>(entry.normalizedCommand, entry.chain);
-                Region body = new BrigadierToIrLifter().liftPlainCommand(
-                        entry.chain, unboundAction, entry.normalizedCommand, 1, unpacker, liftOpts, true);
-
-                if (!isEligibleForSilentJit(body, mgr.library(), entry.permKey)) {
-                    entry.silentCompileState = -1;
-                    return null;
-                }
-
-                int accLocalId = findMaxLocalId(body) + 1;
-                Region wrapped = Region.of(new IrOp.CaptureResult(
-                        StoreMode.COUNT_SUCCESS,
-                        new StateLoc.Local(accLocalId, ValueType.INT),
-                        body,
-                        1
-                ));
-                ResourceId syntheticId = ResourceId.of("mcfjit_cb", "cb_" + SYNTHETIC_ID_SEQ.incrementAndGet());
-                IrFunction rawFn = new IrFunction(
-                        syntheticId,
-                        FunctionKind.PLAIN,
-                        List.of(),
-                        wrapped,
-                        ConstPool.EMPTY,
-                        "command_block/" + syntheticId.path(),
-                        List.of(entry.normalizedCommand)
-                );
-
-                IrPack rawPack = mgr.buildClosurePackForExternalIr(rawFn, objKinds);
-                Set<String> assumedDummies = IrTraversal.collectAssumedDummyObjectives(rawPack, syntheticId);
-                if (!assumedDummies.isEmpty()) {
-                    assumedDummyObjectives.addAll(assumedDummies);
-                    if (mgr.runtime().hasObjectiveChangedSince(assumedDummies, objSnapStamp)) {
-                        return null;
-                    }
-                }
-
-                boolean verify = ServerJitManager.isVerifyEnabled();
-                IrPack optPack = verify
-                        ? IrPassPipeline.structuralOnly().runWithStats(rawPack, syntheticId, new AnalysisManager(), true).pack()
-                        : IrPassPipeline.structuralOnly().runForFunction(rawPack, syntheticId, new AnalysisManager());
-                IrFunction optFn = optPack.function(syntheticId);
-                if (optFn == null) {
-                    entry.silentCompileState = -1;
-                    return null;
-                }
-
-                EffectAnalyzer effects = new EffectAnalyzer(optPack);
-                ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(optPack, effects);
-                SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true)
-                        .withCfgInlining(!mgr.runtime().config().strictQuota());
-                McfBytecodeCompiler compiler = new McfBytecodeCompiler(
-                        ServerJitManager.ABI, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES);
-                McfBytecodeCompiler.CompiledArtifact art = compiler.compileFunction(
-                        optFn, optPack, lowerer, effects, liveness, mgr.runtime());
-
-                if (verify) {
-                    if (art.lowered() != null) {
-                        IrVerifier.assertValid(art.lowered());
-                    }
-                    HiddenClassLoader.verifyBytecode(art.bytecode(), CommandBlockJitExecutor.class.getClassLoader());
-                }
-                if (this.epoch.get() != expectedEpoch || mgr.isClosed()) {
-                    return null;
-                }
-
-                ConstPool linkedPool = linkConstPool(art.constPool());
-                HiddenClassLoader.LoadedClass loaded = HiddenClassLoader.defineHidden(
-                        art.bytecode(), linkedPool, art.entryMethodName(), ServerJitManager.ABI.plainMethodType());
-                MethodHandle mh = loaded.entryHandle();
-                entry.compiledSilentHandle = mh;
-                entry.silentCompileState = 1;
-                compiledSilentCount.incrementAndGet();
-                return mh;
-            } catch (VirtualMachineError vme) {
-                throw vme;
-            } catch (IrVerifier.IrVerificationException | AssertionError ve) {
-                mgr.recordVerifyFailure("cb:" + entry.normalizedCommand, ve);
-                entry.silentCompileState = -1;
-                if (HiddenClassLoader.isGlobalVerifyFailFast()) {
-                    throw ve;
-                }
-                return null;
-            } catch (Throwable t) {
-                ServerJitManager.LOGGER.debug(
-                        "Command-block Level-1 JIT declined for '/{}': {}", entry.normalizedCommand, t.toString());
-                entry.silentCompileState = -1;
-                return null;
-            }
-        }
-    }
-
-    private boolean isEligibleForSilentJit(
-            @Nullable Region body,
-            @Nullable ServerFunctionLibrary library,
-            @Nullable Object permKey
-    ) {
-        if (body == null || body.isEmpty()) {
-            return false;
-        }
-        // Single whole-chain VANILLA_ACTION fallback gains nothing over Level 2 cached ContextChain!
-        if (body.ops().size() == 1
-                && body.ops().get(0) instanceof IrOp.Intrinsic intr
-                && intr.desc() == FrontendOps.VANILLA_ACTION) {
-            return false;
-        }
-        boolean[] hasVanillaAction = new boolean[1];
-        if (!checkRegionEligible(body, library, hasVanillaAction)) {
-            return false;
-        }
-        if (hasVanillaAction[0]) {
-            CommandSourceStack fnComp = CommandDispatchRuntimeOps.createFunctionCompileSource(mgr.server(), mgr.caches());
-            if (fnComp != null && !samePermKey(permissionKeyOf(fnComp), permKey)) {
-                // Exotic function-permission-level != command-block permission -> stay on Level 2
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private boolean checkRegionEligible(
-            Region region,
-            @Nullable ServerFunctionLibrary library,
-            boolean[] hasVanillaAction
-    ) {
-        for (IrOp op : region.ops()) {
-            if (op instanceof IrOp.Return) {
-                // Top-level /return in a command block: rare; Level 2 preserves exact top-frame BuildContexts semantics
-                return false;
-            }
-            if (op instanceof IrOp.Call call) {
-                //? if <1.20.5 {
-                //// In MC 1.20.4 (MC-267262), non-silent FunctionCommand converts /return fail into onSuccess(0).
-                //// Keep `execute ... run function` on Level 2 cached ContextChain on 1.20.4 for 100% parity.
-                //if (true) {
-                //    return false;
-                //}
-                //? }
-                if (library == null) {
-                    return false;
-                }
-                switch (call.target()) {
-                    case Callee.Direct d -> {
-                        Optional<CommandFunction<CommandSourceStack>> opt =
-                                library.getFunction(mgr.caches().toMcId(d.target()));
-                        if (opt.isEmpty() || opt.get() instanceof MacroFunction<?>) {
-                            return false;
-                        }
-                    }
-                    case Callee.Tag t -> {
-                        Collection<CommandFunction<CommandSourceStack>> fns =
-                                library.getTag(mgr.caches().toMcId(t.tagId()));
-                        if (fns.isEmpty()) {
-                            return false;
-                        }
-                        for (CommandFunction<CommandSourceStack> f : fns) {
-                            if (f instanceof MacroFunction<?>) {
-                                return false;
-                            }
-                        }
-                    }
-                    case Callee.ParamMacro pm -> {
-                        Optional<CommandFunction<CommandSourceStack>> opt =
-                                library.getFunction(mgr.caches().toMcId(pm.target()));
-                        if (opt.isEmpty()) {
-                            return false;
-                        }
-                    }
-                    case Callee.DynamicMacro ignored -> {
-                        return false;
-                    }
-                    case Callee.TagMacro ignored -> {
-                        return false;
-                    }
-                    case Callee.DynamicTarget ignored -> {
-                        return false;
-                    }
-                }
-            } else if (op instanceof IrOp.Intrinsic intr) {
-                if (intr.desc() == FrontendOps.VANILLA_ACTION) {
-                    if (intr.args().isEmpty()
-                            || !(intr.args().get(0) instanceof Expr.Const con)
-                            || !(con.value() instanceof VanillaCommandPayload payload)
-                            || !(payload.contextChainOrTemplate() instanceof ContextChain<?> leafChain)) {
-                        return false;
-                    }
-                    // Only single-stage non-CustomCommandExecutor leaf actions guarantee <= 1 callback firing!
-                    if (leafChain.getStage() != ContextChain.Stage.EXECUTE || leafChain.nextStage() != null) {
-                        return false;
-                    }
-                    Command<?> leafCmd = leafChain.getTopContext() != null
-                            ? leafChain.getTopContext().getCommand() : null;
-                    if (leafCmd == null || leafCmd instanceof CustomCommandExecutor<?>) {
-                        return false;
-                    }
-                    hasVanillaAction[0] = true;
-                } else if (intr.desc() == OpRegistry.CALL_FUNCTION_PRED) {
-                    if (library == null || intr.args().isEmpty()
-                            || !(intr.args().get(0) instanceof Expr.Const con)
-                            || !(con.value() instanceof Callee callee)) {
-                        return false;
-                    }
-                    if (callee instanceof Callee.Direct d) {
-                        Optional<CommandFunction<CommandSourceStack>> opt =
-                                library.getFunction(mgr.caches().toMcId(d.target()));
-                        if (opt.isEmpty() || opt.get() instanceof MacroFunction<?>) {
-                            return false;
-                        }
-                    } else if (callee instanceof Callee.Tag t) {
-                        Collection<CommandFunction<CommandSourceStack>> fns =
-                                library.getTag(mgr.caches().toMcId(t.tagId()));
-                        for (CommandFunction<CommandSourceStack> f : fns) {
-                            if (f instanceof MacroFunction<?>) {
-                                return false;
-                            }
-                        }
-                    } else {
-                        return false;
-                    }
-                }
-            }
-            for (Region child : op.childRegions()) {
-                if (!checkRegionEligible(child, library, hasVanillaAction)) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    private ConstPool linkConstPool(ConstPool pool) {
-        ServerRuntimeCaches caches = mgr.caches();
-        return pool.map(entry -> {
-            if (mgr.isClosed()) return entry;
-            Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
-            if (linked != entry) return linked;
-            linked = ScoreRuntimeOps.linkConstPoolEntry(entry);
-            if (linked != entry) return linked;
-            linked = SelectorRuntimeOps.linkConstPoolEntry(caches, entry);
-            if (linked != entry) return linked;
-            linked = EntityRuntimeOps.linkConstPoolEntry(caches, entry);
-            if (linked != entry) return linked;
-            linked = BlockRuntimeOps.linkConstPoolEntry(caches, entry);
-            if (linked != entry) return linked;
-            linked = PredicateRuntimeBridge.linkConstPoolEntry(caches, entry);
-            if (linked != entry) return linked;
-            return NbtRuntimeOps.linkConstPoolEntry(caches, entry);
-        });
     }
 
     // ---- Level 2: Universal Zero-Reparse Cached ContextChain Execution ----
@@ -968,26 +564,6 @@ public final class CommandBlockJitExecutor {
         //        CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, null, permLevel,
         //        "", CommonComponents.EMPTY, null, null);
         //? }
-    }
-
-    private static int findMaxLocalId(Region region) {
-        int max = 0;
-        for (IrOp op : region.ops()) {
-            if (op instanceof IrOp.ForEachEntity f) {
-                if (f.elemLocal() > max) max = f.elemLocal();
-            } else if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Local l) {
-                if (l.id() > max) max = l.id();
-            } else if (op instanceof IrOp.Intrinsic intr && intr.dstLocal() > max) {
-                max = intr.dstLocal();
-            } else if (op instanceof IrOp.CaptureResult cr && cr.sink() instanceof StateLoc.Local l) {
-                if (l.id() > max) max = l.id();
-            }
-            for (Region child : op.childRegions()) {
-                int cmax = findMaxLocalId(child);
-                if (cmax > max) max = cmax;
-            }
-        }
-        return max;
     }
 
     private static ProfilerFiller activeProfiler(CommandSourceStack source) {

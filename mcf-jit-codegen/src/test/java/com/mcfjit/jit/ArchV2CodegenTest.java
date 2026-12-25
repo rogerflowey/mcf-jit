@@ -128,12 +128,6 @@ public class ArchV2CodegenTest {
         public static int checkScoreCompareSlot(MockWorld level, MockEntity e, double x, double y, double z, Object lh, Object lo, int cmp, Object rh, Object ro) {
             return MockRuntimeOps.checkScoreCompareSlot(level, e, x, y, z, lh, lo, cmp, rh, ro);
         }
-        public static int beginShadowSpill(JitExecState s, MockWorld l, Object meta, long dirtyF, long present) {
-            return MockRuntimeOps.beginShadowSpill(s, l, meta, dirtyF, present);
-        }
-        public static boolean endShadowSpill(JitExecState s, MockWorld l, int seqBefore, int base) {
-            return MockRuntimeOps.endShadowSpill(s, l, seqBefore, base);
-        }
         public static void scoreOpComplex(JitExecState s, MockWorld l, MockEntity e, double x, double y, double z,
                                           Object d, int op, Object rhs, Object[] ma, Object pn) {
             MockRuntimeOps.scoreOpComplex(s, l, e, x, y, z, d, op, rhs, ma, pn);

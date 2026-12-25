@@ -91,7 +91,8 @@ class Layer2DirectMacroAndPredRuntimeTest {
         RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .asyncCompileOpThreshold(1000)
-                .pipeline(new IrPassPipeline(IrPassPipeline.Options.structuralOnly().withFunctionInline(false)))
+                .enableCfgInlining(false)
+                .pipeline(IrPassPipeline.structuralOnly())
                 .build();
 
         MethodHandle spyMh = MethodHandles.lookup().findStatic(
@@ -176,7 +177,8 @@ class Layer2DirectMacroAndPredRuntimeTest {
         RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(1)
                 .asyncCompileOpThreshold(1000)
-                .pipeline(new IrPassPipeline(IrPassPipeline.Options.structuralOnly().withFunctionInline(false)))
+                .enableCfgInlining(false)
+                .pipeline(IrPassPipeline.structuralOnly())
                 .build();
 
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(

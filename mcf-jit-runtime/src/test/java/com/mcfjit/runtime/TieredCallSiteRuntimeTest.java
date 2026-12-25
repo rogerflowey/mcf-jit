@@ -120,7 +120,8 @@ public class TieredCallSiteRuntimeTest {
 
         RuntimeConfig cfg = RuntimeConfig.builder(MockRuntimeOps.abiSpec())
                 .tier1Threshold(3)
-                .pipeline(new IrPassPipeline(IrPassPipeline.Options.structuralOnly().withFunctionInline(false)))
+                .enableCfgInlining(false)
+                .pipeline(IrPassPipeline.structuralOnly())
                 .verifyBytecodeOnCompile(true)
                 .build();
 

@@ -30,22 +30,6 @@ public final class JitExecState {
     }
 
     /**
-     * Adapter-registered exception-unwind drain hook (zero {@code net.minecraft.*} imports!):
-     * invoked automatically by {@link #scrub()} / {@link #reset(int, int, boolean)} whenever
-     * {@link #spillDepth} is still {@code > 0} so an uncaught exception can NEVER leave a dangling
-     * {@code activeSpillState} sentinel on {@code ServerScoreboard}.
-     */
-    @FunctionalInterface
-    public interface SpillDrainHook {
-        void drainPendingSpillsForState(JitExecState state);
-    }
-
-    /** Initial pooled value-buffer capacity for Stage 3B Shadow Spill Frames. */
-    public static final int DEFAULT_SPILL_VALS_CAP = 64;
-    /** Maximum active Stage 3B Shadow Spill Frame nesting depth before eager drain fallback. */
-    public static final int MAX_SHADOW_SPILL_DEPTH = 16;
-
-    /**
      * Default safe JVM call-stack depth before non-tail function calls trampoline onto
      * the shared heap-backed execution queue (ADR-3), eliminating {@link StackOverflowError}
      * up to the full 65,536 command quota.
@@ -157,36 +141,6 @@ public final class JitExecState {
     /** Current nesting depth inside {@link #mutableCssPool}. */
     public int mutableCssDepth;
 
-    // Stage 3B: Pooled zero-allocation Shadow Spill Frame + callbackSeq optimistic reload guard
-    /** Monotonic counter bumped on every shadow-spill drain / external scoreboard or function callback. */
-    public int callbackSeq;
-    /** Pooled flat value buffer storing dirty promoted slot values for all active shadow frames. */
-    public int[] spillVals = new int[DEFAULT_SPILL_VALS_CAP];
-    /** Active shadow frame metadata ({@link ShadowSpillMeta} or adapter-linked wrapper, 0 alloc). */
-    public Object[] spillSlotsMeta = new Object[MAX_SHADOW_SPILL_DEPTH];
-    /** Active shadow frame dirty bitmasks ({@code dirtyMask & flushMask}). */
-    public long[] spillDirtyMasks = new long[MAX_SHADOW_SPILL_DEPTH];
-    /** Active shadow frame presence bitmasks (bit=1 -> setNamedScore; bit=0 with dirty=1 -> resetNamedScore). */
-    public long[] spillPresentMasks = new long[MAX_SHADOW_SPILL_DEPTH];
-    /** Base offset into {@link #spillVals} for each active shadow frame. */
-    public int[] spillBases = new int[MAX_SHADOW_SPILL_DEPTH];
-    /** Number of slots reserved in {@link #spillVals} for each active shadow frame. */
-    public int[] spillCounts = new int[MAX_SHADOW_SPILL_DEPTH];
-    /** Current nesting depth of active shadow spill frames ({@code 0..MAX_SHADOW_SPILL_DEPTH}). */
-    public int spillDepth;
-    /** Active count of shadow frames containing any non-DUMMY or unknown objective (counter for clean nested pop). */
-    public int nonDummyActiveCount;
-    /** Active level reference for shadow spill draining (nulled on pop/drain/scrub — ADR-7). */
-    public Object spillLevel;
-    /** Saved previous scoreboard {@code activeSpillState} sentinel per nested shadow frame. */
-    public Object[] spillPrevSentinels = new Object[MAX_SHADOW_SPILL_DEPTH];
-    /** Per-frame level reference for cross-dimension nested shadow frames (nulled on pop/drain/scrub). */
-    public Object[] spillLevels = new Object[MAX_SHADOW_SPILL_DEPTH];
-    /** Per-frame non-DUMMY objective flag so pop cleanly decrements {@link #nonDummyActiveCount}. */
-    public boolean[] spillHasNonDummy = new boolean[MAX_SHADOW_SPILL_DEPTH];
-    /** Adapter-registered unwind drain hook invoked if {@link #scrub()} observes {@code spillDepth > 0}. */
-    public SpillDrainHook spillDrainHook;
-
     public JitExecState() {
         reset(65536, 65536, false);
     }
@@ -271,103 +225,6 @@ public final class JitExecState {
         this.cachedEffectivePermKey = null;
     }
 
-    /** Ensures {@link #spillVals} can hold at least {@code needed} ints, growing geometrically only on demand. */
-    public int[] ensureSpillValsCapacity(int needed) {
-        int[] cur = this.spillVals;
-        if (needed <= cur.length) {
-            return cur;
-        }
-        int newCap = Math.max(needed, cur.length << 1);
-        int[] grown = new int[newCap];
-        System.arraycopy(cur, 0, grown, 0, cur.length);
-        this.spillVals = grown;
-        return grown;
-    }
-
-    private void drainAndClearShadowSpill() {
-        if (this.spillDepth > 0 && this.spillDrainHook != null) {
-            SpillDrainHook hook = this.spillDrainHook;
-            try {
-                hook.drainPendingSpillsForState(this);
-            } finally {
-                clearShadowSpillRefs();
-            }
-            return;
-        }
-        clearShadowSpillRefs();
-    }
-
-    /**
-     * Unwinds any Shadow Spill frames leaked past {@code savedSpillDepth} during abnormal callee exit.
-     */
-    public void unwindLeakedSpillFrames(int savedSpillDepth) {
-        if (this.spillDepth <= savedSpillDepth) {
-            return;
-        }
-        SpillDrainHook hook = this.spillDrainHook;
-        if (hook != null) {
-            try {
-                hook.drainPendingSpillsForState(this);
-            } finally {
-                if (this.spillDepth > savedSpillDepth) {
-                    clearLeakedSpillFrames(savedSpillDepth);
-                }
-            }
-        } else {
-            clearLeakedSpillFrames(savedSpillDepth);
-        }
-    }
-
-    private void clearLeakedSpillFrames(int savedSpillDepth) {
-        int cur = Math.min(this.spillDepth, MAX_SHADOW_SPILL_DEPTH);
-        int target = Math.max(0, savedSpillDepth);
-        for (int d = cur - 1; d >= target; d--) {
-            if (this.spillHasNonDummy[d]) {
-                this.nonDummyActiveCount = Math.max(0, this.nonDummyActiveCount - 1);
-            }
-            this.spillSlotsMeta[d] = null;
-            this.spillDirtyMasks[d] = 0L;
-            this.spillPresentMasks[d] = 0L;
-            this.spillBases[d] = 0;
-            this.spillCounts[d] = 0;
-            this.spillPrevSentinels[d] = null;
-            this.spillLevels[d] = null;
-            this.spillHasNonDummy[d] = false;
-        }
-        this.spillDepth = target;
-        this.spillLevel = (target > 0) ? this.spillLevels[target - 1] : null;
-        this.callbackSeq++;
-    }
-
-    private void clearShadowSpillRefs() {
-        this.callbackSeq = 0;
-        this.spillDepth = 0;
-        this.nonDummyActiveCount = 0;
-        this.spillLevel = null;
-        this.spillDrainHook = null;
-        if (this.spillVals.length > DEFAULT_SPILL_VALS_CAP * 4) {
-            this.spillVals = new int[DEFAULT_SPILL_VALS_CAP];
-        }
-        Object[] metas = this.spillSlotsMeta;
-        Object[] prevs = this.spillPrevSentinels;
-        Object[] lvls = this.spillLevels;
-        long[] dm = this.spillDirtyMasks;
-        long[] pm = this.spillPresentMasks;
-        int[] bases = this.spillBases;
-        int[] counts = this.spillCounts;
-        boolean[] nd = this.spillHasNonDummy;
-        for (int i = 0; i < MAX_SHADOW_SPILL_DEPTH; i++) {
-            metas[i] = null;
-            prevs[i] = null;
-            lvls[i] = null;
-            dm[i] = 0L;
-            pm[i] = 0L;
-            bases[i] = 0;
-            counts[i] = 0;
-            nd[i] = false;
-        }
-    }
-
     /**
      * Lightweight reset for consecutive top-level members in a {@code #minecraft:tick} / tag batch,
      * preserving pooled reusable views, callbacks, and {@link #runtimeHost} while giving each member
@@ -415,9 +272,6 @@ public final class JitExecState {
         invalidatePermCache();
         scrubMutableCssViews();
         scrubReusableLootCtxPool();
-        if (this.spillDepth > 0 || this.spillLevel != null) {
-            drainAndClearShadowSpill();
-        }
     }
 
     public void reset(int maxQuota, int maxForks, boolean strictQuota) {
@@ -449,7 +303,6 @@ public final class JitExecState {
         invalidatePermCache();
         scrubMutableCssViews();
         scrubReusableLootCtxPool();
-        drainAndClearShadowSpill();
     }
 
     /**
@@ -505,7 +358,6 @@ public final class JitExecState {
         invalidatePermCache();
         scrubMutableCssViews();
         scrubReusableLootCtxPool();
-        drainAndClearShadowSpill();
     }
 
     /**
@@ -550,9 +402,6 @@ public final class JitExecState {
         invalidatePermCache();
         scrubMutableCssViews();
         scrubReusableLootCtxPool();
-        if (this.spillDepth > 0 || this.spillLevel != null) {
-            drainAndClearShadowSpill();
-        }
     }
 
     /**

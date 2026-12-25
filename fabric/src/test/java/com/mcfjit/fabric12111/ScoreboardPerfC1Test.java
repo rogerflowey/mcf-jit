@@ -986,20 +986,7 @@ class ScoreboardPerfC1Test {
             assertEquals(0, ScoreRuntimeOps.getNamedScoreSlot(level, roLinked));
             sb.removeObjective(ro);
 
-            // 2. ShadowSpillMeta.copyForLinking attaches direct-linked flush slot handles
-            var ps = new com.mcfjit.ir.lower.PromotedSlot(
-                    0, new ScoreSlot(new com.mcfjit.ir.model.ScoreHolder.Named("#s"), "pts", true), "#s", "pts");
-            var rawMeta = com.mcfjit.jit.abi.ShadowSpillMeta.create(List.of(ps), 1L, 1L);
-            var linkedMeta = (com.mcfjit.jit.abi.ShadowSpillMeta) ScoreRuntimeOps.linkConstPoolEntry(rawMeta);
-            assertNotSame(rawMeta, linkedMeta);
-            assertNotNull(rawMeta.linkedFlushSlots);
-            assertEquals(1, rawMeta.linkedFlushSlots.length);
-            assertTrue(rawMeta.linkedFlushSlots[0] instanceof com.mcfjit.jit.abi.NamedScoreRef);
-            assertNotNull(linkedMeta.linkedFlushSlots);
-            assertEquals(1, linkedMeta.linkedFlushSlots.length);
-            assertTrue(linkedMeta.linkedFlushSlots[0] instanceof ScoreRuntimeOps.LinkedNamedScoreSlot);
-
-            // 3. PredicateRuntimeBridge & BlockRuntimeOps embed constant specs directly in classData
+            // 2. PredicateRuntimeBridge & BlockRuntimeOps embed constant specs directly in classData
             ServerRuntimeCaches caches = mgr.caches();
             Object biomeLinked = PredicateRuntimeBridge.linkConstPoolEntry(
                     caches, new com.mcfjit.ir.model.PredicateSpecs.BiomeSetSpec(List.of("minecraft:plains")));

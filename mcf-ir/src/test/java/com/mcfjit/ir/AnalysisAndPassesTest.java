@@ -51,22 +51,20 @@ class AnalysisAndPassesTest {
                 .functionTag("demo:single", "demo:target")
                 .build();
 
-        // Without inlining: #demo:single devirtualized to Call(Direct) AND Layer-2 CfgDsePass eliminates dead `rotated 45 0 positioned ~0 ~0 ~0`!
-        IrPack optNoInline = new IrPassPipeline(IrPassPipeline.Options.allEnabled().withFunctionInline(false)).run(pack);
-        IrFunction callerNoInline = optNoInline.function(ResourceId.parse("demo:caller"));
-        LoweredFunction callerNoInlineLow = new SemanticToCfgLowerer(true, true, true).lower(callerNoInline, optNoInline);
+        // Without Layer-2 CFG inlining: #demo:single devirtualized to Call(Direct) AND Layer-2 CfgDsePass eliminates dead `rotated 45 0 positioned ~0 ~0 ~0`!
+        IrPack opt = IrPassPipeline.allEnabled().run(pack);
+        IrFunction caller = opt.function(ResourceId.parse("demo:caller"));
+        LoweredFunction callerNoInlineLow = new SemanticToCfgLowerer(true, true, true).lower(caller, opt);
         boolean hasDirectCall = callerNoInlineLow.blocks().stream().flatMap(b -> b.instructions().stream())
                 .anyMatch(i -> i instanceof LoweredInst.CallInst ci
                         && ci.target() instanceof Callee.Direct d
                         && d.target().equals(ResourceId.parse("demo:target")));
         assertTrue(hasDirectCall, "Expected #demo:single devirtualized to Call(Direct)");
 
-        // With allEnabled() (including FunctionInlinePass): #demo:single devirtualizes AND inlines demo:target directly!
-        IrPack opt = IrPassPipeline.allEnabled().run(pack);
+        // With Layer-2 CFG inlining enabled: #demo:single devirtualizes AND inlines demo:target directly!
         EffectAnalyzer effects = new EffectAnalyzer(opt);
         SelectorAliasAnalysis.SnapshotAnalysis snapshots = SelectorAliasAnalysis.analyzeSnapshots(opt, effects);
-        IrFunction caller = opt.function(ResourceId.parse("demo:caller"));
-        LoweredFunction callerLow = new SemanticToCfgLowerer(true, true, true).lower(caller, opt);
+        LoweredFunction callerLow = new SemanticToCfgLowerer(true, true, true, false, false, true).lower(caller, opt);
         boolean hasInlinedScore = callerLow.blocks().stream().flatMap(b -> b.instructions().stream())
                 .anyMatch(i -> i instanceof LoweredInst.WriteStateInst ws && ws.target() instanceof StateLoc.Score);
         assertTrue(hasInlinedScore, "Expected #demo:single inlined into demo:caller");

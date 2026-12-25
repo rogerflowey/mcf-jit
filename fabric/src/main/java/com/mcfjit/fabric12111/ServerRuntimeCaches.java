@@ -137,7 +137,6 @@ final class ServerRuntimeCaches {
     // NBT Path & Literal caches
     final BoundedReadCache<String, NbtPathArgument.NbtPath> nbtPaths = new BoundedReadCache<>(4096);
     final BoundedReadCache<String, CompiledPath> compiledPaths = new BoundedReadCache<>(4096);
-    final BoundedIdentityCache<NbtPathArgument.NbtPath, Optional<CompiledPath>> mcPathToCompiled = new BoundedIdentityCache<>(1024);
     final BoundedIdentityCache<Object, net.minecraft.nbt.CompoundTag> compiledPathFilters = new BoundedIdentityCache<>(2048);
     final BoundedReadCache<NbtValue, Tag> literalNbtTags = new BoundedReadCache<>(2048);
     //? if >=1.20.5 {
@@ -378,7 +377,6 @@ final class ServerRuntimeCaches {
         biomeKeys.clear();
         nbtPaths.clear();
         compiledPaths.clear();
-        mcPathToCompiled.clear();
         compiledPathFilters.clear();
         itemSpecs.clear();
         itemPredicates.clear();

@@ -24,32 +24,24 @@ public final class IrPassPipeline {
             boolean switchFormation,
             boolean tailRecToLoop,
             boolean forEachFusion,
-            boolean snapshotElimination,
-            boolean functionInline
+            boolean snapshotElimination
     ) {
-        public Options withFunctionInline(boolean enabled) {
-            return this.functionInline == enabled
-                    ? this
-                    : new Options(tagDevirtualize, selectorCanonicalize, conditionCostReorder,
-                            switchFormation, tailRecToLoop, forEachFusion, snapshotElimination, enabled);
-        }
-
         public static Options allEnabled() {
-            return new Options(true, true, true, true, true, true, true, true);
+            return new Options(true, true, true, true, true, true, true);
         }
 
         /**
          * ADR-5 Layer-1 structural-only preset (identical to {@link #allEnabled()}): runs high-level
-         * structural passes ({@code TagDevirtualize}, {@code FunctionInline}, {@code SelectorCanonicalize},
+         * structural passes ({@code TagDevirtualize}, {@code SelectorCanonicalize},
          * {@code ConditionCostReorder}, {@code SwitchFormation}, {@code TailRecToLoop}, {@code ForEachFusion}),
-         * delegating dataflow/LICM/fence-elim/DSE to Layer-2 CFG/SSA.
+         * delegating inlining and dataflow/LICM/fence-elim/DSE to Layer-2 CFG/SSA.
          */
         public static Options structuralOnly() {
             return allEnabled();
         }
 
         public static Options none() {
-            return new Options(false, false, false, false, false, false, false, false);
+            return new Options(false, false, false, false, false, false, false);
         }
     }
 
@@ -69,7 +61,6 @@ public final class IrPassPipeline {
         List<IrPass> list = new ArrayList<>();
 
         if (options.tagDevirtualize()) list.add(new TagDevirtualizePass(strictQuota));
-        if (options.functionInline()) list.add(new FunctionInlinePass(strictQuota));
         if (options.selectorCanonicalize()) list.add(new SelectorCanonicalizePass(strictQuota));
         if (options.conditionCostReorder()) list.add(new ConditionCostReorderPass(strictQuota));
         if (options.switchFormation()) list.add(new SwitchFormationPass(strictQuota));

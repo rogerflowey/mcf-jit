@@ -70,7 +70,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * Comprehensive unit &amp; parity tests for Track C across all 4 parts:
  * <ol>
- *   <li>Part 1: Mod-safe megamorphic-free {@link SelectorRuntimeOps#fastIsAlive}</li>
+ *   <li>Part 1: Direct {@link Entity#isAlive()} liveness semantics in {@link SelectorRuntimeOps}</li>
  *   <li>Part 2: Direct flat {@link EntitySectionStorage} spatial iteration + Moonrise fallback parity</li>
  *   <li>Part 3: {@code CompiledSelector.LevelBinding}, simple tight loops, and Top-K bounded
  *       {@code sort=nearest}/{@code sort=furthest} with exact {@code trackingOrder} tie-breaking</li>
@@ -206,7 +206,7 @@ class TrackCSelectorSpatialAndScoreSlotsTest {
     }
 
     private static final class CountingScoreboard extends ServerScoreboard
-            implements CachedServerScoreboard, ShadowSpillScoreboardAccess {
+            implements CachedServerScoreboard {
         final Map<String, Objective> objectivesByName = new HashMap<>();
         final Map<String, TestTrackablePlayerScores> playerScores = new HashMap<>();
         final Reference2ObjectOpenHashMap<Objective, HolderBucketIndex> byObj = new Reference2ObjectOpenHashMap<>();
@@ -216,7 +216,6 @@ class TrackCSelectorSpatialAndScoreSlotsTest {
         long teamGen = ScoreRuntimeOps.nextInitialHolderEpoch();
         int getObjectiveCalls;
         int getPlayerScoreInfoCalls;
-        @Nullable JitExecState activeSpillState;
 
         CountingScoreboard() { super(null); }
 
@@ -299,8 +298,6 @@ class TrackCSelectorSpatialAndScoreSlotsTest {
             }
         }
 
-        @Override public @Nullable JitExecState mcfjit$getActiveSpillState() { return activeSpillState; }
-        @Override public void mcfjit$setActiveSpillState(@Nullable JitExecState s) { activeSpillState = s; }
         @Override public long mcfjit$getGeneration() { return objGen; }
         @Override public boolean mcfjit$isTracked(Objective objective) { return false; }
         @Override public void mcfjit$markDirty() {}
@@ -488,72 +485,48 @@ class TrackCSelectorSpatialAndScoreSlotsTest {
     }
 
     // =========================================================================
-    // Part 1: Mod-safe fastIsAlive parity
+    // Part 1: Direct Entity.isAlive() mod-safety across entity subclasses
     // =========================================================================
 
     @Test
-    void part1_fastIsAliveMatchesVanillaAcrossNonLivingLivingRemovedAndCustomOverrides() {
-        assertNotNull(SelectorRuntimeOps.IS_ALIVE_METHOD_NAME, "Entity.isAlive method name must resolve");
-        assertNotNull(SelectorRuntimeOps.GET_HEALTH_METHOD_NAME, "LivingEntity.getHealth method name must resolve");
-
-        assertEquals(SelectorRuntimeOps.ALIVE_KIND_ENTITY, SelectorRuntimeOps.classifyAliveKind(Marker.class));
-        assertEquals(SelectorRuntimeOps.ALIVE_KIND_ENTITY, SelectorRuntimeOps.classifyAliveKind(Display.ItemDisplay.class));
-        assertEquals(SelectorRuntimeOps.ALIVE_KIND_LIVING, SelectorRuntimeOps.classifyAliveKind(ArmorStand.class));
-        assertEquals(SelectorRuntimeOps.ALIVE_KIND_LIVING, SelectorRuntimeOps.classifyAliveKind(LivingEntity.class));
-        assertEquals(SelectorRuntimeOps.ALIVE_KIND_CUSTOM, SelectorRuntimeOps.classifyAliveKind(CustomIsAliveMarker.class));
-        assertEquals(SelectorRuntimeOps.ALIVE_KIND_CUSTOM, SelectorRuntimeOps.classifyAliveKind(CustomHealthStand.class));
-        assertEquals(Marker.class, SelectorRuntimeOps.resolveKnownNonLivingClass(EntityType.MARKER));
-        assertEquals(Display.ItemDisplay.class, SelectorRuntimeOps.resolveKnownNonLivingClass(EntityType.ITEM_DISPLAY));
-        assertNull(SelectorRuntimeOps.resolveKnownNonLivingClass(EntityType.ZOMBIE));
-
+    void part1_directEntityIsAliveHonorsNonLivingLivingRemovedAndCustomOverrides() {
         // 1. Standard non-living Marker & ItemDisplay: alive vs removed
         Marker m = alloc(Marker.class);
         assertTrue(m.isAlive());
-        assertTrue(SelectorRuntimeOps.fastIsAlive(m));
-        assertTrue(SelectorRuntimeOps.fastIsAlive(m, Marker.class));
         setField(m, Entity.class, "removalReason", Entity.RemovalReason.DISCARDED);
         assertFalse(m.isAlive());
-        assertFalse(SelectorRuntimeOps.fastIsAlive(m));
-        assertFalse(SelectorRuntimeOps.fastIsAlive(m, Marker.class));
 
         Display.ItemDisplay disp = alloc(Display.ItemDisplay.class);
-        assertTrue(SelectorRuntimeOps.fastIsAlive(disp, Display.ItemDisplay.class));
+        assertTrue(disp.isAlive());
         setField(disp, Entity.class, "removalReason", Entity.RemovalReason.KILLED);
-        assertFalse(SelectorRuntimeOps.fastIsAlive(disp, Display.ItemDisplay.class));
+        assertFalse(disp.isAlive());
 
         // 2. Standard LivingEntity (ArmorStand): health > 0, health == 0, removed with health > 0
         ArmorStand stand = alloc(ArmorStand.class);
         initHealthData(stand, 20.0F);
         assertTrue(stand.isAlive());
-        assertTrue(SelectorRuntimeOps.fastIsAlive(stand));
-        assertTrue(SelectorRuntimeOps.fastIsAlive(stand, Marker.class)); // mismatched nonLivingCls falls back cleanly
 
         initHealthData(stand, 0.0F);
         assertFalse(stand.isAlive());
-        assertFalse(SelectorRuntimeOps.fastIsAlive(stand));
 
         initHealthData(stand, 20.0F);
         setField(stand, Entity.class, "removalReason", Entity.RemovalReason.DISCARDED);
         assertFalse(stand.isAlive());
-        assertFalse(SelectorRuntimeOps.fastIsAlive(stand));
 
         // 3. Modded Entity subclass overriding isAlive() (even returning true when removed!)
         CustomIsAliveMarker custom = alloc(CustomIsAliveMarker.class);
         custom.customAlive = false;
-        assertFalse(SelectorRuntimeOps.fastIsAlive(custom));
-        assertFalse(SelectorRuntimeOps.fastIsAlive(custom, Marker.class),
-                "Exact class check MUST NOT treat subclass overriding isAlive() as standard Marker");
+        assertFalse(custom.isAlive());
         setField(custom, Entity.class, "removalReason", Entity.RemovalReason.DISCARDED);
         custom.customAlive = true;
-        assertTrue(SelectorRuntimeOps.fastIsAlive(custom));
-        assertTrue(SelectorRuntimeOps.fastIsAlive(custom, Marker.class));
+        assertTrue(custom.isAlive());
 
         // 4. Modded LivingEntity subclass overriding getHealth()
         CustomHealthStand customStand = alloc(CustomHealthStand.class);
         customStand.customHp = 5.0F;
-        assertTrue(SelectorRuntimeOps.fastIsAlive(customStand));
+        assertTrue(customStand.isAlive());
         customStand.customHp = 0.0F;
-        assertFalse(SelectorRuntimeOps.fastIsAlive(customStand));
+        assertFalse(customStand.isAlive());
     }
 
     // =========================================================================
@@ -679,7 +652,6 @@ class TrackCSelectorSpatialAndScoreSlotsTest {
                     "@e[distance=..80,type=marker,tag=ChestMarker,tag=!Select,limit=" + limit + ",sort=nearest]");
             SelectorRuntimeOps.CompiledSelector csNear = SelectorRuntimeOps.compileSelector(level, nearPlan);
             assertTrue(csNear.simpleSpatialTagOnly, "ATT2 chest selector must qualify for simpleSpatialTagOnly");
-            assertEquals(Marker.class, csNear.knownNonLivingClass);
 
             List<Entity> gotNear = SelectorRuntimeOps.selectEntitiesCompiled(level, null, 0, 64, 0, csNear, true);
             assertEquals(fullNearest.subList(0, Math.min(limit, fullNearest.size())), gotNear,

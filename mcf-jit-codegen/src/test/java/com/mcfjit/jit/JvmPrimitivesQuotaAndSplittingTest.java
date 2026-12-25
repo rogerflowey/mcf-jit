@@ -90,7 +90,7 @@ class JvmPrimitivesQuotaAndSplittingTest {
 
         // Configure Tier-1 threshold = 3 to test Tier-0 -> Tier-1 lazy promotion & MutableCallSite hot-swap
         TieredJitEngine engine = new TieredJitEngine(packV1, MockRuntimeOps.abiSpec(),
-                new IrPassPipeline(IrPassPipeline.Options.allEnabled().withFunctionInline(false)),
+                IrPassPipeline.allEnabled(),
                 true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 3, true);
 
         MockWorld world = new MockWorld();

@@ -23,51 +23,19 @@ import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ContextChain;
 import com.mojang.brigadier.context.ParsedCommandNode;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
-import net.minecraft.advancements.AdvancementHolder;
-import net.minecraft.advancements.AdvancementProgress;
 import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSigningContext;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityAnchorArgument;
-import net.minecraft.commands.arguments.NbtPathArgument;
-import net.minecraft.commands.arguments.ResourceArgument;
-//? if >=1.20.5 {
-import net.minecraft.commands.arguments.ResourceOrIdArgument;
-//? } else {
-//import net.minecraft.world.level.storage.loot.LootDataType;
-//? }
-//? if >=1.21.2 {
-import net.minecraft.resources.ResourceKey;
-//? }
 import net.minecraft.commands.arguments.coordinates.Coordinates;
 import net.minecraft.commands.arguments.coordinates.LocalCoordinates;
 import net.minecraft.commands.arguments.coordinates.WorldCoordinate;
 import net.minecraft.commands.arguments.coordinates.WorldCoordinates;
-import net.minecraft.commands.arguments.item.ItemInput;
-import net.minecraft.commands.arguments.item.ItemPredicateArgument;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
-import net.minecraft.core.Holder;
-import net.minecraft.core.particles.ParticleOptions;
-import net.minecraft.network.protocol.game.ClientboundStopSoundPacket;
-import net.minecraft.server.PlayerAdvancements;
-import net.minecraft.server.bossevents.CustomBossEvent;
-import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.sounds.SoundSource;
-import net.minecraft.world.Container;
-import net.minecraft.world.effect.MobEffect;
-import net.minecraft.world.effect.MobEffectInstance;
-import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.SlotAccess;
-import net.minecraft.world.entity.ai.attributes.Attribute;
-import net.minecraft.world.entity.ai.attributes.AttributeInstance;
-import net.minecraft.world.entity.ai.attributes.AttributeMap;
-import net.minecraft.world.entity.ai.attributes.AttributeModifier;
-import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.storage.CommandStorage;
-import net.minecraft.world.level.storage.loot.functions.LootItemFunction;
 import net.minecraft.commands.execution.CommandQueueEntry;
 import net.minecraft.commands.execution.CustomCommandExecutor;
 import net.minecraft.commands.execution.EntryAction;
@@ -234,34 +202,6 @@ public final class CommandDispatchRuntimeOps {
         }
     }
 
-    /**
-     * Zero-exception native executor for high-frequency silent RPG leaf commands
-     * ({@code attribute modifier remove}, {@code bossbar set ... players},
-     * {@code effect clear}, {@code particle}). Runs ONLY when {@code css.isSilent()} so
-     * non-silent callers receive 100% exact Vanilla feedback/failure messages.
-     */
-    @FunctionalInterface
-    interface DirectNativeLeaf {
-        /** Returns {@code true} if handled natively (writing {@code state.lastSuccess/lastResult}). */
-        boolean tryExecuteSilent(JitExecState state, ServerLevel execLevel, CommandSourceStack css);
-    }
-
-    /**
-     * Native silent fast-path for parameterized {@link LinkedBlueprintAction} commands whose
-     * Brigadier command shape is fixed while argument values vary per macro call (e.g. Tier-4
-     * {@code $data modify/remove/get/merge storage ...}). Bypasses {@code leafCtx.copyFor(css)},
-     * Vanilla {@code DataCommands}, and {@code CommandSyntaxException} allocation.
-     */
-    @FunctionalInterface
-    interface BlueprintNativeLeaf {
-        boolean tryExecuteSilent(
-                JitExecState state,
-                ServerLevel execLevel,
-                CommandSourceStack css,
-                CommandContext<CommandSourceStack> leafCtx
-        );
-    }
-
     /** Pre-linked compile-time metadata for plain {@link VanillaCommandPayload} (zero per-call trim/lookup!). */
     static final class LinkedVanillaAction implements PermCheckCache {
         final String trimmedCmd;
@@ -269,7 +209,6 @@ public final class CommandDispatchRuntimeOps {
         @Nullable final ContextChain<CommandSourceStack> chain;
         @Nullable final Command<CommandSourceStack> directLeafCmd;
         @Nullable final CommandContext<CommandSourceStack> directTopCtx;
-        @Nullable final DirectNativeLeaf directNativeLeaf;
         final int leafMode;
         final boolean isDirectLeaf;
         final boolean mayMutateCss;
@@ -300,11 +239,9 @@ public final class CommandDispatchRuntimeOps {
             if (this.leafMode != LEAF_NONE) {
                 this.directLeafCmd = cmd;
                 this.directTopCtx = top;
-                this.directNativeLeaf = tryBuildDirectNativeLeaf(root, this.trimmedCmd, top);
             } else {
                 this.directLeafCmd = null;
                 this.directTopCtx = null;
-                this.directNativeLeaf = null;
             }
         }
 
@@ -330,8 +267,6 @@ public final class CommandDispatchRuntimeOps {
         final boolean preservesBlockSectionCache;
         @Nullable final Command<CommandSourceStack> directLeafCmd;
         volatile CommandSourceStack lastAllowedPermSrc;
-        @Nullable BlueprintNativeLeaf blueprintNativeLeaf;
-        volatile boolean blueprintNativeChecked;
 
         @SuppressWarnings("unchecked")
         LinkedBlueprintAction(ParameterizedChainBlueprint<?> rawBlueprint) {
@@ -497,7 +432,6 @@ public final class CommandDispatchRuntimeOps {
         final ContextChain<CommandSourceStack> chain;
         final Command<CommandSourceStack> directLeafCmd;
         final CommandContext<CommandSourceStack> directTopCtx;
-        @Nullable final DirectNativeLeaf directNativeLeaf;
         final int leafMode;
         final boolean isDirectLeaf;
         final boolean mayMutateCss;
@@ -531,11 +465,9 @@ public final class CommandDispatchRuntimeOps {
             if (this.leafMode != LEAF_NONE) {
                 this.directLeafCmd = cmd;
                 this.directTopCtx = top;
-                this.directNativeLeaf = tryBuildDirectNativeLeaf(root, trimmedCmd, top);
             } else {
                 this.directLeafCmd = null;
                 this.directTopCtx = null;
-                this.directNativeLeaf = null;
             }
         }
 
@@ -605,1109 +537,6 @@ public final class CommandDispatchRuntimeOps {
 
     private static boolean isSingleBareMacroVar(String trimmed) {
         return DirectLeafCommandPolicy.isSingleBareMacroVar(trimmed);
-    }
-
-    /**
-     * Link-time pre-bound entity selector wrapper for {@link DirectNativeLeaf} commands.
-     * Routes bare {@code @s} and supported {@code @e/@a/@p/@r/@n} selectors through
-     * {@link SelectorRuntimeOps} (indexed entity lookup, zero {@code EntitySelector.findEntities}
-     * linear scan, zero {@code CommandSyntaxException} allocation), while falling back cleanly to
-     * Vanilla {@link EntitySelector} for player names, UUIDs, or unsupported selector options.
-     */
-    static final class FastLeafSelector {
-        private final EntitySelector vanilla;
-        private final boolean usesSelector;
-        private final boolean isBareSelf;
-        @Nullable private final SelectorRuntimeOps.CompiledSelector compiled;
-
-        private FastLeafSelector(
-                EntitySelector vanilla,
-                boolean isBareSelf,
-                @Nullable SelectorRuntimeOps.CompiledSelector compiled
-        ) {
-            this.vanilla = vanilla;
-            this.usesSelector = vanilla.usesSelector();
-            this.isBareSelf = isBareSelf;
-            this.compiled = compiled;
-        }
-
-        static FastLeafSelector bind(
-                CommandContext<CommandSourceStack> top,
-                List<ParsedCommandNode<CommandSourceStack>> nodes,
-                int nodeIdx,
-                EntitySelector vanilla
-        ) {
-            if (nodeIdx >= 0 && nodeIdx < nodes.size()) {
-                String rawSel = nodes.get(nodeIdx).getRange().get(top.getInput()).trim();
-                if ("@s".equals(rawSel)) {
-                    return new FastLeafSelector(vanilla, true, null);
-                }
-                if (rawSel.startsWith("@")) {
-                    SelectorPlan plan = SelectorPlan.parse(rawSel);
-                    if (plan != null) {
-                        SelectorRuntimeOps.CompiledSelector cs = SelectorRuntimeOps.buildCompiledSelectorForLeaf(plan);
-                        if (cs != null && cs.fastPath) {
-                            return new FastLeafSelector(vanilla, false, cs);
-                        }
-                    }
-                }
-            }
-            return new FastLeafSelector(vanilla, false, null);
-        }
-
-        boolean usesCompiledFastPath() {
-            return this.isBareSelf || this.compiled != null;
-        }
-
-        @Nullable
-        List<? extends Entity> findEntities(ServerLevel execLevel, CommandSourceStack css) {
-            if (this.usesSelector && !allowSelectors(css)) {
-                return null;
-            }
-            if (this.isBareSelf) {
-                Entity e = css.getEntity();
-                return e == null ? List.of() : List.of(e);
-            }
-            if (this.compiled != null) {
-                Vec3 pos = css.getPosition();
-                return SelectorRuntimeOps.selectEntitiesCompiled(
-                        execLevel, css.getEntity(), pos.x, pos.y, pos.z, this.compiled, false);
-            }
-            try {
-                return this.vanilla.findEntities(css);
-            } catch (CommandSyntaxException ex) {
-                return null;
-            }
-        }
-
-        @Nullable
-        Entity findSingleEntity(ServerLevel execLevel, CommandSourceStack css) {
-            if (this.usesSelector && !allowSelectors(css)) {
-                return null;
-            }
-            if (this.isBareSelf) {
-                return css.getEntity();
-            }
-            if (this.compiled != null) {
-                Vec3 pos = css.getPosition();
-                if (this.compiled.effectiveLimit == 1 || this.compiled.plan.base() == SelectorPlan.SelectorBase.SELF) {
-                    return SelectorRuntimeOps.selectSingleEntityCompiled(
-                            execLevel, css.getEntity(), pos.x, pos.y, pos.z, this.compiled);
-                }
-                List<Entity> found = SelectorRuntimeOps.selectEntitiesCompiled(
-                        execLevel, css.getEntity(), pos.x, pos.y, pos.z, this.compiled, false);
-                return found.size() == 1 ? found.get(0) : null;
-            }
-            try {
-                return this.vanilla.findSingleEntity(css);
-            } catch (CommandSyntaxException ex) {
-                return null;
-            }
-        }
-
-        @Nullable
-        List<ServerPlayer> findPlayers(ServerLevel execLevel, CommandSourceStack css) {
-            if (this.usesSelector && !allowSelectors(css)) {
-                return null;
-            }
-            if (this.isBareSelf) {
-                return css.getEntity() instanceof ServerPlayer sp ? List.of(sp) : List.of();
-            }
-            if (this.compiled != null) {
-                Vec3 pos = css.getPosition();
-                List<Entity> found = SelectorRuntimeOps.selectEntitiesCompiled(
-                        execLevel, css.getEntity(), pos.x, pos.y, pos.z, this.compiled, false);
-                int sz = found.size();
-                if (sz == 0) return List.of();
-                if (sz == 1) {
-                    return found.get(0) instanceof ServerPlayer sp ? List.of(sp) : List.of();
-                }
-                ArrayList<ServerPlayer> out = new ArrayList<>(sz);
-                for (int i = 0; i < sz; i++) {
-                    if (found.get(i) instanceof ServerPlayer sp) {
-                        out.add(sp);
-                    }
-                }
-                return out;
-            }
-            try {
-                return this.vanilla.findPlayers(css);
-            } catch (CommandSyntaxException ex) {
-                return null;
-            }
-        }
-    }
-
-    @FunctionalInterface
-    private interface LootModifierResolver {
-        @Nullable LootItemFunction resolve(CommandSourceStack css);
-    }
-
-    @Nullable
-    private static LootModifierResolver extractLootModifierResolver(
-            CommandContext<CommandSourceStack> top, String argName
-    ) {
-        //? if >=1.20.5 {
-        Holder<LootItemFunction> holder = ResourceOrIdArgument.getLootModifier(top, argName);
-        if (holder == null) return null;
-        LootItemFunction fn = holder.value();
-        return css -> fn;
-        //? } else {
-        //net.minecraft.resources.ResourceLocation modId =
-        //        top.getArgument(argName, net.minecraft.resources.ResourceLocation.class);
-        //if (modId == null) return null;
-        //return css -> {
-        //    if (css.getServer() == null) return null;
-        //    return css.getServer().getLootData().getElement(LootDataType.MODIFIER, modId);
-        //};
-        //? }
-    }
-
-    private static boolean isValidSlotAccess(@Nullable SlotAccess sa) {
-        //? if >=1.21.11 {
-        return sa != null;
-        //? } else {
-        //return sa != null && sa != SlotAccess.NULL;
-        //? }
-    }
-
-    @Nullable
-    private static Container getLoadedBlockContainer(
-            ServerLevel execLevel, CommandSourceStack css, Coordinates posCoord
-    ) {
-        BlockPos pos = posCoord.getBlockPos(css);
-        if (!execLevel.hasChunkAt(pos) || !execLevel.isInWorldBounds(pos)) {
-            return null;
-        }
-        BlockEntity be = execLevel.getBlockEntity(pos);
-        return be instanceof Container c ? c : null;
-    }
-
-    private static boolean setBlockSlotSilent(
-            JitExecState state, ServerLevel execLevel, CommandSourceStack css,
-            Coordinates posCoord, int slot, ItemStack stack
-    ) {
-        Container c = getLoadedBlockContainer(execLevel, css, posCoord);
-        if (c == null || slot < 0 || slot >= c.getContainerSize()) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return true;
-        }
-        c.setItem(slot, stack);
-        state.lastSuccess = true;
-        state.lastResult = 1;
-        return true;
-    }
-
-    private static boolean setEntitySlotsSilent(
-            JitExecState state, ServerLevel execLevel, CommandSourceStack css,
-            FastLeafSelector targetsSel, int slot, ItemStack stack
-    ) {
-        List<? extends Entity> targets = targetsSel.findEntities(execLevel, css);
-        if (targets == null || targets.isEmpty()) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return true;
-        }
-        int count = 0;
-        for (int i = 0, sz = targets.size(); i < sz; i++) {
-            Entity e = targets.get(i);
-            SlotAccess sa = e.getSlot(slot);
-            if (isValidSlotAccess(sa) && sa.set(stack.copy())) {
-                count++;
-                if (e instanceof ServerPlayer sp) {
-                    sp.containerMenu.broadcastChanges();
-                }
-            }
-        }
-        state.lastSuccess = count > 0;
-        state.lastResult = count;
-        return true;
-    }
-
-    /**
-     * Pre-extracts immutable parsed arguments ONCE at link time for hot silent RPG leaf commands,
-     * eliminating per-call {@code CommandContext.getArgument} lookups and exception-as-control-flow
-     * ({@code CommandSyntaxException} + {@code TranslatableContents} regex formatting).
-     */
-    @SuppressWarnings("unchecked")
-    @Nullable
-    private static DirectNativeLeaf tryBuildDirectNativeLeaf(
-            String root, String trimmedCmd, @Nullable CommandContext<CommandSourceStack> top
-    ) {
-        if (top == null) return null;
-        try {
-            List<ParsedCommandNode<CommandSourceStack>> nodes = top.getNodes();
-            int n = nodes.size();
-            if ("attribute".equals(root) && n >= 4) {
-                String sub = nodes.get(3).getNode().getName();
-                if ((n == 4 || n == 5) && "get".equals(sub)) {
-                    FastLeafSelector targetSel = FastLeafSelector.bind(
-                            top, nodes, 1, top.getArgument("target", EntitySelector.class));
-                    Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
-                    double scale = n == 5 ? top.getArgument("scale", Double.class) : 1.0;
-                    return (state, execLevel, css) -> {
-                        if (!css.isSilent()) return false;
-                        Entity target = targetSel.findSingleEntity(execLevel, css);
-                        if (!(target instanceof LivingEntity living) || !living.getAttributes().hasAttribute(attr)) {
-                            state.lastSuccess = false;
-                            state.lastResult = 0;
-                            return true;
-                        }
-                        state.lastSuccess = true;
-                        state.lastResult = (int) (living.getAttributeValue(attr) * scale);
-                        return true;
-                    };
-                }
-                if ("base".equals(sub) && n >= 5) {
-                    String baseOp = nodes.get(4).getNode().getName();
-                    if ((n == 5 || n == 6) && "get".equals(baseOp)) {
-                        FastLeafSelector targetSel = FastLeafSelector.bind(
-                                top, nodes, 1, top.getArgument("target", EntitySelector.class));
-                        Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
-                        double scale = n == 6 ? top.getArgument("scale", Double.class) : 1.0;
-                        return (state, execLevel, css) -> {
-                            if (!css.isSilent()) return false;
-                            Entity target = targetSel.findSingleEntity(execLevel, css);
-                            if (!(target instanceof LivingEntity living) || !living.getAttributes().hasAttribute(attr)) {
-                                state.lastSuccess = false;
-                                state.lastResult = 0;
-                                return true;
-                            }
-                            state.lastSuccess = true;
-                            state.lastResult = (int) (living.getAttributeBaseValue(attr) * scale);
-                            return true;
-                        };
-                    }
-                    if (n == 6 && "set".equals(baseOp)) {
-                        FastLeafSelector targetSel = FastLeafSelector.bind(
-                                top, nodes, 1, top.getArgument("target", EntitySelector.class));
-                        Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
-                        double value = top.getArgument("value", Double.class);
-                        return (state, execLevel, css) -> {
-                            if (!css.isSilent()) return false;
-                            Entity target = targetSel.findSingleEntity(execLevel, css);
-                            if (!(target instanceof LivingEntity living)) {
-                                state.lastSuccess = false;
-                                state.lastResult = 0;
-                                return true;
-                            }
-                            AttributeInstance inst = living.getAttributes().getInstance(attr);
-                            if (inst == null) {
-                                state.lastSuccess = false;
-                                state.lastResult = 0;
-                                return true;
-                            }
-                            inst.setBaseValue(value);
-                            state.lastSuccess = true;
-                            state.lastResult = 1;
-                            return true;
-                        };
-                    }
-                }
-                //? if >=1.21 {
-                if ("modifier".equals(sub) && n >= 6) {
-                    String modOp = nodes.get(4).getNode().getName();
-                    if (n == 6 && "remove".equals(modOp)) {
-                        FastLeafSelector targetSel = FastLeafSelector.bind(
-                                top, nodes, 1, top.getArgument("target", EntitySelector.class));
-                        Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
-                        net.minecraft.resources.Identifier modId =
-                                top.getArgument("id", net.minecraft.resources.Identifier.class);
-                        return (state, execLevel, css) -> {
-                            if (!css.isSilent()) return false;
-                            Entity target = targetSel.findSingleEntity(execLevel, css);
-                            if (!(target instanceof LivingEntity living)) {
-                                state.lastSuccess = false;
-                                state.lastResult = 0;
-                                return true;
-                            }
-                            AttributeInstance inst = living.getAttributes().getInstance(attr);
-                            if (inst == null) {
-                                state.lastSuccess = false;
-                                state.lastResult = 0;
-                                return true;
-                            }
-                            boolean removed = inst.removeModifier(modId);
-                            state.lastSuccess = removed;
-                            state.lastResult = removed ? 1 : 0;
-                            return true;
-                        };
-                    }
-                    if ((n == 7 || n == 8) && "value".equals(modOp)
-                            && "get".equals(nodes.get(5).getNode().getName())) {
-                        FastLeafSelector targetSel = FastLeafSelector.bind(
-                                top, nodes, 1, top.getArgument("target", EntitySelector.class));
-                        Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
-                        net.minecraft.resources.Identifier modId =
-                                top.getArgument("id", net.minecraft.resources.Identifier.class);
-                        double scale = n == 8 ? top.getArgument("scale", Double.class) : 1.0;
-                        return (state, execLevel, css) -> {
-                            if (!css.isSilent()) return false;
-                            Entity target = targetSel.findSingleEntity(execLevel, css);
-                            if (!(target instanceof LivingEntity living)) {
-                                state.lastSuccess = false;
-                                state.lastResult = 0;
-                                return true;
-                            }
-                            AttributeMap attrs = living.getAttributes();
-                            if (!attrs.hasAttribute(attr) || !attrs.hasModifier(attr, modId)) {
-                                state.lastSuccess = false;
-                                state.lastResult = 0;
-                                return true;
-                            }
-                            state.lastSuccess = true;
-                            state.lastResult = (int) (attrs.getModifierValue(attr, modId) * scale);
-                            return true;
-                        };
-                    }
-                    if (n == 8 && "add".equals(modOp)) {
-                        String opName = nodes.get(7).getNode().getName();
-                        AttributeModifier.Operation op = switch (opName) {
-                            case "add_value" -> AttributeModifier.Operation.ADD_VALUE;
-                            case "add_multiplied_base" -> AttributeModifier.Operation.ADD_MULTIPLIED_BASE;
-                            case "add_multiplied_total" -> AttributeModifier.Operation.ADD_MULTIPLIED_TOTAL;
-                            default -> null;
-                        };
-                        if (op == null) return null;
-                        FastLeafSelector targetSel = FastLeafSelector.bind(
-                                top, nodes, 1, top.getArgument("target", EntitySelector.class));
-                        Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
-                        net.minecraft.resources.Identifier modId =
-                                top.getArgument("id", net.minecraft.resources.Identifier.class);
-                        double value = top.getArgument("value", Double.class);
-                        AttributeModifier prebuiltMod = new AttributeModifier(modId, value, op);
-                        return (state, execLevel, css) -> {
-                            if (!css.isSilent()) return false;
-                            Entity target = targetSel.findSingleEntity(execLevel, css);
-                            if (!(target instanceof LivingEntity living)) {
-                                state.lastSuccess = false;
-                                state.lastResult = 0;
-                                return true;
-                            }
-                            AttributeInstance inst = living.getAttributes().getInstance(attr);
-                            if (inst == null || inst.hasModifier(modId)) {
-                                state.lastSuccess = false;
-                                state.lastResult = 0;
-                                return true;
-                            }
-                            inst.addPermanentModifier(prebuiltMod);
-                            state.lastSuccess = true;
-                            state.lastResult = 1;
-                            return true;
-                        };
-                    }
-                }
-                //? }
-            }
-            if ("clear".equals(root) && n >= 1 && n <= 4) {
-                if (n >= 2 && !"targets".equals(nodes.get(1).getNode().getName())) return null;
-                if (n >= 3 && !"item".equals(nodes.get(2).getNode().getName())) return null;
-                if (n == 4 && !"maxCount".equals(nodes.get(3).getNode().getName())) return null;
-                FastLeafSelector targetsSel = n >= 2
-                        ? FastLeafSelector.bind(top, nodes, 1, top.getArgument("targets", EntitySelector.class))
-                        : null;
-                Predicate<ItemStack> itemPred = n >= 3
-                        ? ItemPredicateArgument.getItemPredicate(top, "item")
-                        : stack -> true;
-                int maxCount = n == 4 ? top.getArgument("maxCount", Integer.class) : -1;
-                return (state, execLevel, css) -> {
-                    if (!css.isSilent()) return false;
-                    int total = 0;
-                    if (targetsSel == null) {
-                        if (!(css.getEntity() instanceof ServerPlayer sp)) {
-                            state.lastSuccess = false;
-                            state.lastResult = 0;
-                            return true;
-                        }
-                        total = sp.getInventory().clearOrCountMatchingItems(
-                                itemPred, maxCount, sp.inventoryMenu.getCraftSlots());
-                        sp.containerMenu.broadcastChanges();
-                        sp.inventoryMenu.slotsChanged(sp.getInventory());
-                    } else {
-                        List<ServerPlayer> players = targetsSel.findPlayers(execLevel, css);
-                        if (players == null || players.isEmpty()) {
-                            state.lastSuccess = false;
-                            state.lastResult = 0;
-                            return true;
-                        }
-                        for (int i = 0, sz = players.size(); i < sz; i++) {
-                            ServerPlayer sp = players.get(i);
-                            total += sp.getInventory().clearOrCountMatchingItems(
-                                    itemPred, maxCount, sp.inventoryMenu.getCraftSlots());
-                            sp.containerMenu.broadcastChanges();
-                            sp.inventoryMenu.slotsChanged(sp.getInventory());
-                        }
-                    }
-                    state.lastSuccess = total > 0;
-                    state.lastResult = total;
-                    return true;
-                };
-            }
-            if ("bossbar".equals(root) && (n == 4 || n == 5)
-                    && "set".equals(nodes.get(1).getNode().getName())
-                    && "players".equals(nodes.get(3).getNode().getName())) {
-                net.minecraft.resources.Identifier barId =
-                        top.getArgument("id", net.minecraft.resources.Identifier.class);
-                FastLeafSelector playersSel = n == 5
-                        ? FastLeafSelector.bind(top, nodes, 4, top.getArgument("targets", EntitySelector.class))
-                        : null;
-                return (state, execLevel, css) -> {
-                    if (!css.isSilent() || css.getServer() == null) return false;
-                    CustomBossEvent bar = css.getServer().getCustomBossEvents().get(barId);
-                    if (bar == null) {
-                        state.lastSuccess = false;
-                        state.lastResult = 0;
-                        return true;
-                    }
-                    Collection<ServerPlayer> nextPlayers;
-                    if (playersSel == null) {
-                        nextPlayers = List.of();
-                    } else {
-                        List<ServerPlayer> resolved = playersSel.findPlayers(execLevel, css);
-                        if (resolved == null) {
-                            state.lastSuccess = false;
-                            state.lastResult = 0;
-                            return true;
-                        }
-                        nextPlayers = resolved;
-                    }
-                    Collection<ServerPlayer> cur = bar.getPlayers();
-                    if (cur.size() == nextPlayers.size()) {
-                        boolean same = true;
-                        if (!cur.isEmpty()) {
-                            if (cur.size() == 1) {
-                                same = cur.iterator().next() == nextPlayers.iterator().next();
-                            } else {
-                                for (ServerPlayer p : nextPlayers) {
-                                    if (!cur.contains(p)) {
-                                        same = false;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if (same) {
-                            state.lastSuccess = false;
-                            state.lastResult = 0;
-                            return true;
-                        }
-                    }
-                    boolean changed = bar.setPlayers(nextPlayers);
-                    state.lastSuccess = changed;
-                    state.lastResult = changed ? bar.getPlayers().size() : 0;
-                    return true;
-                };
-            }
-            if ("effect".equals(root) && n >= 3 && "clear".equals(nodes.get(1).getNode().getName())
-                    && (n == 3 || n == 4)) {
-                FastLeafSelector targetsSel = FastLeafSelector.bind(
-                        top, nodes, 2, top.getArgument("targets", EntitySelector.class));
-                Holder<MobEffect> effect = n == 4
-                        ? ResourceArgument.getMobEffect(top, "effect") : null;
-                return (state, execLevel, css) -> {
-                    if (!css.isSilent()) return false;
-                    List<? extends Entity> targets = targetsSel.findEntities(execLevel, css);
-                    if (targets == null || targets.isEmpty()) {
-                        state.lastSuccess = false;
-                        state.lastResult = 0;
-                        return true;
-                    }
-                    int count = 0;
-                    for (int i = 0, sz = targets.size(); i < sz; i++) {
-                        Entity e = targets.get(i);
-                        if (e instanceof LivingEntity living) {
-                            boolean ok = (effect == null)
-                                    ? living.removeAllEffects()
-                                    //? if >=1.20.5 {
-                                    : living.removeEffect(effect);
-                                    //? } else {
-                                    //: living.removeEffect(effect.value());
-                                    //? }
-                            if (ok) count++;
-                        }
-                    }
-                    state.lastSuccess = count > 0;
-                    state.lastResult = count;
-                    return true;
-                };
-            }
-            if ("effect".equals(root) && n >= 4 && n <= 7
-                    && "give".equals(nodes.get(1).getNode().getName())) {
-                FastLeafSelector targetsSel = FastLeafSelector.bind(
-                        top, nodes, 2, top.getArgument("targets", EntitySelector.class));
-                Holder<MobEffect> effect = ResourceArgument.getMobEffect(top, "effect");
-                Integer seconds = null;
-                if (n >= 5) {
-                    String durNode = nodes.get(4).getNode().getName();
-                    if ("infinite".equals(durNode)) {
-                        seconds = -1;
-                    } else if ("seconds".equals(durNode)) {
-                        seconds = top.getArgument("seconds", Integer.class);
-                    } else {
-                        return null;
-                    }
-                }
-                int amplifier = n >= 6 ? top.getArgument("amplifier", Integer.class) : 0;
-                boolean showParticles = n < 7 || !top.getArgument("hideParticles", Boolean.class);
-                boolean inst = effect.value().isInstantenous();
-                int ticks = (seconds != null)
-                        ? (inst ? seconds : (seconds == -1 ? -1 : seconds * 20))
-                        : (inst ? 1 : 600);
-                return (state, execLevel, css) -> {
-                    if (!css.isSilent()) return false;
-                    List<? extends Entity> targets = targetsSel.findEntities(execLevel, css);
-                    if (targets == null || targets.isEmpty()) {
-                        state.lastSuccess = false;
-                        state.lastResult = 0;
-                        return true;
-                    }
-                    Entity srcEnt = css.getEntity();
-                    int count = 0;
-                    for (int i = 0, sz = targets.size(); i < sz; i++) {
-                        Entity e = targets.get(i);
-                        if (e instanceof LivingEntity living) {
-                            //? if >=1.20.5 {
-                            MobEffectInstance mei = new MobEffectInstance(effect, ticks, amplifier, false, showParticles);
-                            //? } else {
-                            //MobEffectInstance mei = new MobEffectInstance(effect.value(), ticks, amplifier, false, showParticles);
-                            //? }
-                            if (living.addEffect(mei, srcEnt)) {
-                                count++;
-                            }
-                        }
-                    }
-                    state.lastSuccess = count > 0;
-                    state.lastResult = count;
-                    return true;
-                };
-            }
-            if ("stopsound".equals(root) && n >= 2 && n <= 4
-                    && "targets".equals(nodes.get(1).getNode().getName())) {
-                FastLeafSelector targetsSel = FastLeafSelector.bind(
-                        top, nodes, 1, top.getArgument("targets", EntitySelector.class));
-                SoundSource source = null;
-                if (n >= 3) {
-                    String srcName = nodes.get(2).getNode().getName();
-                    if (!"*".equals(srcName)) {
-                        for (SoundSource s : SoundSource.values()) {
-                            if (s.getName().equals(srcName)) {
-                                source = s;
-                                break;
-                            }
-                        }
-                        if (source == null) return null;
-                    }
-                }
-                net.minecraft.resources.Identifier sound = n == 4
-                        ? top.getArgument("sound", net.minecraft.resources.Identifier.class) : null;
-                ClientboundStopSoundPacket packet = new ClientboundStopSoundPacket(sound, source);
-                return (state, execLevel, css) -> {
-                    if (!css.isSilent()) return false;
-                    List<ServerPlayer> players = targetsSel.findPlayers(execLevel, css);
-                    if (players == null || players.isEmpty()) {
-                        state.lastSuccess = false;
-                        state.lastResult = 0;
-                        return true;
-                    }
-                    for (int i = 0, sz = players.size(); i < sz; i++) {
-                        ServerPlayer sp = players.get(i);
-                        if (sp.connection != null) {
-                            sp.connection.send(packet);
-                        }
-                    }
-                    state.lastSuccess = true;
-                    state.lastResult = players.size();
-                    return true;
-                };
-            }
-            if ("advancement".equals(root) && (n == 5 || n == 6)
-                    && "only".equals(nodes.get(3).getNode().getName())) {
-                String actionName = nodes.get(1).getNode().getName();
-                boolean isGrant;
-                if ("grant".equals(actionName)) {
-                    isGrant = true;
-                } else if ("revoke".equals(actionName)) {
-                    isGrant = false;
-                } else {
-                    return null;
-                }
-                FastLeafSelector targetsSel = FastLeafSelector.bind(
-                        top, nodes, 2, top.getArgument("targets", EntitySelector.class));
-                //? if >=1.21.2 {
-                ResourceKey<?> advKey = top.getArgument("advancement", ResourceKey.class);
-                //? if >=1.21.11 {
-                net.minecraft.resources.Identifier advId = advKey.identifier();
-                //? } else {
-                //net.minecraft.resources.Identifier advId = advKey.location();
-                //? }
-                //? } else {
-                //net.minecraft.resources.Identifier advId =
-                //        top.getArgument("advancement", net.minecraft.resources.Identifier.class);
-                //? }
-                String criterion = n == 6 ? top.getArgument("criterion", String.class) : null;
-                return (state, execLevel, css) -> {
-                    if (!css.isSilent() || css.getServer() == null) return false;
-                    AdvancementHolder holder = css.getServer().getAdvancements().get(advId);
-                    if (holder == null) {
-                        state.lastSuccess = false;
-                        state.lastResult = 0;
-                        return true;
-                    }
-                    if (criterion != null && !holder.value().criteria().containsKey(criterion)) {
-                        state.lastSuccess = false;
-                        state.lastResult = 0;
-                        return true;
-                    }
-                    List<ServerPlayer> players = targetsSel.findPlayers(execLevel, css);
-                    if (players == null || players.isEmpty()) {
-                        state.lastSuccess = false;
-                        state.lastResult = 0;
-                        return true;
-                    }
-                    int count = 0;
-                    for (int i = 0, sz = players.size(); i < sz; i++) {
-                        ServerPlayer sp = players.get(i);
-                        PlayerAdvancements pa = sp.getAdvancements();
-                        if (criterion != null) {
-                            boolean ok = isGrant ? pa.award(holder, criterion) : pa.revoke(holder, criterion);
-                            if (ok) count++;
-                        } else {
-                            AdvancementProgress progress = pa.getOrStartProgress(holder);
-                            if (isGrant) {
-                                if (!progress.isDone()) {
-                                    for (String c : progress.getRemainingCriteria()) {
-                                        pa.award(holder, c);
-                                    }
-                                    count++;
-                                }
-                            } else {
-                                if (progress.hasProgress()) {
-                                    for (String c : progress.getCompletedCriteria()) {
-                                        pa.revoke(holder, c);
-                                    }
-                                    count++;
-                                }
-                            }
-                        }
-                    }
-                    state.lastSuccess = count > 0;
-                    state.lastResult = count;
-                    return true;
-                };
-            }
-            if ("item".equals(root) && n >= 6) {
-                return tryBuildItemDirectLeaf(top, nodes);
-            }
-            if ("particle".equals(root) && n >= 2 && n <= 8) {
-                ParticleOptions particle = top.getArgument("name", ParticleOptions.class);
-                Coordinates posCoord = n >= 3 ? top.getArgument("pos", Coordinates.class) : null;
-                Coordinates deltaCoord = n >= 4 ? top.getArgument("delta", Coordinates.class) : null;
-                float speed = n >= 5 ? top.getArgument("speed", Float.class) : 0.0f;
-                int count = n >= 6 ? top.getArgument("count", Integer.class) : 0;
-                boolean force = n >= 7 && "force".equals(nodes.get(6).getNode().getName());
-                FastLeafSelector viewersSel = n == 8
-                        ? FastLeafSelector.bind(top, nodes, 7, top.getArgument("viewers", EntitySelector.class))
-                        : null;
-                return (state, execLevel, css) -> {
-                    if (!css.isSilent()) return false;
-                    Vec3 pos = posCoord != null ? posCoord.getPosition(css) : css.getPosition();
-                    Vec3 delta = deltaCoord != null ? deltaCoord.getPosition(css) : Vec3.ZERO;
-                    Collection<ServerPlayer> viewers;
-                    if (viewersSel != null) {
-                        List<ServerPlayer> resolved = viewersSel.findPlayers(execLevel, css);
-                        if (resolved == null || resolved.isEmpty()) {
-                            state.lastSuccess = false;
-                            state.lastResult = 0;
-                            return true;
-                        }
-                        viewers = resolved;
-                    } else if (css.getServer() != null) {
-                        viewers = css.getServer().getPlayerList().getPlayers();
-                    } else {
-                        viewers = execLevel.players();
-                    }
-                    int sent = 0;
-                    for (ServerPlayer player : viewers) {
-                        //? if >=1.21.4 {
-                        if (execLevel.sendParticles(player, particle, force, false,
-                                pos.x, pos.y, pos.z, count, delta.x, delta.y, delta.z, speed)) {
-                            sent++;
-                        }
-                        //? } else {
-                        //if (execLevel.sendParticles(player, particle, force,
-                        //        pos.x, pos.y, pos.z, count, delta.x, delta.y, delta.z, speed)) {
-                        //    sent++;
-                        //}
-                        //? }
-                    }
-                    state.lastSuccess = sent > 0;
-                    state.lastResult = sent;
-                    return true;
-                };
-            }
-            if ("data".equals(root)) {
-                return tryBuildDataStorageDirectLeaf(top, nodes);
-            }
-        } catch (Throwable ignored) {
-            // Modded or unexpected argument shape -> fall back cleanly to Vanilla command lambda.
-        }
-        return null;
-    }
-
-    @Nullable
-    private static DirectNativeLeaf tryBuildItemDirectLeaf(
-            CommandContext<CommandSourceStack> top,
-            List<ParsedCommandNode<CommandSourceStack>> nodes
-    ) {
-        int n = nodes.size();
-        String op = nodes.get(1).getNode().getName();
-        String targetKind = nodes.get(2).getNode().getName();
-        boolean targetBlock;
-        if ("block".equals(targetKind)) {
-            targetBlock = true;
-        } else if ("entity".equals(targetKind)) {
-            targetBlock = false;
-        } else {
-            return null;
-        }
-        Coordinates targetPos = targetBlock ? top.getArgument("pos", Coordinates.class) : null;
-        FastLeafSelector targetSel = targetBlock ? null : FastLeafSelector.bind(
-                top, nodes, 3, top.getArgument("targets", EntitySelector.class));
-        int targetSlot = top.getArgument("slot", Integer.class);
-
-        if ("modify".equals(op) && n == 6) {
-            LootModifierResolver modRes = extractLootModifierResolver(top, "modifier");
-            if (modRes == null) return null;
-            if (targetBlock) {
-                return (state, execLevel, css) -> {
-                    if (!css.isSilent()) return false;
-                    LootItemFunction fn = modRes.resolve(css);
-                    if (fn == null) {
-                        state.lastSuccess = false;
-                        state.lastResult = 0;
-                        return true;
-                    }
-                    Container c = getLoadedBlockContainer(execLevel, css, targetPos);
-                    if (c == null || targetSlot < 0 || targetSlot >= c.getContainerSize()) {
-                        state.lastSuccess = false;
-                        state.lastResult = 0;
-                        return true;
-                    }
-                    Vec3 origin = css.getPosition();
-                    ItemStack modified = ReusableCommandLootContext.applyModifier(
-                            state, execLevel, css.getEntity(), origin.x, origin.y, origin.z,
-                            fn, c.getItem(targetSlot).copy());
-                    c.setItem(targetSlot, modified);
-                    state.lastSuccess = true;
-                    state.lastResult = 1;
-                    return true;
-                };
-            }
-            return (state, execLevel, css) -> {
-                if (!css.isSilent()) return false;
-                LootItemFunction fn = modRes.resolve(css);
-                if (fn == null) {
-                    state.lastSuccess = false;
-                    state.lastResult = 0;
-                    return true;
-                }
-                List<? extends Entity> targets = targetSel.findEntities(execLevel, css);
-                if (targets == null || targets.isEmpty()) {
-                    state.lastSuccess = false;
-                    state.lastResult = 0;
-                    return true;
-                }
-                Vec3 origin = css.getPosition();
-                Entity srcEnt = css.getEntity();
-                int count = 0;
-                for (int i = 0, sz = targets.size(); i < sz; i++) {
-                    Entity e = targets.get(i);
-                    SlotAccess sa = e.getSlot(targetSlot);
-                    if (!isValidSlotAccess(sa)) continue;
-                    ItemStack modified = ReusableCommandLootContext.applyModifier(
-                            state, execLevel, srcEnt, origin.x, origin.y, origin.z,
-                            fn, sa.get().copy());
-                    if (sa.set(modified)) {
-                        count++;
-                        if (e instanceof ServerPlayer sp) {
-                            sp.containerMenu.broadcastChanges();
-                        }
-                    }
-                }
-                state.lastSuccess = count > 0;
-                state.lastResult = count;
-                return true;
-            };
-        }
-
-        if ("replace".equals(op) && n >= 7) {
-            String srcMode = nodes.get(5).getNode().getName();
-            if ("with".equals(srcMode) && (n == 7 || n == 8)) {
-                ItemInput itemInput = top.getArgument("item", ItemInput.class);
-                boolean explicitCount = n == 8;
-                int itemCount = explicitCount ? top.getArgument("count", Integer.class) : 1;
-                return (state, execLevel, css) -> {
-                    if (!css.isSilent()) return false;
-                    ItemStack stack;
-                    try {
-                        stack = itemInput.createItemStack(itemCount, explicitCount);
-                    } catch (CommandSyntaxException ex) {
-                        state.lastSuccess = false;
-                        state.lastResult = 0;
-                        return true;
-                    }
-                    return targetBlock
-                            ? setBlockSlotSilent(state, execLevel, css, targetPos, targetSlot, stack)
-                            : setEntitySlotsSilent(state, execLevel, css, targetSel, targetSlot, stack);
-                };
-            }
-            if ("from".equals(srcMode) && (n == 9 || n == 10)) {
-                String srcKind = nodes.get(6).getNode().getName();
-                boolean srcBlock;
-                if ("block".equals(srcKind)) {
-                    srcBlock = true;
-                } else if ("entity".equals(srcKind)) {
-                    srcBlock = false;
-                } else {
-                    return null;
-                }
-                Coordinates srcPos = srcBlock ? top.getArgument("source", Coordinates.class) : null;
-                FastLeafSelector srcSel = srcBlock ? null : FastLeafSelector.bind(
-                        top, nodes, 7, top.getArgument("source", EntitySelector.class));
-                int srcSlot = top.getArgument("sourceSlot", Integer.class);
-                LootModifierResolver modRes = n == 10 ? extractLootModifierResolver(top, "modifier") : null;
-                if (n == 10 && modRes == null) return null;
-                return (state, execLevel, css) -> {
-                    if (!css.isSilent()) return false;
-                    ItemStack srcStack;
-                    if (srcBlock) {
-                        Container sc = getLoadedBlockContainer(execLevel, css, srcPos);
-                        if (sc == null || srcSlot < 0 || srcSlot >= sc.getContainerSize()) {
-                            state.lastSuccess = false;
-                            state.lastResult = 0;
-                            return true;
-                        }
-                        srcStack = sc.getItem(srcSlot).copy();
-                    } else {
-                        Entity se = srcSel.findSingleEntity(execLevel, css);
-                        if (se == null) {
-                            state.lastSuccess = false;
-                            state.lastResult = 0;
-                            return true;
-                        }
-                        SlotAccess ssa = se.getSlot(srcSlot);
-                        if (!isValidSlotAccess(ssa)) {
-                            state.lastSuccess = false;
-                            state.lastResult = 0;
-                            return true;
-                        }
-                        srcStack = ssa.get().copy();
-                    }
-                    if (modRes != null) {
-                        LootItemFunction fn = modRes.resolve(css);
-                        if (fn == null) {
-                            state.lastSuccess = false;
-                            state.lastResult = 0;
-                            return true;
-                        }
-                        Vec3 origin = css.getPosition();
-                        srcStack = ReusableCommandLootContext.applyModifier(
-                                state, execLevel, css.getEntity(), origin.x, origin.y, origin.z, fn, srcStack);
-                    }
-                    return targetBlock
-                            ? setBlockSlotSilent(state, execLevel, css, targetPos, targetSlot, srcStack)
-                            : setEntitySlotsSilent(state, execLevel, css, targetSel, targetSlot, srcStack);
-                };
-            }
-        }
-        return null;
-    }
-
-    @Nullable
-    private static StorageOpKind classifyStorageModifyOp(String opName) {
-        return switch (opName) {
-            case "set" -> StorageOpKind.SET;
-            case "merge" -> StorageOpKind.MERGE;
-            case "append" -> StorageOpKind.APPEND;
-            case "prepend" -> StorageOpKind.PREPEND;
-            case "insert" -> StorageOpKind.INSERT;
-            default -> null;
-        };
-    }
-
-    @Nullable
-    private static DirectNativeLeaf tryBuildDataStorageDirectLeaf(
-            CommandContext<CommandSourceStack> top,
-            List<ParsedCommandNode<CommandSourceStack>> nodes
-    ) {
-        int n = nodes.size();
-        if (n < 4 || !"storage".equals(nodes.get(2).getNode().getName())) {
-            return null;
-        }
-        String sub = nodes.get(1).getNode().getName();
-        net.minecraft.resources.Identifier targetId =
-                top.getArgument("target", net.minecraft.resources.Identifier.class);
-        if ("get".equals(sub)) {
-            if (n == 4) {
-                return (state, execLevel, css) -> css.isSilent()
-                        && NbtRuntimeOps.executeSilentStorageGet(state, execLevel, targetId, null, false, 1.0);
-            }
-            if (n == 5) {
-                NbtPathArgument.NbtPath path = top.getArgument("path", NbtPathArgument.NbtPath.class);
-                return (state, execLevel, css) -> css.isSilent()
-                        && NbtRuntimeOps.executeSilentStorageGet(state, execLevel, targetId, path, false, 1.0);
-            }
-            if (n == 6) {
-                NbtPathArgument.NbtPath path = top.getArgument("path", NbtPathArgument.NbtPath.class);
-                double scale = top.getArgument("scale", Double.class);
-                return (state, execLevel, css) -> css.isSilent()
-                        && NbtRuntimeOps.executeSilentStorageGet(state, execLevel, targetId, path, true, scale);
-            }
-            return null;
-        }
-        if ("remove".equals(sub) && n == 5) {
-            NbtPathArgument.NbtPath path = top.getArgument("path", NbtPathArgument.NbtPath.class);
-            return (state, execLevel, css) -> css.isSilent()
-                    && NbtRuntimeOps.executeSilentStorageRemove(state, execLevel, targetId, path);
-        }
-        if ("merge".equals(sub) && n == 5) {
-            CompoundTag patch = top.getArgument("nbt", CompoundTag.class);
-            return (state, execLevel, css) -> css.isSilent()
-                    && NbtRuntimeOps.executeSilentStorageMerge(state, execLevel, targetId, patch);
-        }
-        if ("modify".equals(sub) && n >= 8) {
-            StorageOpKind op = classifyStorageModifyOp(nodes.get(5).getNode().getName());
-            if (op == null) return null;
-            NbtPathArgument.NbtPath targetPath = top.getArgument("targetPath", NbtPathArgument.NbtPath.class);
-            int insertIdx = op == StorageOpKind.INSERT ? top.getArgument("index", Integer.class) : 0;
-            int srcStart = op == StorageOpKind.INSERT ? 7 : 6;
-            if (n == srcStart + 2 && "value".equals(nodes.get(srcStart).getNode().getName())) {
-                Tag val = top.getArgument("value", Tag.class);
-                return (state, execLevel, css) -> css.isSilent()
-                        && NbtRuntimeOps.executeSilentStorageModify(
-                                state, execLevel, targetId, targetPath, op, insertIdx, val, null, null);
-            }
-            if ((n == srcStart + 3 || n == srcStart + 4)
-                    && "from".equals(nodes.get(srcStart).getNode().getName())
-                    && "storage".equals(nodes.get(srcStart + 1).getNode().getName())) {
-                net.minecraft.resources.Identifier srcId =
-                        top.getArgument("source", net.minecraft.resources.Identifier.class);
-                NbtPathArgument.NbtPath srcPath = n == srcStart + 4
-                        ? top.getArgument("sourcePath", NbtPathArgument.NbtPath.class) : null;
-                return (state, execLevel, css) -> css.isSilent()
-                        && NbtRuntimeOps.executeSilentStorageModify(
-                                state, execLevel, targetId, targetPath, op, insertIdx, null, srcId, srcPath);
-            }
-        }
-        return null;
-    }
-
-    @Nullable
-    static BlueprintNativeLeaf tryBuildDataStorageBlueprintLeaf(
-            CommandContext<CommandSourceStack> sampleCtx
-    ) {
-        if (sampleCtx == null) return null;
-        try {
-            List<ParsedCommandNode<CommandSourceStack>> nodes = sampleCtx.getNodes();
-            int n = nodes.size();
-            if (n < 4 || !"data".equals(nodes.get(0).getNode().getName())
-                    || !"storage".equals(nodes.get(2).getNode().getName())) {
-                return null;
-            }
-            // Validate argument types on the sample context before installing the fast leaf.
-            sampleCtx.getArgument("target", net.minecraft.resources.Identifier.class);
-            String sub = nodes.get(1).getNode().getName();
-            if ("get".equals(sub)) {
-                if (n == 4) {
-                    return (state, execLevel, css, ctx) -> css.isSilent()
-                            && NbtRuntimeOps.executeSilentStorageGet(
-                                    state, execLevel,
-                                    ctx.getArgument("target", net.minecraft.resources.Identifier.class),
-                                    null, false, 1.0);
-                }
-                if (n == 5) {
-                    sampleCtx.getArgument("path", NbtPathArgument.NbtPath.class);
-                    return (state, execLevel, css, ctx) -> css.isSilent()
-                            && NbtRuntimeOps.executeSilentStorageGet(
-                                    state, execLevel,
-                                    ctx.getArgument("target", net.minecraft.resources.Identifier.class),
-                                    ctx.getArgument("path", NbtPathArgument.NbtPath.class),
-                                    false, 1.0);
-                }
-                if (n == 6) {
-                    sampleCtx.getArgument("path", NbtPathArgument.NbtPath.class);
-                    sampleCtx.getArgument("scale", Double.class);
-                    return (state, execLevel, css, ctx) -> css.isSilent()
-                            && NbtRuntimeOps.executeSilentStorageGet(
-                                    state, execLevel,
-                                    ctx.getArgument("target", net.minecraft.resources.Identifier.class),
-                                    ctx.getArgument("path", NbtPathArgument.NbtPath.class),
-                                    true, ctx.getArgument("scale", Double.class));
-                }
-                return null;
-            }
-            if ("remove".equals(sub) && n == 5) {
-                sampleCtx.getArgument("path", NbtPathArgument.NbtPath.class);
-                return (state, execLevel, css, ctx) -> css.isSilent()
-                        && NbtRuntimeOps.executeSilentStorageRemove(
-                                state, execLevel,
-                                ctx.getArgument("target", net.minecraft.resources.Identifier.class),
-                                ctx.getArgument("path", NbtPathArgument.NbtPath.class));
-            }
-            if ("merge".equals(sub) && n == 5) {
-                sampleCtx.getArgument("nbt", CompoundTag.class);
-                return (state, execLevel, css, ctx) -> css.isSilent()
-                        && NbtRuntimeOps.executeSilentStorageMerge(
-                                state, execLevel,
-                                ctx.getArgument("target", net.minecraft.resources.Identifier.class),
-                                ctx.getArgument("nbt", CompoundTag.class));
-            }
-            if ("modify".equals(sub) && n >= 8) {
-                StorageOpKind op = classifyStorageModifyOp(nodes.get(5).getNode().getName());
-                if (op == null) return null;
-                sampleCtx.getArgument("targetPath", NbtPathArgument.NbtPath.class);
-                boolean hasIdx = op == StorageOpKind.INSERT;
-                if (hasIdx) {
-                    sampleCtx.getArgument("index", Integer.class);
-                }
-                int srcStart = hasIdx ? 7 : 6;
-                if (n == srcStart + 2 && "value".equals(nodes.get(srcStart).getNode().getName())) {
-                    sampleCtx.getArgument("value", Tag.class);
-                    return (state, execLevel, css, ctx) -> css.isSilent()
-                            && NbtRuntimeOps.executeSilentStorageModify(
-                                    state, execLevel,
-                                    ctx.getArgument("target", net.minecraft.resources.Identifier.class),
-                                    ctx.getArgument("targetPath", NbtPathArgument.NbtPath.class),
-                                    op,
-                                    hasIdx ? ctx.getArgument("index", Integer.class) : 0,
-                                    ctx.getArgument("value", Tag.class),
-                                    null, null);
-                }
-                if ((n == srcStart + 3 || n == srcStart + 4)
-                        && "from".equals(nodes.get(srcStart).getNode().getName())
-                        && "storage".equals(nodes.get(srcStart + 1).getNode().getName())) {
-                    sampleCtx.getArgument("source", net.minecraft.resources.Identifier.class);
-                    boolean hasSrcPath = n == srcStart + 4;
-                    if (hasSrcPath) {
-                        sampleCtx.getArgument("sourcePath", NbtPathArgument.NbtPath.class);
-                    }
-                    return (state, execLevel, css, ctx) -> css.isSilent()
-                            && NbtRuntimeOps.executeSilentStorageModify(
-                                    state, execLevel,
-                                    ctx.getArgument("target", net.minecraft.resources.Identifier.class),
-                                    ctx.getArgument("targetPath", NbtPathArgument.NbtPath.class),
-                                    op,
-                                    hasIdx ? ctx.getArgument("index", Integer.class) : 0,
-                                    null,
-                                    ctx.getArgument("source", net.minecraft.resources.Identifier.class),
-                                    hasSrcPath ? ctx.getArgument("sourcePath", NbtPathArgument.NbtPath.class) : null);
-                }
-            }
-        } catch (Throwable ignored) {
-            // Unexpected or modded argument shape -> fall back cleanly to Vanilla command lambda.
-        }
-        return null;
     }
 
     // =========================================================================
@@ -1922,12 +751,12 @@ public final class CommandDispatchRuntimeOps {
     ) {
         if (la.leafMode == LEAF_SAFE) {
             executeDirectLeaf(state, execLevel, la.directLeafCmd, la.directTopCtx,
-                    la.mayMutateCss, la.allowMutableCss, la, la.directNativeLeaf, la, false);
+                    la.mayMutateCss, la.allowMutableCss, la, la, false);
             return;
         }
         if (la.leafMode == LEAF_WATERMARK) {
             executeWatermarkDirectLeaf(state, execLevel, la.directLeafCmd, la.directTopCtx,
-                    la.trimmedCmd, la.chain, la.origUnboundAction, la.allowMutableCss, la.directNativeLeaf, la, false);
+                    la.trimmedCmd, la.chain, la.origUnboundAction, la.allowMutableCss, la, false);
             return;
         }
         if (la.origUnboundAction != null) {
@@ -2198,18 +1027,8 @@ public final class CommandDispatchRuntimeOps {
                 state.lastResult = 0;
                 return;
             }
-            BlueprintNativeLeaf bpLeaf = null;
-            if (lba.isDataRoot) {
-                if (lba.blueprintNativeChecked) {
-                    bpLeaf = lba.blueprintNativeLeaf;
-                } else {
-                    bpLeaf = tryBuildDataStorageBlueprintLeaf(leafCtx);
-                    lba.blueprintNativeLeaf = bpLeaf;
-                    lba.blueprintNativeChecked = true;
-                }
-            }
             executeDirectLeaf(state, execLevel, lba.directLeafCmd, leafCtx,
-                    lba.mayMutateCss, lba.allowMutableCss, null, null, bpLeaf, lba, true);
+                    lba.mayMutateCss, lba.allowMutableCss, null, lba, true);
             ServerJitManager mgr = ServerJitManager.resolve(state, execLevel);
             if (mgr != null) mgr.recordMacroTemplateFastDispatch();
             return;
@@ -2223,7 +1042,7 @@ public final class CommandDispatchRuntimeOps {
                 return;
             }
             executeWatermarkDirectLeaf(state, execLevel, lba.directLeafCmd, leafCtx,
-                    lba.trimmedCmd, null, null, lba.allowMutableCss, null, lba, true);
+                    lba.trimmedCmd, null, null, lba.allowMutableCss, lba, true);
             ServerJitManager mgr = ServerJitManager.resolve(state, execLevel);
             if (mgr != null) mgr.recordMacroTemplateFastDispatch();
             return;
@@ -3959,12 +2778,12 @@ public final class CommandDispatchRuntimeOps {
         }
         if (entry.leafMode == LEAF_SAFE) {
             executeDirectLeaf(state, execLevel, entry.directLeafCmd, entry.directTopCtx,
-                    entry.mayMutateCss, entry.allowMutableCss, null, entry.directNativeLeaf, entry, false);
+                    entry.mayMutateCss, entry.allowMutableCss, null, entry, false);
             return;
         }
         if (entry.leafMode == LEAF_WATERMARK) {
             executeWatermarkDirectLeaf(state, execLevel, entry.directLeafCmd, entry.directTopCtx,
-                    entry.trimmedCmd, entry.chain, null, entry.allowMutableCss, entry.directNativeLeaf, entry, false);
+                    entry.trimmedCmd, entry.chain, null, entry.allowMutableCss, entry, false);
             return;
         }
         executeContextChainOnSharedCtx(state, execLevel, entry.trimmedCmd, entry.chain);
@@ -3986,10 +2805,10 @@ public final class CommandDispatchRuntimeOps {
         boolean allowMutableCss = isMutableCssSafeRoot(root);
         if (leafMode == LEAF_SAFE) {
             boolean mayMutateCss = "team".equals(root) || "data".equals(root);
-            executeDirectLeaf(state, execLevel, cmd, top, mayMutateCss, allowMutableCss, null, null, null, false);
+            executeDirectLeaf(state, execLevel, cmd, top, mayMutateCss, allowMutableCss, null, null, false);
             return true;
         }
-        executeWatermarkDirectLeaf(state, execLevel, cmd, top, trimmedCmd, chain, null, allowMutableCss, null, null, false);
+        executeWatermarkDirectLeaf(state, execLevel, cmd, top, trimmedCmd, chain, null, allowMutableCss, null, false);
         return true;
     }
 
@@ -4024,24 +2843,6 @@ public final class CommandDispatchRuntimeOps {
             boolean mayMutateCss,
             boolean allowMutableCss,
             @Nullable LinkedVanillaAction linkedAction,
-            @Nullable DirectNativeLeaf directNativeLeaf,
-            @Nullable PermCheckCache permCache,
-            boolean permAlreadyChecked
-    ) {
-        executeDirectLeaf(state, execLevel, leafCmd, topCtx, mayMutateCss, allowMutableCss,
-                linkedAction, directNativeLeaf, null, permCache, permAlreadyChecked);
-    }
-
-    private static void executeDirectLeaf(
-            JitExecState state,
-            ServerLevel execLevel,
-            Command<CommandSourceStack> leafCmd,
-            CommandContext<CommandSourceStack> topCtx,
-            boolean mayMutateCss,
-            boolean allowMutableCss,
-            @Nullable LinkedVanillaAction linkedAction,
-            @Nullable DirectNativeLeaf directNativeLeaf,
-            @Nullable BlueprintNativeLeaf blueprintNativeLeaf,
             @Nullable PermCheckCache permCache,
             boolean permAlreadyChecked
     ) {
@@ -4075,12 +2876,6 @@ public final class CommandDispatchRuntimeOps {
             mutableView.freeze();
         }
         try {
-            if (directNativeLeaf != null && directNativeLeaf.tryExecuteSilent(state, execLevel, css)) {
-                return;
-            }
-            if (blueprintNativeLeaf != null && blueprintNativeLeaf.tryExecuteSilent(state, execLevel, css, topCtx)) {
-                return;
-            }
             CommandContext<CommandSourceStack> bound;
             if (linkedAction != null) {
                 CommandContext<CommandSourceStack> cached = linkedAction.cachedBoundCtx;
@@ -4143,7 +2938,6 @@ public final class CommandDispatchRuntimeOps {
             @Nullable ContextChain<CommandSourceStack> chain,
             @Nullable UnboundEntryAction<CommandSourceStack> fallbackUnbound,
             boolean allowMutableCss,
-            @Nullable DirectNativeLeaf directNativeLeaf,
             @Nullable PermCheckCache permCache,
             boolean permAlreadyChecked
     ) {
@@ -4277,14 +3071,10 @@ public final class CommandDispatchRuntimeOps {
         }
 
         try {
-            if (directNativeLeaf != null && directNativeLeaf.tryExecuteSilent(state, execLevel, css)) {
-                // Fall through cleanly to finally (watermark drain + css scrub).
-            } else {
-                CommandContext<CommandSourceStack> bound = topCtx.getSource() == css ? topCtx : topCtx.copyFor(css);
-                int result = leafCmd.run(bound);
-                state.lastSuccess = true;
-                state.lastResult = result;
-            }
+            CommandContext<CommandSourceStack> bound = topCtx.getSource() == css ? topCtx : topCtx.copyFor(css);
+            int result = leafCmd.run(bound);
+            state.lastSuccess = true;
+            state.lastResult = result;
         } catch (CommandSyntaxException ex) {
             if (!css.isSilent()) {
                 css.sendFailure(ComponentUtils.fromMessage(ex.getRawMessage()));

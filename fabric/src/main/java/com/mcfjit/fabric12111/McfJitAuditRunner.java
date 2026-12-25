@@ -26,7 +26,6 @@ import java.util.*;
  * Verifies:
  * <ol>
  *   <li>Zero compile failures and zero strict-verify ({@code -Dmcfjit.verify=true}) violations.</li>
- *   <li>Stage 3B Shadow Spill Frame stack cleanliness ({@code activeSpillState == null}).</li>
  *   <li>1-to-1 consistency of {@link HolderBucketIndex} reverse indexes for EVERY live
  *       {@link Objective} and {@link PlayerTeam} against {@link ServerScoreboard}.</li>
  *   <li>Entity {@link CachedScoreEntity} cached {@code PlayerTeam} and {@code TrackablePlayerScores}
@@ -86,15 +85,7 @@ public final class McfJitAuditRunner {
 
         ServerScoreboard sb = server.getScoreboard();
 
-        // 1. Shadow Spill Frame cleanliness at command/tick boundary
-        if (sb instanceof ShadowSpillScoreboardAccess spillAcc) {
-            JitExecState active = spillAcc.mcfjit$getActiveSpillState();
-            if (active != null && active.spillDepth > 0) {
-                violations.add("ShadowSpill leaked activeSpillState with spillDepth=" + active.spillDepth);
-            }
-        }
-
-        // 2. HolderBucketIndex reverse-index audit vs ServerScoreboard
+        // 1. HolderBucketIndex reverse-index audit vs ServerScoreboard
         int objectivesAudited = 0;
         int teamsAudited = 0;
         List<String> sampleObjectives = new ArrayList<>();

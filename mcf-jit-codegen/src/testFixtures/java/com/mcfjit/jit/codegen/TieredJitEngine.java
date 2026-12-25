@@ -810,8 +810,6 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             float yaw, float pitch,
             int ctxFlags
     ) {
-        // Mirror MixinServerFunctionManager.execute: drain any active shadow spill before entering a function
-        MockRuntimeOps.drainPendingSpills(world);
         state.runtimeHost = this;
         int savedDepth = state.callDepth;
         try {
@@ -821,9 +819,6 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             throw new RuntimeException("JIT execution failed for " + fnId, t);
         } finally {
             state.callDepth = savedDepth;
-            if (state.spillDepth > 0) {
-                MockRuntimeOps.drainPendingSpillsForState(state);
-            }
         }
     }
 
@@ -850,8 +845,6 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             int ctxFlags,
             Object[] macroArgs
     ) {
-        // Mirror MixinServerFunctionManager.execute: drain any active shadow spill before entering a function
-        MockRuntimeOps.drainPendingSpills(world);
         state.runtimeHost = this;
         int savedDepth = state.callDepth;
         try {
@@ -861,9 +854,6 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             throw new RuntimeException("JIT macro execution failed for " + fnId, t);
         } finally {
             state.callDepth = savedDepth;
-            if (state.spillDepth > 0) {
-                MockRuntimeOps.drainPendingSpillsForState(state);
-            }
         }
     }
 

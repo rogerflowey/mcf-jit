@@ -587,7 +587,7 @@ class PerfAndScalingCodegenTest {
         ResourceId leafId = ResourceId.parse("perf:leaf");
 
         try (TieredJitEngine engine = new TieredJitEngine(pack, MockRuntimeOps.abiSpec(),
-                new IrPassPipeline(IrPassPipeline.Options.allEnabled().withFunctionInline(false)),
+                IrPassPipeline.allEnabled(),
                 true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             engine.compileNow(leafId);
             engine.compileNow(callerId);

@@ -117,27 +117,6 @@ public final class RuntimeBridgeContract {
     public static final MethodSpec CHECK_SCORE_COMPARE_SLOT = register(BridgeDomain.SCORE, "checkScoreCompareSlot",
             abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/Object;ILjava/lang/Object;Ljava/lang/Object;)I");
 
-    /**
-     * Stage 3B Shadow Spill Frame prologue: pushes a zero-allocation shadow spill frame onto
-     * {@code state} and attaches {@code activeSpillState} on the scoreboard.
-     * Return-code protocol (formalized in {@link ShadowSpillMeta}):
-     * {@code >= 0} (base index in {@code state.spillVals} to populate),
-     * {@link ShadowSpillMeta#STATUS_PUSHED_NO_DIRTY} ({@code -1}, frame pushed with 0 dirty slots, reload guard active),
-     * {@link ShadowSpillMeta#STATUS_FALLBACK_NO_FLUSH} ({@code -2}, fallback with no flush needed/possible),
-     * {@link ShadowSpillMeta#STATUS_NOOP} ({@code -3}, fast no-op: 0 dirty &amp; 0 reloads), or
-     * {@link ShadowSpillMeta#STATUS_EAGER_FLUSH} ({@code -4}, depth overflow or non-mixin scoreboard eager flush via {@code spill$eager}).
-     */
-    public static final MethodSpec BEGIN_SHADOW_SPILL = register(BridgeDomain.SCORE, "beginShadowSpill",
-            abi -> "(" + abi.execStateDesc() + abi.levelDesc() + "Ljava/lang/Object;JJ)I");
-
-    /**
-     * Stage 3B Shadow Spill Frame epilogue: checks {@code state.callbackSeq == seqBefore};
-     * on the fast path pops the shadow frame and returns {@code false} (skipping {@code dirtyMask}
-     * clearing and all {@code SlotLoad}s); on callback/drain returns {@code true}.
-     */
-    public static final MethodSpec END_SHADOW_SPILL = register(BridgeDomain.SCORE, "endShadowSpill",
-            abi -> "(" + abi.execStateDesc() + abi.levelDesc() + "II)Z");
-
     // ---- 2. SELECTOR Domain ----
 
     public static final MethodSpec SELECT_ENTITIES = register(BridgeDomain.SELECTOR, "selectEntities",

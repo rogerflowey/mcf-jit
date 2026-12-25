@@ -11,7 +11,6 @@ import com.mcfjit.turbo.mixin.AccessorMarkerData;
 import com.mojang.authlib.GameProfile;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.ParseResults;
-import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ContextChain;
 import net.minecraft.SharedConstants;
 import net.minecraft.advancements.criterion.NbtPredicate;
@@ -82,9 +81,9 @@ import static org.junit.jupiter.api.Assertions.*;
  *       {@code equipment.<slot>}, {@code Item}, and container {@code Items[{Slot:Nb}]}.</li>
  *   <li>{@code REMOVE Items} Vanilla parity on {@link BarrelBlockEntity} ({@code saveIfEmpty=true})
  *       vs {@link ShulkerBoxBlockEntity} ({@code saveIfEmpty=false}), plus direct entity {@code REMOVE}.</li>
- *   <li>{@link NbtRuntimeOps#parsedPathToMcNbtPath} cache hit identity + zero-exception
- *       {@code DataCommands} storage native fast path (both {@code DirectNativeLeaf} and
- *       {@code BlueprintNativeLeaf}) verified 100% bit-for-bit against Vanilla {@link DataCommands}.</li>
+ *   <li>{@link NbtRuntimeOps#parsedPathToMcNbtPath} cache hit identity + universal direct-leaf
+ *       {@code DataCommands} storage dispatch ({@code LinkedVanillaAction} + {@code MutableCssView})
+ *       verified 100% bit-for-bit against Vanilla {@link DataCommands}.</li>
  * </ol>
  */
 class NbtHotPathsAndTier4DataTest {
@@ -520,11 +519,11 @@ class NbtHotPathsAndTier4DataTest {
     }
 
     // -------------------------------------------------------------------------
-    // 4. parsedPathToMcNbtPath cache + zero-exception DataCommands storage native fast path
+    // 4. parsedPathToMcNbtPath cache + universal DataCommands storage leaf parity
     // -------------------------------------------------------------------------
 
     @Test
-    void parsedPathCacheAndDataCommandsStorageNativeLeavesMatchVanillaBitForBit() throws Exception {
+    void parsedPathCacheAndDataCommandsStorageUniversalLeafMatchVanillaBitForBit() throws Exception {
         // 4a. parsedPathToMcNbtPath cache identity hit
         var parsedPath = new NbtPathPackratGrammar.ParsedNbtPath(
                 List.of(new NbtPathPackratGrammar.PathSegment.FieldKey("a", false),
@@ -534,7 +533,7 @@ class NbtHotPathsAndTier4DataTest {
         assertNotNull(p1);
         assertSame(p1, p2, "parsedPathToMcNbtPath must return cached immutable NbtPath instance");
 
-        // 4b. Differential parity against REAL Vanilla DataCommands for BOTH DirectNativeLeaf & BlueprintNativeLeaf!
+        // 4b. Differential parity against REAL Vanilla DataCommands via universal LinkedVanillaAction leaf path
         CommandDispatcher<CommandSourceStack> disp = new CommandDispatcher<>();
         DataCommands.register(disp);
 
@@ -542,7 +541,7 @@ class NbtHotPathsAndTier4DataTest {
                 // modify set value (create & unchanged no-op)
                 "data modify storage test:dst a.b set value 42",
                 "data modify storage test:dst a.b set value 42",
-                // modify set from missing source path (zero exception!)
+                // modify set from missing source path
                 "data modify storage test:dst a.b set from storage test:src does.not.exist",
                 // modify set from present storage path
                 "data modify storage test:dst copied set from storage test:src nested",
@@ -572,20 +571,18 @@ class NbtHotPathsAndTier4DataTest {
 
         StubLevel vanillaLevel = makeLevel();
         StubLevel directLevel = makeLevel();
-        StubLevel bpLevel = makeLevel();
         seedTestStorages(vanillaLevel);
         seedTestStorages(directLevel);
-        seedTestStorages(bpLevel);
 
         List<Component> vFeedback = new ArrayList<>();
         List<Component> dFeedback = new ArrayList<>();
-        List<Component> bFeedback = new ArrayList<>();
         CommandSourceStack vCss = makeSource(vanillaLevel, true, vFeedback);
         CommandSourceStack dCss = makeSource(directLevel, true, dFeedback);
-        CommandSourceStack bCss = makeSource(bpLevel, true, bFeedback);
 
         JitExecState dState = new JitExecState();
-        JitExecState bState = new JitExecState();
+        dState.reset(10_000, 100, false);
+        dState.baseSource = dCss;
+        dState.matLevel = directLevel;
 
         for (String cmd : commands) {
             ParseResults<CommandSourceStack> vParse = disp.parse(cmd, vCss);
@@ -603,53 +600,47 @@ class NbtHotPathsAndTier4DataTest {
                 vResult = 0;
             }
 
-            // Run DirectNativeLeaf (built inside LinkedVanillaAction)
+            // Run universal LinkedVanillaAction direct leaf path
             ParseResults<CommandSourceStack> dParse = disp.parse(cmd, dCss);
             ContextChain<CommandSourceStack> dChain = ContextChain.tryFlatten(dParse.getContext().build(cmd)).orElseThrow();
             CommandDispatchRuntimeOps.LinkedVanillaAction la = new CommandDispatchRuntimeOps.LinkedVanillaAction(
                     new VanillaCommandPayload(null, dChain, cmd, false));
-            assertNotNull(la.directNativeLeaf, "DirectNativeLeaf must match storage command: " + cmd);
-            assertTrue(la.directNativeLeaf.tryExecuteSilent(dState, directLevel, dCss),
-                    "DirectNativeLeaf must handle silent storage command: " + cmd);
-            assertEquals(vSuccess, dState.lastSuccess, "DirectNativeLeaf lastSuccess mismatch on: " + cmd);
-            assertEquals(vResult, dState.lastResult, "DirectNativeLeaf lastResult mismatch on: " + cmd);
-
-            // Run BlueprintNativeLeaf (built by tryBuildDataStorageBlueprintLeaf)
-            ParseResults<CommandSourceStack> bParse = disp.parse(cmd, bCss);
-            CommandContext<CommandSourceStack> bTop = ContextChain.tryFlatten(bParse.getContext().build(cmd))
-                    .orElseThrow().getTopContext();
-            CommandDispatchRuntimeOps.BlueprintNativeLeaf bpLeaf =
-                    CommandDispatchRuntimeOps.tryBuildDataStorageBlueprintLeaf(bTop);
-            assertNotNull(bpLeaf, "BlueprintNativeLeaf must match storage command: " + cmd);
-            assertTrue(bpLeaf.tryExecuteSilent(bState, bpLevel, bCss, bTop),
-                    "BlueprintNativeLeaf must handle silent storage command: " + cmd);
-            assertEquals(vSuccess, bState.lastSuccess, "BlueprintNativeLeaf lastSuccess mismatch on: " + cmd);
-            assertEquals(vResult, bState.lastResult, "BlueprintNativeLeaf lastResult mismatch on: " + cmd);
+            assertNotNull(la.directLeafCmd, "Universal direct leaf must match storage command: " + cmd);
+            CommandDispatchRuntimeOps.invokeVanillaAction(dState, directLevel, la, false);
+            assertEquals(vSuccess, dState.lastSuccess, "Universal leaf lastSuccess mismatch on: " + cmd);
+            assertEquals(vResult, dState.lastResult, "Universal leaf lastResult mismatch on: " + cmd);
 
             // Bit-exact storage state comparison after every command
             assertEquals(vanillaLevel.srv.storage.map, directLevel.srv.storage.map,
-                    "DirectNativeLeaf storage state diverged after: " + cmd);
-            assertEquals(vanillaLevel.srv.storage.map, bpLevel.srv.storage.map,
-                    "BlueprintNativeLeaf storage state diverged after: " + cmd);
+                    "Universal leaf storage state diverged after: " + cmd);
         }
 
-        // Non-silent CommandSourceStack MUST return false so Vanilla sends exact feedback/failure messages
+        // Non-silent CommandSourceStack MUST emit exact Vanilla feedback/failure messages
         List<Component> nonSilentFeedback = new ArrayList<>();
         CommandSourceStack loudCss = makeSource(directLevel, false, nonSilentFeedback);
+        dState.baseSource = loudCss;
+        dState.invalidateCssCache();
         String sampleCmd = "data modify storage test:dst loud set value 1";
         ContextChain<CommandSourceStack> loudChain = ContextChain.tryFlatten(
                 disp.parse(sampleCmd, loudCss).getContext().build(sampleCmd)).orElseThrow();
         CommandDispatchRuntimeOps.LinkedVanillaAction loudLa = new CommandDispatchRuntimeOps.LinkedVanillaAction(
                 new VanillaCommandPayload(null, loudChain, sampleCmd, false));
-        assertNotNull(loudLa.directNativeLeaf);
-        assertFalse(loudLa.directNativeLeaf.tryExecuteSilent(dState, directLevel, loudCss),
-                "Non-silent CommandSourceStack must delegate to Vanilla DataCommands");
+        assertNotNull(loudLa.directLeafCmd);
+        CommandDispatchRuntimeOps.invokeVanillaAction(dState, directLevel, loudLa, false);
+        assertTrue(dState.lastSuccess);
+        assertEquals(1, dState.lastResult);
+        assertFalse(nonSilentFeedback.isEmpty(), "Non-silent CommandSourceStack must receive Vanilla success feedback");
 
-        CommandDispatchRuntimeOps.BlueprintNativeLeaf loudBp =
-                CommandDispatchRuntimeOps.tryBuildDataStorageBlueprintLeaf(loudChain.getTopContext());
-        assertNotNull(loudBp);
-        assertFalse(loudBp.tryExecuteSilent(bState, bpLevel, loudCss, loudChain.getTopContext()),
-                "Non-silent BlueprintNativeLeaf must delegate to Vanilla DataCommands");
+        nonSilentFeedback.clear();
+        String missingCmd = "data get storage test:dst definitely_missing_key";
+        ContextChain<CommandSourceStack> missingChain = ContextChain.tryFlatten(
+                disp.parse(missingCmd, loudCss).getContext().build(missingCmd)).orElseThrow();
+        CommandDispatchRuntimeOps.LinkedVanillaAction missingLa = new CommandDispatchRuntimeOps.LinkedVanillaAction(
+                new VanillaCommandPayload(null, missingChain, missingCmd, false));
+        CommandDispatchRuntimeOps.invokeVanillaAction(dState, directLevel, missingLa, false);
+        assertFalse(dState.lastSuccess);
+        assertEquals(0, dState.lastResult);
+        assertFalse(nonSilentFeedback.isEmpty(), "Non-silent CommandSourceStack must receive Vanilla failure feedback");
     }
 
     private static void seedTestStorages(StubLevel level) throws Exception {

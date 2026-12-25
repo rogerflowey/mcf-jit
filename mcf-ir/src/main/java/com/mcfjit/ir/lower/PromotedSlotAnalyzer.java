@@ -1,8 +1,8 @@
 package com.mcfjit.ir.lower;
 
 import com.mcfjit.ir.analysis.CallGraph;
+import com.mcfjit.ir.analysis.RegionSizeEstimator;
 import com.mcfjit.ir.model.*;
-import com.mcfjit.ir.pass.FunctionInlinePass;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -46,7 +46,7 @@ public final class PromotedSlotAnalyzer {
         CallGraph callGraph = (includeInlinableCallees && pack != null) ? CallGraph.build(pack) : null;
         Set<ResourceId> activeStack = new HashSet<>();
         if (fn.id() != null) activeStack.add(fn.id());
-        int initialEstBytes = includeInlinableCallees ? FunctionInlinePass.estimateRegionBytes(fn.body()) : 0;
+        int initialEstBytes = includeInlinableCallees ? RegionSizeEstimator.estimateRegionBytes(fn.body()) : 0;
         boolean callerStartedOversized = initialEstBytes > SemanticToCfgLowerer.MAX_COMBINED_INLINE_BYTES;
         int[] inlinedBudget = new int[]{0, initialEstBytes, callerStartedOversized ? 1 : 0};
         collectPromotableRegion(fn.body(), pack, callGraph, activeStack, 0, inlinedBudget, weights,

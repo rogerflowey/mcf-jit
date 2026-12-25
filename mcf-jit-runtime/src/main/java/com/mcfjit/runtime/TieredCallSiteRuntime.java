@@ -796,7 +796,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 config.enableLayer2Opt(),
                 config.strictQuota(),
                 false,
-                pipeline.options().functionInline() && !config.strictQuota());
+                config.enableCfgInlining() && !config.strictQuota());
         this.compiler = new McfBytecodeCompiler(abi, config.splitBudgetBytes());
         this.clusterCompiler = new ClusterBytecodeCompiler(this.compiler);
         this.listener = listener != null ? listener : CompilationListener.NOOP;
@@ -1491,7 +1491,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         JitExecState.CalleeFaultHandler prevFaultHandler = state.calleeFaultHandler;
         state.calleeFaultHandler = this;
         int savedDepth = state.callDepth;
-        final int savedSpillDepth = state.spillDepth;
         try {
             if (slot.isMacro) {
                 CompiledMacroEntry entry = compiled.macroEntry();
@@ -1531,7 +1530,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         } finally {
             state.calleeFaultHandler = prevFaultHandler;
             state.callDepth = savedDepth;
-            state.unwindLeakedSpillFrames(savedSpillDepth);
         }
     }
 
@@ -1691,7 +1689,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             JitExecState.CalleeFaultHandler prevFaultHandler = state.calleeFaultHandler;
             state.calleeFaultHandler = this;
             int savedDepth = state.callDepth;
-            final int savedSpillDepth = state.spillDepth;
             try {
                 if (isMacro) {
                     CompiledMacroEntry entry = compiled.macroEntry();
@@ -1731,7 +1728,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             } finally {
                 state.calleeFaultHandler = prevFaultHandler;
                 state.callDepth = savedDepth;
-                state.unwindLeakedSpillFrames(savedSpillDepth);
             }
         }
         return ExecOutcome.PRE_EXEC_FALLBACK;
@@ -3724,7 +3720,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             int ctxFlags,
             Object[] macroArgs
     ) throws Throwable {
-        final int savedSpillDepth = state != null ? state.spillDepth : 0;
         JitExecState.CalleeFaultHandler prevFaultHandler = state != null ? state.calleeFaultHandler : null;
         if (state != null) {
             state.calleeFaultHandler = this;
@@ -3766,7 +3761,6 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         } finally {
             if (state != null) {
                 state.calleeFaultHandler = prevFaultHandler;
-                state.unwindLeakedSpillFrames(savedSpillDepth);
             }
         }
     }

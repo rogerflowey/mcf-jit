@@ -209,7 +209,6 @@ class RuntimeConcurrencyAndUnloadStressTest {
                                     new Object[]{arg});
                             assertEquals(arg + 100, w.getScore("#m", "s"));
                         }
-                        assertEquals(0, st.spillDepth, "spillDepth must be 0 after execution");
                     }
                     return null;
                 }));

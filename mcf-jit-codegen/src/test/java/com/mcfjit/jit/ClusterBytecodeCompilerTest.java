@@ -130,7 +130,7 @@ class ClusterBytecodeCompilerTest {
                 Region.of(new IrOp.Intrinsic(OpRegistry.OPAQUE_ACTION, List.of(Expr.Const.ofString("ext_cmd")), -1, 1)),
                 ConstPool.EMPTY);
         IrPack pack = base.toBuilder().addFunction(opaqueExt).build();
-        IrPack opt = new IrPassPipeline(IrPassPipeline.Options.structuralOnly().withFunctionInline(false)).run(pack);
+        IrPack opt = IrPassPipeline.structuralOnly().run(pack);
         EffectAnalyzer ea = new EffectAnalyzer(opt);
         ContextLivenessAnalysis cla = new ContextLivenessAnalysis(opt, ea);
         // Disable Layer-2 CFG inlining so root->mid->leaf stay explicit CallInsts for clustering!

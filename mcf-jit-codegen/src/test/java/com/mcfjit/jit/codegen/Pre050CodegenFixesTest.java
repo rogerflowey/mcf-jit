@@ -10,7 +10,6 @@ import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.abi.MockRuntimeOps;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
-import com.mcfjit.jit.abi.ShadowSpillMeta;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
@@ -409,75 +408,6 @@ class Pre050CodegenFixesTest {
         assertTrue(region0Desc[0].contains("[J"),
                 "CfgMethodOutliner MUST spill cross-region int locals read inside Expr.Const(Expr|StringSlice) into primSpill [J]: "
                         + region0Desc[0]);
-    }
-
-    // ---- P2-3: MockRuntimeOps.drainStateFrames savedDepth == 1 fast path & clean multi-frame drain ----
-
-    @Test
-    void p2_3_mockRuntimeOpsDrainStateFramesSingleAndMultiFrameSemantics() {
-        PromotedSlot ps0 = new PromotedSlot(0, ScoreSlot.dummyNamed("#a", "obj"), "#a", "obj");
-        PromotedSlot ps1 = new PromotedSlot(1, ScoreSlot.dummyNamed("#b", "obj"), "#b", "obj");
-        ShadowSpillMeta meta0 = ShadowSpillMeta.create(List.of(ps0, ps1), 0b01L, 0b01L);
-        ShadowSpillMeta meta1 = ShadowSpillMeta.create(List.of(ps0, ps1), 0b11L, 0b11L);
-
-        // 1. savedDepth == 1, dirty == 0L (reload-only frame)
-        MockWorld w1 = new MockWorld();
-        w1.setScore("#a", "obj", 10);
-        JitExecState st1 = new JitExecState();
-        int base1 = MockRuntimeOps.beginShadowSpill(st1, w1, meta0, 0L, 0b01L);
-        assertEquals(-1, base1);
-        assertEquals(1, st1.spillDepth);
-        MockRuntimeOps.drainPendingSpills(w1);
-        assertEquals(0, st1.spillDepth);
-        assertNull(w1.getActiveSpillState());
-        assertEquals(10, w1.getScore("#a", "obj"));
-
-        // 2. savedDepth == 1, dirty != 0L, present == 0L (reset-only frame)
-        MockWorld w2 = new MockWorld();
-        w2.setScore("#a", "obj", 99);
-        JitExecState st2 = new JitExecState();
-        int base2 = MockRuntimeOps.beginShadowSpill(st2, w2, meta0, 0b01L, 0L);
-        assertEquals(0, base2);
-        MockRuntimeOps.drainPendingSpills(w2);
-        assertEquals(0, st2.spillDepth);
-        assertFalse(w2.hasScore("#a", "obj"), "Reset-only single-frame drain MUST reset score");
-
-        // 3. savedDepth == 1, dirty != 0L, present != 0L (flushes exact value)
-        MockWorld w3 = new MockWorld();
-        JitExecState st3 = new JitExecState();
-        int base3 = MockRuntimeOps.beginShadowSpill(st3, w3, meta0, 0b01L, 0b01L);
-        assertEquals(0, base3);
-        st3.spillVals[0] = 1234;
-        MockRuntimeOps.drainPendingSpills(w3);
-        assertEquals(0, st3.spillDepth);
-        assertEquals(1234, w3.getScore("#a", "obj"));
-
-        // 4. savedDepth == 2, all clean frames (dirty == 0L on both -> zero-alloc skip)
-        MockWorld w4 = new MockWorld();
-        w4.setScore("#a", "obj", 5);
-        JitExecState st4 = new JitExecState();
-        assertEquals(-1, MockRuntimeOps.beginShadowSpill(st4, w4, meta0, 0L, 0b01L));
-        assertEquals(-1, MockRuntimeOps.beginShadowSpill(st4, w4, meta1, 0L, 0b11L));
-        assertEquals(2, st4.spillDepth);
-        MockRuntimeOps.drainPendingSpills(w4);
-        assertEquals(0, st4.spillDepth);
-        assertNull(st4.spillSlotsMeta[0]);
-        assertNull(st4.spillSlotsMeta[1]);
-        assertEquals(5, w4.getScore("#a", "obj"));
-
-        // 5. savedDepth == 2, outer-to-inner WAW flush ordering (inner frame overwrites outer!)
-        MockWorld w5 = new MockWorld();
-        JitExecState st5 = new JitExecState();
-        int bOuter = MockRuntimeOps.beginShadowSpill(st5, w5, meta0, 0b01L, 0b01L);
-        st5.spillVals[bOuter] = 100;
-        int bInner = MockRuntimeOps.beginShadowSpill(st5, w5, meta1, 0b11L, 0b11L);
-        st5.spillVals[bInner] = 200;
-        st5.spillVals[bInner + 1] = 300;
-        assertEquals(2, st5.spillDepth);
-        MockRuntimeOps.drainPendingSpills(w5);
-        assertEquals(0, st5.spillDepth);
-        assertEquals(200, w5.getScore("#a", "obj"), "Outer-to-inner WAW order must leave inner value 200");
-        assertEquals(300, w5.getScore("#b", "obj"));
     }
 
     // ---- Stage 3 P2-2: JitExecState flat block cache fields ----

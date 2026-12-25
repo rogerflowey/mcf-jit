@@ -22,6 +22,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.advancements.Advancement;
 import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.advancements.AdvancementProgress;
+import net.minecraft.advancements.AdvancementTree;
 import net.minecraft.advancements.CriteriaTriggers;
 import net.minecraft.advancements.Criterion;
 import net.minecraft.advancements.criterion.ImpossibleTrigger;
@@ -30,6 +31,7 @@ import net.minecraft.commands.CommandBuildContext;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
+import net.minecraft.commands.execution.ExecutionContext;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderGetter;
 import net.minecraft.core.HolderLookup;
@@ -54,6 +56,7 @@ import net.minecraft.server.ReloadableServerRegistries;
 //? }
 import net.minecraft.server.PlayerAdvancements;
 import net.minecraft.server.ServerAdvancementManager;
+import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.commands.AdvancementCommands;
 import net.minecraft.server.commands.EffectCommands;
 import net.minecraft.server.commands.ItemCommands;
@@ -67,6 +70,11 @@ import net.minecraft.server.players.PlayerList;
 //? if >=1.21.11 {
 import net.minecraft.server.permissions.LevelBasedPermissionSet;
 //? }
+//? if >=1.21.2 {
+import net.minecraft.util.profiling.Profiler;
+//? } else {
+//import net.minecraft.util.profiling.InactiveProfiler;
+//? }
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.LockCode;
@@ -75,6 +83,8 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.SlotAccess;
+import net.minecraft.world.level.entity.EntityTypeTest;
+import net.minecraft.world.phys.AABB;
 //? if >=1.21.11 {
 import net.minecraft.world.entity.monster.zombie.Zombie;
 //? } else {
@@ -144,10 +154,10 @@ import static org.junit.jupiter.api.Assertions.*;
  *       {@code AllOfCondition}/{@code AnyOfCondition}/{@code InvertedLootItemCondition} short-circuit
  *       &amp; parity, {@code LocationCheck} direct eval, acyclic non-recursive classification, and
  *       {@code applyModifier} parity.</li>
- *   <li>Part 4B: {@code FastLeafSelector} + {@code DirectNativeLeaf} bit-exact parity for
- *       {@code effect give}, {@code stopsound}, {@code advancement grant/revoke only}, and
- *       {@code item replace}/{@code item modify} (including empty targets, silent vs non-silent,
- *       success count, and error fallback).</li>
+ *   <li>Part 4B: Universal direct-leaf ({@code LinkedVanillaAction} + {@code MutableCssView})
+ *       bit-exact parity for {@code effect give}, {@code stopsound},
+ *       {@code advancement grant/revoke only}, and {@code item replace}/{@code item modify}
+ *       (including empty targets, silent vs non-silent, success count, and error handling).</li>
  * </ul>
  */
 class TrackDParityAndPerfTest {
@@ -168,6 +178,9 @@ class TrackDParityAndPerfTest {
 
     @AfterEach
     void cleanup() {
+        ThreadLocal<ExecutionContext<CommandSourceStack>> tl =
+                CommandDispatchRuntimeOps.getCurrentExecutionContextThreadLocal();
+        if (tl != null) tl.set(null);
         for (MinecraftServer s : serversToClean) {
             ServerJitManager.shutdown(s);
         }
@@ -231,6 +244,7 @@ class TrackDParityAndPerfTest {
     private static final class StubServer extends DedicatedServer {
         DedicatedPlayerList stubPlayerList;
         ServerAdvancementManager stubAdvancements;
+        ServerScoreboard stubScoreboard;
         RegistryAccess.Frozen stubRegistries;
         //? if >=1.20.5 {
         ReloadableServerRegistries.Holder reloadHolder;
@@ -267,6 +281,11 @@ class TrackDParityAndPerfTest {
         @Override
         public ServerAdvancementManager getAdvancements() {
             return stubAdvancements;
+        }
+
+        @Override
+        public ServerScoreboard getScoreboard() {
+            return stubScoreboard;
         }
 
         @Override
@@ -312,6 +331,7 @@ class TrackDParityAndPerfTest {
 
     private static final class StubAdvancementManager extends ServerAdvancementManager {
         final Map<net.minecraft.resources.Identifier, AdvancementHolder> map = new HashMap<>();
+        final AdvancementTree stubTree = new AdvancementTree();
 
         StubAdvancementManager() {
             //? if >=1.20.5 {
@@ -321,9 +341,19 @@ class TrackDParityAndPerfTest {
             //? }
         }
 
+        void register(AdvancementHolder holder) {
+            map.put(holder.id(), holder);
+            stubTree.addAll(List.of(holder));
+        }
+
         @Override
         public AdvancementHolder get(net.minecraft.resources.Identifier id) {
             return map.get(id);
+        }
+
+        @Override
+        public AdvancementTree tree() {
+            return stubTree;
         }
     }
 
@@ -350,6 +380,11 @@ class TrackDParityAndPerfTest {
         @Override
         public MinecraftServer getServer() {
             return stubServer;
+        }
+
+        @Override
+        public ServerScoreboard getScoreboard() {
+            return stubServer.getScoreboard();
         }
 
         @Override
@@ -398,6 +433,41 @@ class TrackDParityAndPerfTest {
         }
 
         @Override
+        public <T extends Entity> void getEntities(
+                EntityTypeTest<Entity, T> typeTest,
+                Predicate<? super T> pred,
+                List<? super T> out,
+                int limit
+        ) {
+            for (int i = 0, n = entities.size(); i < n; i++) {
+                Entity e = entities.get(i);
+                T cast = typeTest.tryCast(e);
+                if (cast != null && pred.test(cast)) {
+                    out.add(cast);
+                    if (out.size() >= limit) return;
+                }
+            }
+        }
+
+        @Override
+        public <T extends Entity> void getEntities(
+                EntityTypeTest<Entity, T> typeTest,
+                AABB aabb,
+                Predicate<? super T> pred,
+                List<? super T> out,
+                int limit
+        ) {
+            for (int i = 0, n = entities.size(); i < n; i++) {
+                Entity e = entities.get(i);
+                T cast = typeTest.tryCast(e);
+                if (cast != null && e.getBoundingBox().intersects(aabb) && pred.test(cast)) {
+                    out.add(cast);
+                    if (out.size() >= limit) return;
+                }
+            }
+        }
+
+        @Override
         public List<ServerPlayer> players() {
             return stubPlayers;
         }
@@ -415,6 +485,11 @@ class TrackDParityAndPerfTest {
         @Override
         public RandomSource getRandom() {
             return stubRandom;
+        }
+
+        @Override
+        public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() {
+            return net.minecraft.world.flag.FeatureFlags.VANILLA_SET;
         }
     }
 
@@ -641,6 +716,7 @@ class TrackDParityAndPerfTest {
         RegistryAccess.Frozen reg = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
         StubServer srv = alloc(StubServer.class);
         srv.stubRegistries = reg;
+        srv.stubScoreboard = new ServerScoreboard(srv);
         //? if >=1.20.5 {
         srv.reloadHolder = new StubReloadableHolder(reg);
         //? } else {
@@ -651,6 +727,7 @@ class TrackDParityAndPerfTest {
         srv.stubPlayerList = pl;
         StubAdvancementManager advMgr = alloc(StubAdvancementManager.class);
         setField(advMgr, StubAdvancementManager.class, "map", new HashMap<>());
+        setField(advMgr, StubAdvancementManager.class, "stubTree", new AdvancementTree());
         srv.stubAdvancements = advMgr;
 
         StubLevel level = alloc(StubLevel.class);
@@ -960,12 +1037,20 @@ class TrackDParityAndPerfTest {
         st.releaseAll();
     }
 
+    private static ExecutionContext<CommandSourceStack> newExecCtx() {
+        //? if >=1.21.2 {
+        return new ExecutionContext<>(1000, 100, Profiler.get());
+        //? } else {
+        //return new ExecutionContext<>(1000, 100, InactiveProfiler.INSTANCE);
+        //? }
+    }
+
     // =========================================================================
-    // PART 4B: DirectNativeLeaf FOR effect give, stopsound, advancement, item
+    // PART 4B: UNIVERSAL LEAF PARITY FOR effect give, stopsound, advancement, item
     // =========================================================================
 
     @Test
-    void directNativeLeavesEffectGiveStopSoundAdvancementAndItemMatchVanillaParity() {
+    void universalLeavesEffectGiveStopSoundAdvancementAndItemMatchVanillaParity() {
         Env env = newEnv();
         CommandDispatcher<CommandSourceStack> dispatcher = new CommandDispatcher<>();
         HolderLookup.Provider baseLookup = VanillaRegistries.createLookup();
@@ -1006,14 +1091,17 @@ class TrackDParityAndPerfTest {
         CommandSourceStack silentCss = makeSource(env, player1, Vec3.ZERO, true);
         CommandSourceStack loudCss = makeSource(env, player1, Vec3.ZERO, false);
         JitExecState st = new JitExecState();
+        st.reset(10_000, 100, false);
+        st.baseSource = silentCss;
+        st.matLevel = env.level;
+        st.matExecutor = player1;
+        st.executionContext = newExecCtx();
 
-        // --- 1. effect give with FastLeafSelector ---
+        // --- 1. effect give ---
         var effectAction = linkCommand(dispatcher, silentCss,
                 "effect give @e[type=zombie,tag=boss] minecraft:speed 10 1 true");
-        assertNotNull(effectAction.directNativeLeaf, "effect give must build DirectNativeLeaf");
-        assertFalse(effectAction.directNativeLeaf.tryExecuteSilent(st, env.level, loudCss),
-                "Non-silent source must fall back to Vanilla");
-        assertTrue(effectAction.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        assertNotNull(effectAction.directLeafCmd, "effect give must link universal direct leaf");
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, effectAction, false);
         assertTrue(st.lastSuccess);
         assertEquals(1, st.lastResult);
         //? if >=1.21.5 {
@@ -1029,15 +1117,17 @@ class TrackDParityAndPerfTest {
         // Empty selector -> lastSuccess=false, lastResult=0
         var emptyEffect = linkCommand(dispatcher, silentCss,
                 "effect give @e[type=zombie,tag=nonexistent] minecraft:speed 5");
-        assertTrue(emptyEffect.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        assertNotNull(emptyEffect.directLeafCmd);
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, emptyEffect, false);
         assertFalse(st.lastSuccess);
         assertEquals(0, st.lastResult);
 
-        // --- 2. stopsound ---
+        // --- 2. stopsound (silent & non-silent) ---
         var stopAll = linkCommand(dispatcher, silentCss, "stopsound @a");
-        assertNotNull(stopAll.directNativeLeaf, "stopsound must build DirectNativeLeaf");
-        assertFalse(stopAll.directNativeLeaf.tryExecuteSilent(st, env.level, loudCss));
-        assertTrue(stopAll.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        assertNotNull(stopAll.directLeafCmd, "stopsound must link universal direct leaf");
+        st.baseSource = loudCss;
+        st.invalidateCssCache();
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, stopAll, false);
         assertTrue(st.lastSuccess);
         assertEquals(1, st.lastResult);
         assertEquals(1, conn1.sentPackets.size());
@@ -1045,10 +1135,12 @@ class TrackDParityAndPerfTest {
         assertNull(pkt1.getName());
         assertNull(pkt1.getSource());
 
+        st.baseSource = silentCss;
+        st.invalidateCssCache();
         var stopSpecific = linkCommand(dispatcher, silentCss,
                 "stopsound @s master minecraft:entity.player.levelup");
-        assertNotNull(stopSpecific.directNativeLeaf);
-        assertTrue(stopSpecific.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        assertNotNull(stopSpecific.directLeafCmd);
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, stopSpecific, false);
         assertTrue(st.lastSuccess);
         assertEquals(1, st.lastResult);
         ClientboundStopSoundPacket pkt2 = assertInstanceOf(ClientboundStopSoundPacket.class, conn1.sentPackets.get(1));
@@ -1062,45 +1154,44 @@ class TrackDParityAndPerfTest {
                 .addCriterion("step_b", new Criterion<>(CriteriaTriggers.IMPOSSIBLE, new ImpossibleTrigger.TriggerInstance()))
                 .build(advId).value();
         AdvancementHolder advHolder = new AdvancementHolder(advId, adv);
-        env.advManager.map.put(advId, advHolder);
+        env.advManager.register(advHolder);
 
         var grantOneCrit = linkCommand(dispatcher, silentCss, "advancement grant @s only trackd:hero_quest step_a");
-        assertNotNull(grantOneCrit.directNativeLeaf, "advancement grant only criterion must build DirectNativeLeaf");
-        assertFalse(grantOneCrit.directNativeLeaf.tryExecuteSilent(st, env.level, loudCss));
-        assertTrue(grantOneCrit.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        assertNotNull(grantOneCrit.directLeafCmd, "advancement grant only criterion must link universal direct leaf");
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, grantOneCrit, false);
         assertTrue(st.lastSuccess);
         assertEquals(1, st.lastResult);
         assertFalse(player1.getAdvancements().getOrStartProgress(advHolder).isDone());
 
         // Granting missing criterion fails cleanly (false, 0)
         var grantMissingCrit = linkCommand(dispatcher, silentCss, "advancement grant @s only trackd:hero_quest nope");
-        assertTrue(grantMissingCrit.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, grantMissingCrit, false);
         assertFalse(st.lastSuccess);
         assertEquals(0, st.lastResult);
 
         // Grant whole advancement completes remaining criterion
         var grantAll = linkCommand(dispatcher, silentCss, "advancement grant @s only trackd:hero_quest");
-        assertNotNull(grantAll.directNativeLeaf);
-        assertTrue(grantAll.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        assertNotNull(grantAll.directLeafCmd);
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, grantAll, false);
         assertTrue(st.lastSuccess);
         assertEquals(1, st.lastResult);
         assertTrue(player1.getAdvancements().getOrStartProgress(advHolder).isDone());
 
         // Granting already-done advancement returns (false, 0)
-        assertTrue(grantAll.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, grantAll, false);
         assertFalse(st.lastSuccess);
         assertEquals(0, st.lastResult);
 
         // Revoke whole advancement
         var revokeAll = linkCommand(dispatcher, silentCss, "advancement revoke @s only trackd:hero_quest");
-        assertNotNull(revokeAll.directNativeLeaf);
-        assertTrue(revokeAll.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        assertNotNull(revokeAll.directLeafCmd);
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, revokeAll, false);
         assertTrue(st.lastSuccess);
         assertEquals(1, st.lastResult);
         assertFalse(player1.getAdvancements().getOrStartProgress(advHolder).hasProgress());
 
         // Revoking empty progress returns (false, 0)
-        assertTrue(revokeAll.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, revokeAll, false);
         assertFalse(st.lastSuccess);
         assertEquals(0, st.lastResult);
 
@@ -1110,9 +1201,8 @@ class TrackDParityAndPerfTest {
         env.level.blockEntities.put(chestPos, chest);
 
         var repWith = linkCommand(dispatcher, silentCss, "item replace entity @s hotbar.0 with minecraft:diamond 5");
-        assertNotNull(repWith.directNativeLeaf, "item replace entity with must build DirectNativeLeaf");
-        assertFalse(repWith.directNativeLeaf.tryExecuteSilent(st, env.level, loudCss));
-        assertTrue(repWith.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        assertNotNull(repWith.directLeafCmd, "item replace entity with must link universal direct leaf");
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, repWith, false);
         assertTrue(st.lastSuccess);
         assertEquals(1, st.lastResult);
         assertEquals(Items.DIAMOND, player1.getInventory().getItem(0).getItem());
@@ -1121,15 +1211,15 @@ class TrackDParityAndPerfTest {
         // Oversized stack fails cleanly (false, 0)
         var repOversized = linkCommand(dispatcher, silentCss,
                 "item replace entity @s hotbar.1 with minecraft:diamond_sword 2");
-        assertTrue(repOversized.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, repOversized, false);
         assertFalse(st.lastSuccess);
         assertEquals(0, st.lastResult);
 
         // entity -> entity
         var entToEnt = linkCommand(dispatcher, silentCss,
                 "item replace entity @s hotbar.1 from entity @s hotbar.0");
-        assertNotNull(entToEnt.directNativeLeaf);
-        assertTrue(entToEnt.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        assertNotNull(entToEnt.directLeafCmd);
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, entToEnt, false);
         assertTrue(st.lastSuccess);
         assertEquals(1, st.lastResult);
         assertEquals(5, player1.getInventory().getItem(1).getCount());
@@ -1137,8 +1227,8 @@ class TrackDParityAndPerfTest {
         // entity -> block
         var entToBlk = linkCommand(dispatcher, silentCss,
                 "item replace block 0 64 0 container.0 from entity @s hotbar.0");
-        assertNotNull(entToBlk.directNativeLeaf);
-        assertTrue(entToBlk.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        assertNotNull(entToBlk.directLeafCmd);
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, entToBlk, false);
         assertTrue(st.lastSuccess);
         assertEquals(1, st.lastResult);
         assertEquals(5, chest.getItem(0).getCount());
@@ -1146,8 +1236,8 @@ class TrackDParityAndPerfTest {
         // block -> entity
         var blkToEnt = linkCommand(dispatcher, silentCss,
                 "item replace entity @s hotbar.2 from block 0 64 0 container.0");
-        assertNotNull(blkToEnt.directNativeLeaf);
-        assertTrue(blkToEnt.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        assertNotNull(blkToEnt.directLeafCmd);
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, blkToEnt, false);
         assertTrue(st.lastSuccess);
         assertEquals(1, st.lastResult);
         assertEquals(5, player1.getInventory().getItem(2).getCount());
@@ -1155,8 +1245,8 @@ class TrackDParityAndPerfTest {
         // block -> block
         var blkToBlk = linkCommand(dispatcher, silentCss,
                 "item replace block 0 64 0 container.1 from block 0 64 0 container.0");
-        assertNotNull(blkToBlk.directNativeLeaf);
-        assertTrue(blkToBlk.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        assertNotNull(blkToBlk.directLeafCmd);
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, blkToBlk, false);
         assertTrue(st.lastSuccess);
         assertEquals(1, st.lastResult);
         assertEquals(5, chest.getItem(1).getCount());
@@ -1164,7 +1254,7 @@ class TrackDParityAndPerfTest {
         // Invalid block container pos fails cleanly (false, 0)
         var badBlk = linkCommand(dispatcher, silentCss,
                 "item replace block 99 64 99 container.0 with minecraft:stone 1");
-        assertTrue(badBlk.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, badBlk, false);
         assertFalse(st.lastSuccess);
         assertEquals(0, st.lastResult);
 
@@ -1172,16 +1262,16 @@ class TrackDParityAndPerfTest {
         //? if >=1.20.5 {
         var modEnt = linkCommand(dispatcher, silentCss,
                 "item modify entity @s hotbar.0 {function:\"minecraft:set_count\",count:12}");
-        assertNotNull(modEnt.directNativeLeaf, "item modify entity must build DirectNativeLeaf");
-        assertTrue(modEnt.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        assertNotNull(modEnt.directLeafCmd, "item modify entity must link universal direct leaf");
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, modEnt, false);
         assertTrue(st.lastSuccess);
         assertEquals(1, st.lastResult);
         assertEquals(12, player1.getInventory().getItem(0).getCount());
 
         var modBlk = linkCommand(dispatcher, silentCss,
                 "item modify block 0 64 0 container.0 {function:\"minecraft:set_count\",count:9}");
-        assertNotNull(modBlk.directNativeLeaf, "item modify block must build DirectNativeLeaf");
-        assertTrue(modBlk.directNativeLeaf.tryExecuteSilent(st, env.level, silentCss));
+        assertNotNull(modBlk.directLeafCmd, "item modify block must link universal direct leaf");
+        CommandDispatchRuntimeOps.invokeVanillaAction(st, env.level, modBlk, false);
         assertTrue(st.lastSuccess);
         assertEquals(1, st.lastResult);
         assertEquals(9, chest.getItem(0).getCount());

@@ -37,15 +37,6 @@ public final class MockWorld {
         int[] execute(MockWorld world, OpaqueRecord record);
     }
 
-    @FunctionalInterface
-    public interface ShadowSpillInterceptor {
-        /**
-         * Invoked before any scoreboard read/write/reset on {@code world} for {@code objective}
-         * (or {@code null} when affecting all objectives), mirroring {@code MixinScoreboard}.
-         */
-        void onScoreAccess(MockWorld world, String objective);
-    }
-
     private static final class SharedState {
         int nextEntityId = 1;
         final List<MockEntity> allEntities = new ArrayList<>();
@@ -87,10 +78,6 @@ public final class MockWorld {
 
         final Map<String, MockWorld> dimensions = new LinkedHashMap<>();
         final Map<String, Double> customCoordScales = new LinkedHashMap<>();
-
-        // Stage 3B: Shadow Spill Frame sentinel & interceptor (mirrors MixinScoreboard on ServerScoreboard)
-        Object activeSpillState;
-        ShadowSpillInterceptor shadowSpillInterceptor;
     }
 
     private final SharedState shared;
@@ -889,33 +876,11 @@ public final class MockWorld {
     }
 
     public boolean enableTrigger(String holder, String objective) {
-        notifyShadowSpillAccess(objective);
         return enabledTriggers.add(holder + "|" + objective);
     }
 
     public boolean isTriggerEnabled(String holder, String objective) {
         return enabledTriggers.contains(holder + "|" + objective);
-    }
-
-    // ---- Shadow Spill Sentinel (Stage 3B Mock Scoreboard Parity) ----
-
-    public Object getActiveSpillState() {
-        return shared.activeSpillState;
-    }
-
-    public void setActiveSpillState(Object state) {
-        shared.activeSpillState = state;
-    }
-
-    public void setShadowSpillInterceptor(ShadowSpillInterceptor interceptor) {
-        shared.shadowSpillInterceptor = interceptor;
-    }
-
-    private void notifyShadowSpillAccess(String objective) {
-        ShadowSpillInterceptor interceptor = shared.shadowSpillInterceptor;
-        if (interceptor != null && shared.activeSpillState != null) {
-            interceptor.onScoreAccess(this, objective);
-        }
     }
 
     // ---- Scoreboards ----
@@ -929,14 +894,12 @@ public final class MockWorld {
     }
 
     public boolean hasScore(String holder, String objective) {
-        notifyShadowSpillAccess(objective);
         shared.scoreMapAccessCount++;
         Map<String, Integer> objMap = scores.get(objective);
         return objMap != null && objMap.containsKey(holder);
     }
 
     public Integer getScoreRaw(String holder, String objective) {
-        notifyShadowSpillAccess(objective);
         shared.scoreMapAccessCount++;
         Map<String, Integer> objMap = scores.get(objective);
         return objMap == null ? null : objMap.get(holder);
@@ -948,13 +911,11 @@ public final class MockWorld {
     }
 
     public void setScore(String holder, String objective, int value) {
-        notifyShadowSpillAccess(objective);
         shared.scoreMapAccessCount++;
         scores.computeIfAbsent(objective, k -> new LinkedHashMap<>()).put(holder, value);
     }
 
     public boolean resetScore(String holder, String objective) {
-        notifyShadowSpillAccess(objective);
         shared.scoreMapAccessCount++;
         Map<String, Integer> objMap = scores.get(objective);
         return objMap != null && objMap.remove(holder) != null;
@@ -1363,7 +1324,6 @@ public final class MockWorld {
     }
 
     public int resetAllScores(String holderOrWildcard, String optObjective) {
-        notifyShadowSpillAccess(optObjective != null && !optObjective.isEmpty() ? optObjective : null);
         shared.scoreMapAccessCount++;
         boolean wildcard = "*".equals(holderOrWildcard);
         int removed = 0;

@@ -1,7 +1,6 @@
 package com.mcfjit.fabric12111;
 
 import com.mcfjit.fabric12111.mixin.AccessorScoreHolderSelectorResult;
-import com.mcfjit.ir.lower.PromotedSlot;
 import com.mcfjit.ir.model.CompareOp;
 import com.mcfjit.ir.model.DoubleRange;
 import com.mcfjit.ir.model.Expr;
@@ -14,7 +13,6 @@ import com.mcfjit.ir.model.StateLoc;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.abi.NamedScoreRef;
 import com.mcfjit.jit.abi.ObjectiveRef;
-import com.mcfjit.jit.abi.ShadowSpillMeta;
 import com.mcfjit.runtime.ScoreSlotTable;
 import com.mojang.brigadier.StringReader;
 import net.minecraft.advancements.criterion.MinMaxBounds;
@@ -64,8 +62,6 @@ public final class ScoreRuntimeOps {
 
     private static final long SCORE_LOOKUP_INVALID = -1L;
     private static final long SCORE_LOOKUP_ABSENT = 0L;
-
-    private static final JitExecState.SpillDrainHook SCORE_DRAIN_HOOK = ScoreRuntimeOps::drainPendingSpillsForState;
 
     private ScoreRuntimeOps() {}
 
@@ -127,7 +123,7 @@ public final class ScoreRuntimeOps {
     }
 
     /**
-     * Links {@link NamedScoreRef}, {@link ObjectiveRef}, {@link ShadowSpillMeta}, and static
+     * Links {@link NamedScoreRef}, {@link ObjectiveRef}, and static
      * non-selector {@link ScoreSlot} / {@link Expr.Load} ({@link StateLoc.Score}) ConstPool entries
      * into direct-linked slot handles.
      */
@@ -137,16 +133,6 @@ public final class ScoreRuntimeOps {
         }
         if (entry instanceof ObjectiveRef ref) {
             return new LinkedObjectiveSlot(ref.objective());
-        }
-        if (entry instanceof ShadowSpillMeta meta) {
-            ShadowSpillMeta copy = meta.copyForLinking();
-            PromotedSlot[] flush = copy.flushSlots();
-            Object[] linked = new Object[flush.length];
-            for (int i = 0; i < flush.length; i++) {
-                linked[i] = new LinkedNamedScoreSlot(flush[i].holderName(), flush[i].objective());
-            }
-            copy.linkedFlushSlots = linked;
-            return copy;
         }
         if (entry instanceof ScoreSlot slot
                 && slot.objectiveParamName() == null
@@ -161,378 +147,6 @@ public final class ScoreRuntimeOps {
                     ld, new SelectorRuntimeOps.LinkedScoreSlot(sr.slot(), null));
         }
         return entry;
-    }
-
-    // ---- Stage 3B: Shadow Spill Frame + callbackSeq Optimistic Reload Guard ----
-
-    private static boolean hasNonDummyObjective(ServerScoreboard sb, ShadowSpillMeta meta) {
-        if (meta.staticHasNonDummy()) {
-            return true;
-        }
-        if (sb instanceof CachedServerScoreboard csb) {
-            long gen = csb.mcfjit$getObjectiveGeneration();
-            if (meta.cachedBoard == sb && meta.cachedObjGen == gen) {
-                return meta.cachedHasNonDummy;
-            }
-            boolean nonDummy = computeHasNonDummy(sb, meta);
-            meta.cachedBoard = sb;
-            meta.cachedObjGen = gen;
-            meta.cachedHasNonDummy = nonDummy;
-            return nonDummy;
-        }
-        return computeHasNonDummy(sb, meta);
-    }
-
-    private static boolean computeHasNonDummy(Scoreboard sb, ShadowSpillMeta meta) {
-        String[] objs = meta.allObjectives();
-        for (int i = 0; i < objs.length; i++) {
-            Objective obj = sb.getObjective(objs[i]);
-            if (obj == null || obj.getCriteria() != ObjectiveCriteria.DUMMY) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    public static int beginShadowSpill(
-            JitExecState state,
-            ServerLevel level,
-            Object spillMetaObj,
-            long dirtyMaskF,
-            long presentMask
-    ) {
-        if (state == null || level == null || !(spillMetaObj instanceof ShadowSpillMeta meta)) {
-            return ShadowSpillMeta.STATUS_FALLBACK_NO_FLUSH;
-        }
-        if (dirtyMaskF == 0L && !meta.hasReloads()) {
-            return ShadowSpillMeta.STATUS_NOOP;
-        }
-        ServerScoreboard sb = level.getScoreboard();
-        if (!(sb instanceof ShadowSpillScoreboardAccess acc)) {
-            if (dirtyMaskF != 0L) {
-                state.ensureSpillValsCapacity(meta.flushSlotCount());
-                return ShadowSpillMeta.STATUS_EAGER_FLUSH;
-            }
-            return ShadowSpillMeta.STATUS_FALLBACK_NO_FLUSH;
-        }
-        JitExecState prev = acc.mcfjit$getActiveSpillState();
-        if (prev != null && prev != state) {
-            drainPendingSpills(sb);
-            prev = null;
-        }
-        int d = state.spillDepth;
-        if (d >= JitExecState.MAX_SHADOW_SPILL_DEPTH) {
-            drainPendingSpills(sb);
-            if (dirtyMaskF != 0L) {
-                state.ensureSpillValsCapacity(meta.flushSlotCount());
-                return ShadowSpillMeta.STATUS_EAGER_FLUSH;
-            }
-            return ShadowSpillMeta.STATUS_FALLBACK_NO_FLUSH;
-        }
-        int k = (dirtyMaskF != 0L) ? meta.flushSlotCount() : 0;
-        int base = (d == 0) ? 0 : (state.spillBases[d - 1] + state.spillCounts[d - 1]);
-        if (k > 0) {
-            state.ensureSpillValsCapacity(base + k);
-        }
-        boolean nonDummy = hasNonDummyObjective(sb, meta);
-        state.spillSlotsMeta[d] = meta;
-        state.spillDirtyMasks[d] = dirtyMaskF;
-        state.spillPresentMasks[d] = presentMask;
-        state.spillBases[d] = base;
-        state.spillCounts[d] = k;
-        state.spillLevels[d] = level;
-        state.spillLevel = level;
-        state.spillPrevSentinels[d] = prev;
-        state.spillHasNonDummy[d] = nonDummy;
-        if (nonDummy) {
-            state.nonDummyActiveCount++;
-        }
-        state.spillDepth = d + 1;
-        state.spillDrainHook = SCORE_DRAIN_HOOK;
-        acc.mcfjit$setActiveSpillState(state);
-        return (dirtyMaskF != 0L) ? base : -1;
-    }
-
-    public static boolean endShadowSpill(
-            JitExecState state,
-            ServerLevel level,
-            int seqBefore,
-            int base
-    ) {
-        if (base == -3) {
-            return false;
-        }
-        if (base == -2 || base == -4 || state == null) {
-            return true;
-        }
-        if (state.callbackSeq == seqBefore) {
-            int d = state.spillDepth - 1;
-            if (d >= 0) {
-                Object prev = state.spillPrevSentinels[d];
-                if (state.spillHasNonDummy[d]) {
-                    state.nonDummyActiveCount--;
-                }
-                state.spillSlotsMeta[d] = null;
-                state.spillDirtyMasks[d] = 0L;
-                state.spillPresentMasks[d] = 0L;
-                state.spillBases[d] = 0;
-                state.spillCounts[d] = 0;
-                state.spillPrevSentinels[d] = null;
-                state.spillLevels[d] = null;
-                state.spillHasNonDummy[d] = false;
-                state.spillDepth = d;
-                state.spillLevel = (d > 0) ? state.spillLevels[d - 1] : null;
-                if (level != null && level.getScoreboard() instanceof ShadowSpillScoreboardAccess acc) {
-                    acc.mcfjit$setActiveSpillState(prev instanceof JitExecState ps ? ps : null);
-                }
-            }
-            return false;
-        }
-        if (state.spillDepth > 0) {
-            drainPendingSpillsForState(state);
-        }
-        return true;
-    }
-
-    /** Fast-path criterion-filtered drain helper matching {@code MixinScoreboard} single-objective hooks. */
-    public static void onScoreboardObjectiveAccess(@Nullable Scoreboard sb, @Nullable Objective objective) {
-        if (sb instanceof ShadowSpillScoreboardAccess acc) {
-            JitExecState active = acc.mcfjit$getActiveSpillState();
-            if (active != null && (active.nonDummyActiveCount > 0
-                    || objective == null
-                    || objective.getCriteria() == ObjectiveCriteria.DUMMY)) {
-                drainPendingSpills(sb);
-            }
-        }
-    }
-
-    /** Fast-path criterion-filtered drain helper matching {@code MixinScoreboard.forAllObjectives}. */
-    public static void onScoreboardCriteriaAccess(@Nullable Scoreboard sb, @Nullable ObjectiveCriteria criteria) {
-        if (sb instanceof ShadowSpillScoreboardAccess acc) {
-            JitExecState active = acc.mcfjit$getActiveSpillState();
-            if (active != null && (active.nonDummyActiveCount > 0
-                    || criteria == null
-                    || criteria == ObjectiveCriteria.DUMMY)) {
-                drainPendingSpills(sb);
-            }
-        }
-    }
-
-    /** Unconditional fast-check drain when any shadow spill frame is active on {@code sb}. */
-    public static void drainIfActive(@Nullable Scoreboard sb) {
-        if (sb instanceof ShadowSpillScoreboardAccess acc && acc.mcfjit$getActiveSpillState() != null) {
-            drainPendingSpills(sb);
-        }
-    }
-
-    /**
-     * Reentrancy-safe drain of all active Shadow Spill Frames attached to {@code sb} in exact
-     * outer-to-inner WAW order, clearing {@code activeSpillState} and bumping {@code callbackSeq}
-     * BEFORE invoking any {@link Scoreboard} mutation.
-     */
-    public static void drainPendingSpills(@Nullable Scoreboard sb) {
-        if (!(sb instanceof ShadowSpillScoreboardAccess acc)) {
-            return;
-        }
-        JitExecState st = acc.mcfjit$getActiveSpillState();
-        if (st == null) {
-            return;
-        }
-        drainStateFrames(acc, st);
-    }
-
-    /** Exception-unwind drain for a specific {@link JitExecState} (called from {@code releaseState} / {@code scrub}). */
-    public static void drainPendingSpillsForState(@Nullable JitExecState st) {
-        if (st == null || st.spillDepth <= 0) {
-            return;
-        }
-        Object lvlObj = st.spillLevel;
-        if (lvlObj == null) {
-            for (int d = st.spillDepth - 1; d >= 0; d--) {
-                if (st.spillLevels[d] != null) {
-                    lvlObj = st.spillLevels[d];
-                    break;
-                }
-            }
-        }
-        ServerScoreboard sb = (lvlObj instanceof ServerLevel sl) ? sl.getScoreboard() : null;
-        ShadowSpillScoreboardAccess acc = (sb instanceof ShadowSpillScoreboardAccess a) ? a : null;
-        drainStateFrames(acc, st);
-    }
-
-    private static void drainStateFrames(@Nullable ShadowSpillScoreboardAccess acc, JitExecState st) {
-        int savedDepth = st.spillDepth;
-        // CRITICAL: Detach sentinel, zero depth/nonDummyActiveCount, and bump callbackSeq FIRST!
-        if (acc != null && acc.mcfjit$getActiveSpillState() == st) {
-            acc.mcfjit$setActiveSpillState(null);
-        }
-        st.spillDepth = 0;
-        st.nonDummyActiveCount = 0;
-        st.callbackSeq++;
-
-        if (savedDepth <= 0) {
-            st.spillLevel = null;
-            return;
-        }
-
-        // B-P2-3: Zero-alloc stack-local fast path for the overwhelmingly common single-frame shadow spill case
-        if (savedDepth == 1) {
-            Object metaObj0 = st.spillSlotsMeta[0];
-            long dirty0 = st.spillDirtyMasks[0];
-            long present0 = st.spillPresentMasks[0];
-            int base0 = st.spillBases[0];
-            int count0 = st.spillCounts[0];
-            Object levelObj0 = st.spillLevels[0];
-            Object fallbackLevel = st.spillLevel;
-
-            st.spillSlotsMeta[0] = null;
-            st.spillDirtyMasks[0] = 0L;
-            st.spillPresentMasks[0] = 0L;
-            st.spillBases[0] = 0;
-            st.spillCounts[0] = 0;
-            st.spillPrevSentinels[0] = null;
-            st.spillLevels[0] = null;
-            st.spillHasNonDummy[0] = false;
-            st.spillLevel = null;
-
-            if (dirty0 == 0L || !(metaObj0 instanceof ShadowSpillMeta meta)) {
-                return;
-            }
-            ServerLevel level = (levelObj0 instanceof ServerLevel sl)
-                    ? sl
-                    : (fallbackLevel instanceof ServerLevel sl2 ? sl2 : null);
-            if (level == null) {
-                return;
-            }
-            int[] valsCopy = null;
-            if ((dirty0 & present0) != 0L && count0 > 0) {
-                valsCopy = new int[count0];
-                System.arraycopy(st.spillVals, base0, valsCopy, 0, count0);
-            }
-            PromotedSlot[] slots = meta.flushSlots();
-            int[] slotIndices = meta.flushSlotIndices();
-            Object[] linkedSlots = meta.linkedFlushSlots;
-            for (int j = 0; j < slots.length; j++) {
-                long bit = 1L << slotIndices[j];
-                if ((dirty0 & bit) == 0L) continue;
-                Object ls = (linkedSlots != null && j < linkedSlots.length) ? linkedSlots[j] : null;
-                if ((present0 & bit) != 0L) {
-                    int val = (valsCopy != null && j < valsCopy.length) ? valsCopy[j] : 0;
-                    if (ls != null) {
-                        setNamedScoreSlot(level, ls, val);
-                    } else {
-                        PromotedSlot ps = slots[j];
-                        setNamedScore(level, ps.holderName(), ps.objective(), val);
-                    }
-                } else {
-                    if (ls != null) {
-                        resetNamedScoreSlot(level, ls);
-                    } else {
-                        PromotedSlot ps = slots[j];
-                        resetNamedScore(level, ps.holderName(), ps.objective());
-                    }
-                }
-            }
-            return;
-        }
-
-        // Skip all snapshot array allocations when every active nested frame is clean (dirty == 0L)
-        boolean anyDirty = false;
-        for (int d = 0; d < savedDepth; d++) {
-            if (st.spillDirtyMasks[d] != 0L) {
-                anyDirty = true;
-                break;
-            }
-        }
-        if (!anyDirty) {
-            for (int d = 0; d < savedDepth; d++) {
-                st.spillSlotsMeta[d] = null;
-                st.spillDirtyMasks[d] = 0L;
-                st.spillPresentMasks[d] = 0L;
-                st.spillBases[d] = 0;
-                st.spillCounts[d] = 0;
-                st.spillPrevSentinels[d] = null;
-                st.spillLevels[d] = null;
-                st.spillHasNonDummy[d] = false;
-            }
-            st.spillLevel = null;
-            return;
-        }
-
-        Object[] metas = new Object[savedDepth];
-        long[] dirtyMasks = new long[savedDepth];
-        long[] presentMasks = new long[savedDepth];
-        int[] bases = new int[savedDepth];
-        Object[] levels = new Object[savedDepth];
-        int maxValEnd = 0;
-        boolean anyPresentDirty = false;
-        for (int d = 0; d < savedDepth; d++) {
-            metas[d] = st.spillSlotsMeta[d];
-            dirtyMasks[d] = st.spillDirtyMasks[d];
-            presentMasks[d] = st.spillPresentMasks[d];
-            bases[d] = st.spillBases[d];
-            levels[d] = st.spillLevels[d];
-            if ((dirtyMasks[d] & presentMasks[d]) != 0L) {
-                anyPresentDirty = true;
-                int end = bases[d] + st.spillCounts[d];
-                if (end > maxValEnd) maxValEnd = end;
-            }
-
-            st.spillSlotsMeta[d] = null;
-            st.spillDirtyMasks[d] = 0L;
-            st.spillPresentMasks[d] = 0L;
-            st.spillBases[d] = 0;
-            st.spillCounts[d] = 0;
-            st.spillPrevSentinels[d] = null;
-            st.spillLevels[d] = null;
-            st.spillHasNonDummy[d] = false;
-        }
-        Object fallbackLevel = st.spillLevel;
-        st.spillLevel = null;
-
-        int[] valsCopy = null;
-        if (anyPresentDirty && maxValEnd > 0) {
-            valsCopy = new int[maxValEnd];
-            System.arraycopy(st.spillVals, 0, valsCopy, 0, maxValEnd);
-        }
-
-        // Flush outer-to-inner (d = 0 .. savedDepth - 1) for exact WAW ordering!
-        for (int d = 0; d < savedDepth; d++) {
-            long dirty = dirtyMasks[d];
-            if (dirty == 0L) continue;
-            if (!(metas[d] instanceof ShadowSpillMeta meta)) continue;
-            ServerLevel level = (levels[d] instanceof ServerLevel sl)
-                    ? sl
-                    : (fallbackLevel instanceof ServerLevel sl2 ? sl2 : null);
-            if (level == null) continue;
-
-            long present = presentMasks[d];
-            int base = bases[d];
-            PromotedSlot[] slots = meta.flushSlots();
-            int[] slotIndices = meta.flushSlotIndices();
-            Object[] linkedSlots = meta.linkedFlushSlots;
-            for (int j = 0; j < slots.length; j++) {
-                long bit = 1L << slotIndices[j];
-                if ((dirty & bit) == 0L) continue;
-                Object ls = (linkedSlots != null && j < linkedSlots.length) ? linkedSlots[j] : null;
-                if ((present & bit) != 0L) {
-                    int val = (valsCopy != null && base + j < valsCopy.length) ? valsCopy[base + j] : 0;
-                    if (ls != null) {
-                        setNamedScoreSlot(level, ls, val);
-                    } else {
-                        PromotedSlot ps = slots[j];
-                        setNamedScore(level, ps.holderName(), ps.objective(), val);
-                    }
-                } else {
-                    if (ls != null) {
-                        resetNamedScoreSlot(level, ls);
-                    } else {
-                        PromotedSlot ps = slots[j];
-                        resetNamedScore(level, ps.holderName(), ps.objective());
-                    }
-                }
-            }
-        }
     }
 
     /** Allocates a disjoint 64-bit initial {@code newHolderEpoch} range for a newly constructed scoreboard. */
@@ -571,7 +185,6 @@ public final class ScoreRuntimeOps {
             TrackableScoreboard tsb,
             Entity entity
     ) {
-        drainIfActive(sb);
         return resolveEntityPlayerScoresDrained(sb, tsb, entity);
     }
 
@@ -770,7 +383,6 @@ public final class ScoreRuntimeOps {
 
     public static int getNamedScore(ServerLevel level, String holder, String objective) {
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
         if (sb instanceof CachedServerScoreboard csb) {
             ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache = caches.scoreCache();
@@ -813,7 +425,6 @@ public final class ScoreRuntimeOps {
 
     public static boolean hasNamedScore(ServerLevel level, String holder, String objective) {
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
         if (sb instanceof CachedServerScoreboard csb) {
             ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache = caches.scoreCache();
@@ -854,7 +465,6 @@ public final class ScoreRuntimeOps {
 
     public static long getNamedScorePacked(ServerLevel level, String holder, String objective) {
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
         if (sb instanceof CachedServerScoreboard csb) {
             ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache = caches.scoreCache();
@@ -914,7 +524,6 @@ public final class ScoreRuntimeOps {
 
     public static boolean setNamedScoreChecked(ServerLevel level, String holder, String objective, int value) {
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
         if (sb instanceof CachedServerScoreboard csb) {
             ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache = caches.scoreCache();
@@ -956,7 +565,6 @@ public final class ScoreRuntimeOps {
 
     public static void ensureNamedScorePresent(ServerLevel level, String holder, String objective) {
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
         if (sb instanceof CachedServerScoreboard csb) {
             ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache = caches.scoreCache();
@@ -1000,7 +608,6 @@ public final class ScoreRuntimeOps {
 
     public static int resetNamedScore(ServerLevel level, String holder, String objective) {
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         Objective obj = getObjectiveCached(level, sb, objective);
         if (obj == null) return 0;
         sb.resetSinglePlayerScore(ServerRuntimeCaches.forLevel(level).holderForName(holder), obj);
@@ -1062,7 +669,6 @@ public final class ScoreRuntimeOps {
     public static int getNamedScoreSlot(ServerLevel level, Object slotObj) {
         if (slotObj instanceof LinkedNamedScoreSlot slot) {
             ServerScoreboard sb = level.getScoreboard();
-            drainIfActive(sb);
             if (sb instanceof CachedServerScoreboard csb) {
                 long objGen = csb.mcfjit$getObjectiveGeneration();
                 ScoreBinding b = slot.binding;
@@ -1089,7 +695,6 @@ public final class ScoreRuntimeOps {
     public static boolean hasNamedScoreSlot(ServerLevel level, Object slotObj) {
         if (slotObj instanceof LinkedNamedScoreSlot slot) {
             ServerScoreboard sb = level.getScoreboard();
-            drainIfActive(sb);
             if (sb instanceof CachedServerScoreboard csb) {
                 long objGen = csb.mcfjit$getObjectiveGeneration();
                 ScoreBinding b = slot.binding;
@@ -1116,7 +721,6 @@ public final class ScoreRuntimeOps {
     public static long getNamedScorePackedSlot(ServerLevel level, Object slotObj) {
         if (slotObj instanceof LinkedNamedScoreSlot slot) {
             ServerScoreboard sb = level.getScoreboard();
-            drainIfActive(sb);
             if (sb instanceof CachedServerScoreboard csb) {
                 long objGen = csb.mcfjit$getObjectiveGeneration();
                 ScoreBinding b = slot.binding;
@@ -1147,7 +751,6 @@ public final class ScoreRuntimeOps {
     public static boolean setNamedScoreCheckedSlot(ServerLevel level, Object slotObj, int value) {
         if (slotObj instanceof LinkedNamedScoreSlot slot) {
             ServerScoreboard sb = level.getScoreboard();
-            drainIfActive(sb);
             if (sb instanceof CachedServerScoreboard csb) {
                 long objGen = csb.mcfjit$getObjectiveGeneration();
                 ScoreBinding b = slot.binding;
@@ -1205,7 +808,6 @@ public final class ScoreRuntimeOps {
     public static void ensureNamedScorePresentSlot(ServerLevel level, Object slotObj) {
         if (slotObj instanceof LinkedNamedScoreSlot slot) {
             ServerScoreboard sb = level.getScoreboard();
-            drainIfActive(sb);
             if (sb instanceof CachedServerScoreboard csb) {
                 long objGen = csb.mcfjit$getObjectiveGeneration();
                 ScoreBinding b = slot.binding;
@@ -1254,7 +856,6 @@ public final class ScoreRuntimeOps {
     public static int resetNamedScoreSlot(ServerLevel level, Object slotObj) {
         if (slotObj instanceof LinkedNamedScoreSlot slot) {
             ServerScoreboard sb = level.getScoreboard();
-            drainIfActive(sb);
             if (sb instanceof CachedServerScoreboard csb) {
                 long objGen = csb.mcfjit$getObjectiveGeneration();
                 ScoreBinding b = slot.binding;
@@ -1293,7 +894,6 @@ public final class ScoreRuntimeOps {
     public static int getEntityScore(ServerLevel level, Entity entity, String objective) {
         if (entity == null) return 0;
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         if (sb instanceof CachedServerScoreboard csb) {
             TrackablePlayerScores ps = resolveEntityPlayerScores(sb, csb, entity);
             if (ps == null) return 0;
@@ -1314,7 +914,6 @@ public final class ScoreRuntimeOps {
     public static boolean hasEntityScore(ServerLevel level, Entity entity, String objective) {
         if (entity == null) return false;
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         if (sb instanceof CachedServerScoreboard csb) {
             TrackablePlayerScores ps = resolveEntityPlayerScores(sb, csb, entity);
             if (ps == null) return false;
@@ -1457,7 +1056,6 @@ public final class ScoreRuntimeOps {
             return -1;
         }
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
         long packed = readHolderScorePacked(level, sb, caches, exec, x, y, z, holderObj, objective);
         if (packed == SCORE_LOOKUP_INVALID) return -1;
@@ -1482,7 +1080,6 @@ public final class ScoreRuntimeOps {
             return -1;
         }
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
         long lPacked = readHolderScorePacked(level, sb, caches, exec, x, y, z, lHolderObj, lObjName);
         if (lPacked == SCORE_LOOKUP_INVALID) return -1;
@@ -1508,7 +1105,6 @@ public final class ScoreRuntimeOps {
     public static boolean setEntityScoreChecked(ServerLevel level, Entity entity, String objective, int value) {
         if (entity == null) return false;
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         if (sb instanceof CachedServerScoreboard csb) {
             ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache =
                     ServerRuntimeCaches.forLevel(level).scoreCache();
@@ -1527,7 +1123,6 @@ public final class ScoreRuntimeOps {
     public static void ensureEntityScorePresent(ServerLevel level, Entity entity, String objective) {
         if (entity == null) return;
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         Objective obj = getObjectiveCached(level, sb, objective);
         if (obj == null) return;
         if (sb.getPlayerScoreInfo(entity, obj) == null) {
@@ -1538,7 +1133,6 @@ public final class ScoreRuntimeOps {
     public static int resetEntityScore(ServerLevel level, Entity entity, String objective) {
         if (entity == null) return 0;
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         Objective obj = getObjectiveCached(level, sb, objective);
         if (obj == null) return 0;
         sb.resetSinglePlayerScore(entity, obj);
@@ -1547,7 +1141,6 @@ public final class ScoreRuntimeOps {
 
     public static int enableNamedTrigger(ServerLevel level, String holder, String objective) {
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         Objective obj = getObjectiveCached(level, sb, objective);
         if (obj == null || obj.getCriteria() != ObjectiveCriteria.TRIGGER) return 0;
         ScoreAccess acc = sb.getOrCreatePlayerScore(ServerRuntimeCaches.forLevel(level).holderForName(holder), obj);
@@ -1561,7 +1154,6 @@ public final class ScoreRuntimeOps {
     public static int enableEntityTrigger(ServerLevel level, Entity entity, String objective) {
         if (entity == null) return 0;
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         Objective obj = getObjectiveCached(level, sb, objective);
         if (obj == null || obj.getCriteria() != ObjectiveCriteria.TRIGGER) return 0;
         ScoreAccess acc = sb.getOrCreatePlayerScore(entity, obj);
@@ -1635,7 +1227,6 @@ public final class ScoreRuntimeOps {
         if (entity == null || objSlotObj == null) return 0;
         if (objSlotObj instanceof LinkedObjectiveSlot slot) {
             ServerScoreboard sb = level.getScoreboard();
-            drainIfActive(sb);
             if (sb instanceof CachedServerScoreboard csb) {
                 TrackablePlayerScores ps = resolveEntityPlayerScoresDrained(sb, csb, entity);
                 if (ps == null) return 0;
@@ -1654,7 +1245,6 @@ public final class ScoreRuntimeOps {
         if (entity == null || objSlotObj == null) return false;
         if (objSlotObj instanceof LinkedObjectiveSlot slot) {
             ServerScoreboard sb = level.getScoreboard();
-            drainIfActive(sb);
             if (sb instanceof CachedServerScoreboard csb) {
                 TrackablePlayerScores ps = resolveEntityPlayerScoresDrained(sb, csb, entity);
                 if (ps == null) return false;
@@ -1675,7 +1265,6 @@ public final class ScoreRuntimeOps {
         if (entity == null || objSlotObj == null) return false;
         if (objSlotObj instanceof LinkedObjectiveSlot slot) {
             ServerScoreboard sb = level.getScoreboard();
-            drainIfActive(sb);
             if (sb instanceof CachedServerScoreboard csb) {
                 ObjectiveBinding ob = resolveObjectiveBinding(sb, csb, slot, csb.mcfjit$getObjectiveGeneration());
                 if (ob.obj == null || ob.readOnly) return false;
@@ -1695,7 +1284,6 @@ public final class ScoreRuntimeOps {
         if (entity == null || objSlotObj == null) return 0L;
         if (objSlotObj instanceof LinkedObjectiveSlot slot) {
             ServerScoreboard sb = level.getScoreboard();
-            drainIfActive(sb);
             if (sb instanceof CachedServerScoreboard csb) {
                 ObjectiveBinding ob = resolveObjectiveBinding(sb, csb, slot, csb.mcfjit$getObjectiveGeneration());
                 if (ob.obj == null || ob.readOnly) return 0L;
@@ -1711,7 +1299,6 @@ public final class ScoreRuntimeOps {
         String objName = unwrapObjectiveSlotName(objSlotObj);
         if (objName == null) return 0L;
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         if (sb instanceof CachedServerScoreboard csb) {
             ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache =
                     ServerRuntimeCaches.forLevel(level).scoreCache();
@@ -1733,7 +1320,6 @@ public final class ScoreRuntimeOps {
         if (entity == null || objSlotObj == null) return;
         if (objSlotObj instanceof LinkedObjectiveSlot slot) {
             ServerScoreboard sb = level.getScoreboard();
-            drainIfActive(sb);
             if (sb instanceof CachedServerScoreboard csb) {
                 ObjectiveBinding ob = resolveObjectiveBinding(sb, csb, slot, csb.mcfjit$getObjectiveGeneration());
                 if (ob.obj == null) return;
@@ -1762,7 +1348,6 @@ public final class ScoreRuntimeOps {
         if (entity == null || objSlotObj == null) return 0;
         if (objSlotObj instanceof LinkedObjectiveSlot slot) {
             ServerScoreboard sb = level.getScoreboard();
-            drainIfActive(sb);
             if (sb instanceof CachedServerScoreboard csb) {
                 ObjectiveBinding ob = resolveObjectiveBinding(sb, csb, slot, csb.mcfjit$getObjectiveGeneration());
                 if (ob.obj == null) return 0;
@@ -1779,7 +1364,6 @@ public final class ScoreRuntimeOps {
         if (entity == null || objSlotObj == null) return 0;
         if (objSlotObj instanceof LinkedObjectiveSlot slot) {
             ServerScoreboard sb = level.getScoreboard();
-            drainIfActive(sb);
             if (sb instanceof CachedServerScoreboard csb) {
                 ObjectiveBinding ob = resolveObjectiveBinding(sb, csb, slot, csb.mcfjit$getObjectiveGeneration());
                 if (ob.obj == null || ob.obj.getCriteria() != ObjectiveCriteria.TRIGGER) return 0;
@@ -1932,7 +1516,6 @@ public final class ScoreRuntimeOps {
             return -1;
         }
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         long packed = readHolderScorePackedSlot(level, sb, exec, x, y, z, holderObj, objSlotObj);
         if (packed == SCORE_LOOKUP_INVALID) return -1;
         if (packed == SCORE_LOOKUP_ABSENT) return 0;
@@ -1956,7 +1539,6 @@ public final class ScoreRuntimeOps {
             return -1;
         }
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         long lPacked = readHolderScorePackedSlot(level, sb, exec, x, y, z, lHolderObj, lObjSlotObj);
         if (lPacked == SCORE_LOOKUP_INVALID) return -1;
         long rPacked = readHolderScorePackedSlot(level, sb, exec, x, y, z, rHolderObj, rObjSlotObj);
@@ -2375,7 +1957,6 @@ public final class ScoreRuntimeOps {
             Object[] macroArgs,
             Object paramNamesObj
     ) {
-        if (level != null) drainIfActive(level.getScoreboard());
         final ScoreSlot dst;
         final SelectorRuntimeOps.LinkedScoreSlot linkedDstSlot;
         final SelectorRuntimeOps.CompiledSelector dstCompiledSel;
@@ -2879,7 +2460,6 @@ public final class ScoreRuntimeOps {
             Object paramNamesObj
     ) {
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         Collection<ScoreHolder> targets;
         if (holderObj instanceof SelectorRuntimeOps.LinkedSelectedScoreHolder linked) {
             List<Entity> ents = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, x, y, z, linked.compiled(), true);
@@ -3154,9 +2734,7 @@ public final class ScoreRuntimeOps {
             state.lastResult = 0;
             return 0;
         }
-        drainIfActive(level.getScoreboard());
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
         if (info == null) {
             state.lastSuccess = false;
@@ -3184,7 +2762,6 @@ public final class ScoreRuntimeOps {
             state.lastResult = 0;
             return;
         }
-        drainIfActive(level.getScoreboard());
         ScoreArithKind kind = SCORE_ARITH_VALUES[opOrd];
         ServerScoreboard sb = level.getScoreboard();
 
@@ -3403,7 +2980,6 @@ public final class ScoreRuntimeOps {
             return;
         }
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         // Zero-allocation single-to-single fast path
         if (dstHolderHandle instanceof ScoreHolder dstH && srcHolderHandle instanceof ScoreHolder srcH) {
             ScoreAccess dstAcc = sb.getOrCreatePlayerScore(dstH, dstObj);
@@ -3456,7 +3032,6 @@ public final class ScoreRuntimeOps {
             return -1;
         }
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
         if (rangeObj instanceof ScoreRange sr) {
             return info != null && sr.matches(info.value()) ? 1 : 0;
@@ -3495,7 +3070,6 @@ public final class ScoreRuntimeOps {
             return -1;
         }
         ServerScoreboard sb = level.getScoreboard();
-        drainIfActive(sb);
         ReadOnlyScoreInfo li = sb.getPlayerScoreInfo(lh, lo);
         ReadOnlyScoreInfo ri = sb.getPlayerScoreInfo(rh, ro);
         if (li == null || ri == null) {

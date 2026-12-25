@@ -590,4 +590,100 @@ class Layer2CfgInliningCodegenTest {
         assertEquals(0, st.returnValue);
         assertEquals(2, resets.get(), "Resettable views/callbacks must be scrubbed in place between batch members");
     }
+
+    @Test
+    void tailRecLoopWithInlinedHelperMatchesVanillaOver2000IterationsWithSingleHeaderQuotaCheck() throws Throwable {
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("t2loop:helper", """
+                        scoreboard players add #a s 1
+                        scoreboard players add #b s 2
+                        scoreboard players operation #acc s += #a s
+                        scoreboard players operation #acc s += #b s
+                        scoreboard players add #c s 3
+                        scoreboard players operation #acc s += #c s
+                        scoreboard players remove #c s 1
+                        scoreboard players operation #acc s += #c s
+                        """)
+                .function("t2loop:loop", """
+                        function t2loop:helper
+                        scoreboard players remove #i s 1
+                        execute if score #i s matches 1.. run function t2loop:loop
+                        """)
+                .build();
+
+        ResourceId loopId = ResourceId.parse("t2loop:loop");
+        McfBytecodeCompiler.CompiledArtifact art = compileWithCfgInlining(
+                pack, loopId, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, FAIL_IF_CALLED_RESOLVER);
+
+        // Verify single GETFIELD remainingQuota in run() (loop-header QuotaCheck only!)
+        AtomicInteger quotaReads = new AtomicInteger();
+        new ClassReader(art.bytecode()).accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                if (!"run".equals(name)) return null;
+                return new MethodVisitor(Opcodes.ASM9) {
+                    @Override
+                    public void visitFieldInsn(int opcode, String owner, String fieldName, String fieldDesc) {
+                        if (opcode == Opcodes.GETFIELD && "remainingQuota".equals(fieldName)) {
+                            quotaReads.incrementAndGet();
+                        }
+                    }
+                };
+            }
+        }, 0);
+        assertEquals(1, quotaReads.get(),
+                "2000-iter tail-rec loop calling pure helper must emit exactly 1 remainingQuota check (folded header)");
+
+        // 1. Differential parity against VanillaReferenceInterpreter over 200 iterations (safe JVM stack depth for interpreter)
+        MockWorld refWorld = new MockWorld();
+        refWorld.setScore("#i", "s", 200);
+        refWorld.setScore("#a", "s", 0);
+        refWorld.setScore("#b", "s", 0);
+        refWorld.setScore("#c", "s", 0);
+        refWorld.setScore("#acc", "s", 0);
+        MockEntity pRef = refWorld.spawnEntity("minecraft:player", "P", 0, 64, 0);
+        MockWorld jitWorld = refWorld.deepCopy();
+
+        new VanillaReferenceInterpreter(pack).execute(
+                loopId, refWorld, pRef, 0, 64, 0, 0, 0,
+                new VanillaReferenceInterpreter.ExecConfig(65536, 65536));
+
+        JitExecState st = new JitExecState();
+        st.remainingQuota = 65536;
+        invokePlain(art, st, jitWorld, jitWorld.allEntities().get(0), 0, 64, 0);
+
+        refWorld.assertEquivalentTo(jitWorld);
+        assertEquals(refWorld.getScore("#acc", "s"), jitWorld.getScore("#acc", "s"));
+        assertEquals(0, jitWorld.getScore("#i", "s"));
+
+        // 2. Full 2,000-iteration execution on compiled flat JVM loop (0 recursion, exact closed-form result)
+        MockWorld w2k = new MockWorld();
+        w2k.setScore("#i", "s", 2000);
+        w2k.setScore("#a", "s", 0);
+        w2k.setScore("#b", "s", 0);
+        w2k.setScore("#c", "s", 0);
+        w2k.setScore("#acc", "s", 0);
+        MockEntity p2k = w2k.spawnEntity("minecraft:player", "P", 0, 64, 0);
+        JitExecState st2k = new JitExecState();
+        st2k.remainingQuota = 65536;
+        invokePlain(art, st2k, w2k, p2k, 0, 64, 0);
+
+        int expA = 0, expB = 0, expC = 0, expAcc = 0;
+        for (int k = 0; k < 2000; k++) {
+            expA += 1;
+            expB += 2;
+            expAcc += expA;
+            expAcc += expB;
+            expC += 3;
+            expAcc += expC;
+            expC -= 1;
+            expAcc += expC;
+        }
+        assertEquals(0, w2k.getScore("#i", "s"));
+        assertEquals(expA, w2k.getScore("#a", "s"));
+        assertEquals(expB, w2k.getScore("#b", "s"));
+        assertEquals(expC, w2k.getScore("#c", "s"));
+        assertEquals(expAcc, w2k.getScore("#acc", "s"));
+    }
 }
