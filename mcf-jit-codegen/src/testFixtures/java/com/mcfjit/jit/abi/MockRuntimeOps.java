@@ -525,6 +525,95 @@ public final class MockRuntimeOps {
         return getEntityScore(level, entities.get(0), objective);
     }
 
+    private static String unwrapObjectiveSlot(Object objRef) {
+        if (objRef instanceof ObjectiveRef ref) return ref.objective();
+        return (objRef instanceof String s) ? s : null;
+    }
+
+    public static boolean hasEntityScoreSlot(MockWorld level, MockEntity entity, Object objRef) {
+        String obj = unwrapObjectiveSlot(objRef);
+        return obj != null && hasEntityScore(level, entity, obj);
+    }
+
+    public static int getEntityScoreSlot(MockWorld level, MockEntity entity, Object objRef) {
+        String obj = unwrapObjectiveSlot(objRef);
+        return obj == null ? 0 : getEntityScore(level, entity, obj);
+    }
+
+    public static void setEntityScoreSlot(MockWorld level, MockEntity entity, Object objRef, int value) {
+        String obj = unwrapObjectiveSlot(objRef);
+        if (obj != null) setEntityScore(level, entity, obj, value);
+    }
+
+    public static boolean setEntityScoreCheckedSlot(MockWorld level, MockEntity entity, Object objRef, int value) {
+        String obj = unwrapObjectiveSlot(objRef);
+        return obj != null && setEntityScoreChecked(level, entity, obj, value);
+    }
+
+    public static void addEntityScoreSlot(MockWorld level, MockEntity entity, Object objRef, int delta) {
+        String obj = unwrapObjectiveSlot(objRef);
+        if (entity != null && obj != null && level.isObjectiveWritable(obj)) {
+            level.setScoreChecked(entity.name(), obj, level.getScore(entity.name(), obj) + delta);
+        }
+    }
+
+    public static long addEntityScoreCheckedSlot(MockWorld level, MockEntity entity, Object objRef, int delta) {
+        String obj = unwrapObjectiveSlot(objRef);
+        if (entity == null || obj == null || !level.isObjectiveWritable(obj)) return 0L;
+        int next = level.getScore(entity.name(), obj) + delta;
+        if (!level.setScoreChecked(entity.name(), obj, next)) return 0L;
+        return (1L << 32) | (next & 0xFFFFFFFFL);
+    }
+
+    public static void ensureEntityScorePresentSlot(MockWorld level, MockEntity entity, Object objRef) {
+        String obj = unwrapObjectiveSlot(objRef);
+        if (obj != null) ensureEntityScorePresent(level, entity, obj);
+    }
+
+    public static int resetEntityScoreSlot(MockWorld level, MockEntity entity, Object objRef) {
+        String obj = unwrapObjectiveSlot(objRef);
+        return obj == null ? 0 : resetEntityScore(level, entity, obj);
+    }
+
+    public static int enableEntityTriggerSlot(MockWorld level, MockEntity entity, Object objRef) {
+        String obj = unwrapObjectiveSlot(objRef);
+        return obj == null ? 0 : enableEntityTrigger(level, entity, obj);
+    }
+
+    public static boolean hasSelectedScoreSlot(
+            MockWorld level, MockEntity exec, double x, double y, double z, Object selectorPlanObj, Object objRef
+    ) {
+        String obj = unwrapObjectiveSlot(objRef);
+        return obj != null && hasSelectedScore(level, exec, x, y, z, selectorPlanObj, obj);
+    }
+
+    public static int getSelectedScoreSlot(
+            MockWorld level, MockEntity exec, double x, double y, double z, Object selectorPlanObj, Object objRef
+    ) {
+        String obj = unwrapObjectiveSlot(objRef);
+        return obj == null ? 0 : getSelectedScore(level, exec, x, y, z, selectorPlanObj, obj);
+    }
+
+    public static boolean isObjectiveWritableSlot(MockWorld level, Object objRef) {
+        String obj = unwrapObjectiveSlot(objRef);
+        return obj != null && isObjectiveWritable(level, obj);
+    }
+
+    public static int checkScoreMatchesSlot(
+            MockWorld level, MockEntity exec, double x, double y, double z,
+            Object holderObj, Object objRef, Object rangeObj
+    ) {
+        return checkScoreMatches(level, exec, x, y, z, holderObj, unwrapObjectiveSlot(objRef), rangeObj);
+    }
+
+    public static int checkScoreCompareSlot(
+            MockWorld level, MockEntity exec, double x, double y, double z,
+            Object lHolderObj, Object lObjRef, int cmpOrd, Object rHolderObj, Object rObjRef
+    ) {
+        return checkScoreCompare(level, exec, x, y, z, lHolderObj, unwrapObjectiveSlot(lObjRef),
+                cmpOrd, rHolderObj, unwrapObjectiveSlot(rObjRef));
+    }
+
     @SuppressWarnings("unchecked")
     public static void scoreOpComplex(
             JitExecState state,

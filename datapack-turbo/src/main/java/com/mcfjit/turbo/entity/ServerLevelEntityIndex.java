@@ -191,11 +191,15 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     /**
      * Per-{@link EntityType} entity bucket with lazy flat {@link Entity}[] array cache
      * (always in exact {@code onTrackingStart} order because entities are inserted monotonically).
+     * Callers MUST NOT mutate the array returned by {@link #array()}.
      */
-    private static final class TypeEntry {
+    public static final class TypeEntry {
         final LinkedHashSet<Entity> entities = new LinkedHashSet<>();
         @Nullable
         Entity[] cachedArray;
+        private boolean detached;
+
+        TypeEntry() {}
 
         void add(Entity entity) {
             if (entities.add(entity)) {
@@ -211,15 +215,24 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             return false;
         }
 
-        int size() {
+        void detach() {
+            this.detached = true;
+            this.cachedArray = null;
+        }
+
+        public boolean isDetached() {
+            return detached;
+        }
+
+        public int size() {
             return entities.size();
         }
 
-        boolean isEmpty() {
+        public boolean isEmpty() {
             return entities.isEmpty();
         }
 
-        Entity[] array() {
+        public Entity[] array() {
             Entity[] arr = this.cachedArray;
             if (arr != null) return arr;
             arr = entities.isEmpty() ? EMPTY_ENTITIES : entities.toArray(EMPTY_ENTITIES);
@@ -232,14 +245,18 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
      * Per-tag entity bucket tracking whether its {@link LinkedHashSet} / cached array is already in
      * exact Vanilla {@code onTrackingStart} order (zero-cost fast path) or needs lazy sorting after
      * an older entity received this tag dynamically (P1-46).
+     * Callers MUST NOT mutate arrays returned by {@link #rawEntitiesArray()} or {@link #orderedEntitiesArray}.
      */
-    private static final class TagBucket {
+    public static final class TagBucket {
         final LinkedHashSet<Entity> entities = new LinkedHashSet<>();
         long maxSeq = -1L;
         boolean inTrackingOrder = true;
         boolean arrayInTrackingOrder = true;
         @Nullable
         Entity[] cachedArray;
+        private boolean detached;
+
+        TagBucket() {}
 
         void add(Entity entity, long seq) {
             if (entities.add(entity)) {
@@ -269,11 +286,20 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             }
         }
 
-        int size() {
+        void detach() {
+            this.detached = true;
+            this.cachedArray = null;
+        }
+
+        public boolean isDetached() {
+            return detached;
+        }
+
+        public int size() {
             return entities.size();
         }
 
-        boolean isEmpty() {
+        public boolean isEmpty() {
             return entities.isEmpty();
         }
 
@@ -281,13 +307,17 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             return entities;
         }
 
-        Entity[] rawEntitiesArray() {
+        public Entity[] rawEntitiesArray() {
             Entity[] arr = this.cachedArray;
             if (arr != null) return arr;
             arr = entities.isEmpty() ? EMPTY_ENTITIES : entities.toArray(EMPTY_ENTITIES);
             this.cachedArray = arr;
             this.arrayInTrackingOrder = inTrackingOrder;
             return arr;
+        }
+
+        public Entity[] orderedEntitiesArray(ServerLevelEntityIndex index) {
+            return orderedEntitiesArray(index.trackingOrder);
         }
 
         Entity[] orderedEntitiesArray(Reference2LongOpenHashMap<Entity> trackingOrder) {
@@ -325,6 +355,7 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     private final Map<String, Integer> tagIds = new HashMap<>();
     private int nextTagId = 0;
     private int tagRegistryGen = 1;
+    private int bucketInsertEpoch = 1;
     private final Map<EntityType<?>, TypeEntry> byType = new IdentityHashMap<>();
     private final Reference2LongOpenHashMap<Entity> trackingOrder = new Reference2LongOpenHashMap<>();
     private final LinkedHashSet<Entity> customTeamEntities = new LinkedHashSet<>();
@@ -384,6 +415,7 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         if (typeEntry == null) {
             typeEntry = new TypeEntry();
             byType.put(type, typeEntry);
+            bucketInsertEpoch++;
             typeBucketsCache = null;
         }
         typeEntry.add(entity);
@@ -414,6 +446,7 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         if (typeEntry != null) {
             typeEntry.remove(entity);
             if (typeEntry.isEmpty()) {
+                typeEntry.detach();
                 byType.remove(type);
                 typeBucketsCache = null;
             }
@@ -517,6 +550,7 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         if (bucket == null) {
             bucket = new TagBucket();
             byTag.put(tag, bucket);
+            bucketInsertEpoch++;
         }
         bucket.add(entity, seq);
         if (entity.getTags() instanceof ObservingTagSet obs) {
@@ -532,6 +566,7 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         if (tagBucket != null) {
             tagBucket.remove(entity, trackingOrder);
             if (tagBucket.isEmpty()) {
+                tagBucket.detach();
                 byTag.remove(tag);
             }
         }
@@ -541,6 +576,37 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
                 obs.clearTagBit(id);
             }
         }
+    }
+
+    /**
+     * Monotonic epoch bumped ONLY when a brand-new {@link TypeEntry} or {@link TagBucket} is
+     * inserted (0 &rarr; 1 transition) or {@link #clear()} runs, enabling O(1) validation of
+     * negative-cached bucket handles on {@code CompiledSelector}.
+     */
+    public int bucketInsertEpoch() {
+        return bucketInsertEpoch;
+    }
+
+    /**
+     * Returns the live {@link TypeEntry} handle for {@code type} (or {@code null} if inactive or absent).
+     * Valid until {@link TypeEntry#isDetached()} becomes {@code true}.
+     */
+    @Nullable
+    public TypeEntry getTypeEntryHandle(@Nullable EntityType<?> type) {
+        if (!active || type == null) return null;
+        TypeEntry te = byType.get(type);
+        return (te == null || te.isEmpty()) ? null : te;
+    }
+
+    /**
+     * Returns the live {@link TagBucket} handle for {@code tag} (or {@code null} if inactive or absent).
+     * Valid until {@link TagBucket#isDetached()} becomes {@code true}.
+     */
+    @Nullable
+    public TagBucket getTagBucketHandle(@Nullable String tag) {
+        if (!active || tag == null) return null;
+        TagBucket tb = byTag.get(tag);
+        return (tb == null || tb.isEmpty()) ? null : tb;
     }
 
     @Override
@@ -1128,10 +1194,17 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
                 obs.detachIndex(this);
             }
         }
+        for (TagBucket tb : byTag.values()) {
+            tb.detach();
+        }
+        for (TypeEntry te : byType.values()) {
+            te.detach();
+        }
         byTag.clear();
         tagIds.clear();
         nextTagId = 0;
         tagRegistryGen++;
+        bucketInsertEpoch++;
         byType.clear();
         trackingOrder.clear();
         customTeamEntities.clear();

@@ -3,6 +3,7 @@ package com.mcfjit.fabric12111.mixin;
 import com.mcfjit.runtime.HolderBucketIndex;
 import com.mcfjit.fabric12111.ScoreRuntimeOps;
 import com.mcfjit.fabric12111.ShadowSpillScoreboardAccess;
+import com.mcfjit.fabric12111.TrackableObjective;
 import com.mcfjit.fabric12111.TrackablePlayerScores;
 import com.mcfjit.fabric12111.TrackableScoreboard;
 import com.mcfjit.jit.abi.JitExecState;
@@ -151,6 +152,9 @@ public abstract class MixinScoreboard implements TrackableScoreboard, ShadowSpil
         }
         if (bucket.add(holderName, parsedUuid) && parsedUuid == null) {
             this.mcfjit$nonUuidScoreInsertEpoch++;
+            if (objective instanceof TrackableObjective to) {
+                to.mcfjit$bumpNonUuidInsertEpoch();
+            }
         }
     }
 

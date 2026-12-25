@@ -19,6 +19,7 @@
     "MixinEntityScoreCache",
     "MixinFunctionCommand",
     "MixinMinecraftServer",
+    "MixinObjective",
     "MixinPlayerScores",
     "MixinScore",
     "MixinScoreboard",

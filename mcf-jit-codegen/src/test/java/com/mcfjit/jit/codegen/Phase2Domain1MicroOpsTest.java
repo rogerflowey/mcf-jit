@@ -130,6 +130,28 @@ class Phase2Domain1MicroOpsTest {
         public static int resetNamedScoreSlot(MockWorld l, Object ref) { return MockRuntimeOps.resetNamedScoreSlot(l, ref); }
         public static void ensureEntityScorePresent(MockWorld l, MockEntity e, String o) { MockRuntimeOps.ensureEntityScorePresent(l, e, o); }
         public static boolean isObjectiveWritable(MockWorld l, String o) { return MockRuntimeOps.isObjectiveWritable(l, o); }
+        public static boolean hasEntityScoreSlot(MockWorld l, MockEntity e, Object o) { return MockRuntimeOps.hasEntityScoreSlot(l, e, o); }
+        public static int getEntityScoreSlot(MockWorld l, MockEntity e, Object o) { return MockRuntimeOps.getEntityScoreSlot(l, e, o); }
+        public static void setEntityScoreSlot(MockWorld l, MockEntity e, Object o, int v) { MockRuntimeOps.setEntityScoreSlot(l, e, o, v); }
+        public static boolean setEntityScoreCheckedSlot(MockWorld l, MockEntity e, Object o, int v) { return MockRuntimeOps.setEntityScoreCheckedSlot(l, e, o, v); }
+        public static void addEntityScoreSlot(MockWorld l, MockEntity e, Object o, int d) { MockRuntimeOps.addEntityScoreSlot(l, e, o, d); }
+        public static long addEntityScoreCheckedSlot(MockWorld l, MockEntity e, Object o, int d) { return MockRuntimeOps.addEntityScoreCheckedSlot(l, e, o, d); }
+        public static void ensureEntityScorePresentSlot(MockWorld l, MockEntity e, Object o) { MockRuntimeOps.ensureEntityScorePresentSlot(l, e, o); }
+        public static int resetEntityScoreSlot(MockWorld l, MockEntity e, Object o) { return MockRuntimeOps.resetEntityScoreSlot(l, e, o); }
+        public static int enableEntityTriggerSlot(MockWorld l, MockEntity e, Object o) { return MockRuntimeOps.enableEntityTriggerSlot(l, e, o); }
+        public static boolean hasSelectedScoreSlot(MockWorld l, MockEntity e, double x, double y, double z, Object sel, Object o) {
+            return MockRuntimeOps.hasSelectedScoreSlot(l, e, x, y, z, sel, o);
+        }
+        public static int getSelectedScoreSlot(MockWorld l, MockEntity e, double x, double y, double z, Object sel, Object o) {
+            return MockRuntimeOps.getSelectedScoreSlot(l, e, x, y, z, sel, o);
+        }
+        public static boolean isObjectiveWritableSlot(MockWorld l, Object o) { return MockRuntimeOps.isObjectiveWritableSlot(l, o); }
+        public static int checkScoreMatchesSlot(MockWorld l, MockEntity e, double x, double y, double z, Object h, Object o, Object r) {
+            return MockRuntimeOps.checkScoreMatchesSlot(l, e, x, y, z, h, o, r);
+        }
+        public static int checkScoreCompareSlot(MockWorld l, MockEntity e, double x, double y, double z, Object lh, Object lo, int cmp, Object rh, Object ro) {
+            return MockRuntimeOps.checkScoreCompareSlot(l, e, x, y, z, lh, lo, cmp, rh, ro);
+        }
     }
 
     /** Counting spy for {@link BridgeDomain#COMMAND} delegating to {@link MockRuntimeOps}. */
