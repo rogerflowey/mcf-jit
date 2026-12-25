@@ -1667,7 +1667,7 @@ final class CfgMethodOutliner {
                 w.set(u.lastSuccess); w.set(u.lastResult);
             }
         } else if (inst instanceof LoweredInst.StoreCommit sc) {
-            r.set(sc.mode() == StoreMode.SUCCESS ? u.lastSuccess : u.lastResult);
+            r.set(sc.mode() == StoreMode.SUCCESS || sc.mode() == StoreMode.COUNT_SUCCESS ? u.lastSuccess : u.lastResult);
             if (sc.sink() instanceof StateLoc.EntityField ef && ef.entity() instanceof EntityRef.EntityLocal el) {
                 int v = u.irLocalVar(el.localIndex());
                 if (v >= 0) r.set(v);

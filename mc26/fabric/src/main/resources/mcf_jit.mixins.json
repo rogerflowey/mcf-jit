@@ -15,6 +15,7 @@
     "AccessorScoreHolderSelectorResult",
     "InvokerContextMap",
     "InvokerDisplay",
+    "MixinBaseCommandBlock",
     "MixinCommandFunction",
     "MixinEntityScoreCache",
     "MixinFunctionCommand",

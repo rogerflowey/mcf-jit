@@ -18,6 +18,7 @@
     "AccessorWorldCoordinate",
     "AccessorWorldCoordinates",
     "InvokerDisplay",
+    "MixinBaseCommandBlock",
     "MixinCommandFunction",
     "MixinEntityScoreCache",
     "MixinFunctionCommand",

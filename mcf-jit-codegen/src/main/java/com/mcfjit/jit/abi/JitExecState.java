@@ -70,6 +70,8 @@ public final class JitExecState {
 
     public int lastResult;
     public boolean lastSuccess;
+    /** Accumulated command-block success count driven by {@code StoreMode.COUNT_SUCCESS}. */
+    public int successCount;
 
     // Lazy materialized 5D context fields (populated ONLY by CtxMaterialize before OpaqueInvoke / DynamicMacroInvoke)
     public double matX;
@@ -386,6 +388,7 @@ public final class JitExecState {
         this.strictQuota = false;
         this.lastResult = 0;
         this.lastSuccess = false;
+        this.successCount = 0;
         this.matX = 0;
         this.matY = 0;
         this.matZ = 0;
@@ -432,6 +435,7 @@ public final class JitExecState {
         this.strictQuota = strictQuota;
         this.lastResult = 0;
         this.lastSuccess = false;
+        this.successCount = 0;
         this.matX = 0;
         this.matY = 0;
         this.matZ = 0;
@@ -466,6 +470,7 @@ public final class JitExecState {
         this.strictQuota = false;
         this.lastResult = 0;
         this.lastSuccess = false;
+        this.successCount = 0;
         this.matX = 0;
         this.matY = 0;
         this.matZ = 0;
@@ -517,6 +522,7 @@ public final class JitExecState {
     public void scrubPredicateKeepingBlockCache() {
         this.lastResult = 0;
         this.lastSuccess = false;
+        this.successCount = 0;
         this.matX = 0;
         this.matY = 0;
         this.matZ = 0;

@@ -2489,6 +2489,19 @@ public final class McfBytecodeCompiler {
 
     private void emitStoreCommit(MethodEmitCtx c, LoweredInst.StoreCommit sc) {
         MethodVisitor mv = c.mv;
+        if (sc.mode() == StoreMode.COUNT_SUCCESS) {
+            Label skip = new Label();
+            mv.visitVarInsn(ILOAD, c.layout.lastSuccess);
+            mv.visitJumpInsn(IFEQ, skip);
+            mv.visitVarInsn(ALOAD, L_STATE);
+            mv.visitInsn(DUP);
+            mv.visitFieldInsn(GETFIELD, abi.execStateInternalName(), "successCount", "I");
+            mv.visitInsn(ICONST_1);
+            mv.visitInsn(IADD);
+            mv.visitFieldInsn(PUTFIELD, abi.execStateInternalName(), "successCount", "I");
+            mv.visitLabel(skip);
+            return;
+        }
         int valLocal = sc.mode() == StoreMode.SUCCESS ? c.layout.lastSuccess : c.layout.lastResult;
         if (sc.promotedIdx() >= 0) {
             mv.visitVarInsn(ILOAD, valLocal);
