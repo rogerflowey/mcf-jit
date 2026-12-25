@@ -1,5 +1,7 @@
 package com.mcfjit.fabric12111.mixin;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mcfjit.fabric12111.CommandBlockJitCacheAccess;
 import com.mcfjit.fabric12111.CommandBlockJitExecutor;
 import net.minecraft.commands.CommandSourceStack;
@@ -11,7 +13,6 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
@@ -95,18 +96,21 @@ public abstract class MixinBaseCommandBlock implements CommandBlockJitCacheAcces
         this.mcfjit$invalidateCache();
     }
 
-    @Redirect(
+    @WrapOperation(
             method = "performCommand",
             at = @At(
                     value = "INVOKE",
                     target = "Lnet/minecraft/commands/Commands;performPrefixedCommand(Lnet/minecraft/commands/CommandSourceStack;Ljava/lang/String;)V"
             )
     )
-    private void mcfjit$redirectPerformPrefixedCommand(
+    private void mcfjit$wrapPerformPrefixedCommand(
             Commands commands,
             CommandSourceStack source,
-            String rawCommand
+            String rawCommand,
+            Operation<Void> original
     ) {
-        CommandBlockJitExecutor.executeCommandBlock(this, commands, source, rawCommand);
+        if (!CommandBlockJitExecutor.tryExecuteCommandBlock(this, commands, source, rawCommand)) {
+            original.call(commands, source, rawCommand);
+        }
     }
 }

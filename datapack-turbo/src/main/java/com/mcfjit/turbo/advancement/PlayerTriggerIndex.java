@@ -955,6 +955,7 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
             parkedCount = 0;
             activeUngroupedCount = 0;
             activeBiomeHintCount = 0;
+            activePlayerPredCount = 0;
             super.clear();
         }
 

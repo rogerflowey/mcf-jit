@@ -26,7 +26,7 @@ import java.util.function.BooleanSupplier;
  * Unifies the reusable {@link IncrementalParseState} {@link ThreadLocal} across line and
  * whole-function Tier-4 controllers so threads retain only ONE guard parse state instead of two.
  */
-abstract class AbstractTier4MacroController<S, C extends AbstractTier4MacroController.BaseScopeState<S>> {
+public abstract class AbstractTier4MacroController<S, C extends AbstractTier4MacroController.BaseScopeState<S>> {
 
     protected static final Object NULL_SCOPE_SENTINEL = new Object();
 
@@ -173,9 +173,17 @@ abstract class AbstractTier4MacroController<S, C extends AbstractTier4MacroContr
             IncrementalParseState<CommandTrackedInput<S>> guardState = pref.needsGuardState()
                     ? (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get()
                     : null;
-            if (pref.invoker().tryExecute(
-                    source, permKey, rawMacroArgs, guardState,
-                    execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+            boolean prefHit;
+            try {
+                prefHit = pref.invoker().tryExecute(
+                        source, permKey, rawMacroArgs, guardState,
+                        execState, level, executor, x, y, z, yaw, pitch, ctxFlags);
+            } finally {
+                if (guardState != null) {
+                    guardState.detach();
+                }
+            }
+            if (prefHit) {
                 if (scope.lastFallbackHit != null) {
                     scope.lastFallbackHit = null;
                 }
@@ -231,65 +239,70 @@ abstract class AbstractTier4MacroController<S, C extends AbstractTier4MacroContr
             return false;
         }
         IncrementalParseState<CommandTrackedInput<S>> guardState = null;
-
-        // 2. Remaining zero-full-line shapes (kept at the front of the sorted CoW array)
-        int i = 0;
-        for (; i < n; i++) {
-            CompiledShape<S> cand = list[i];
-            if (!cand.zeroStringify()) {
-                break;
-            }
-            if (cand == pref) {
-                continue;
-            }
-            if (cand.needsGuardState() && guardState == null) {
-                guardState = (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
-            }
-            if (cand.invoker().tryExecute(
-                    source, permKey, rawMacroArgs, cand.needsGuardState() ? guardState : null,
-                    execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
-                promotePreferredWithHysteresis(scope, pref, cand);
-                tier4Hits.increment();
-                return true;
-            }
-            tier4Deopts.increment();
-        }
-
-        // 3. Preferred full-line shape, then any remaining full-line shapes
-        if (pref != null && !pref.zeroStringify()) {
-            if (pref.needsGuardState() && guardState == null) {
-                guardState = (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
-            }
-            if (pref.invoker().tryExecute(
-                    source, permKey, rawMacroArgs, pref.needsGuardState() ? guardState : null,
-                    execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
-                if (scope.lastFallbackHit != null) {
-                    scope.lastFallbackHit = null;
+        try {
+            // 2. Remaining zero-full-line shapes (kept at the front of the sorted CoW array)
+            int i = 0;
+            for (; i < n; i++) {
+                CompiledShape<S> cand = list[i];
+                if (!cand.zeroStringify()) {
+                    break;
                 }
-                tier4Hits.increment();
-                return true;
+                if (cand == pref) {
+                    continue;
+                }
+                if (cand.needsGuardState() && guardState == null) {
+                    guardState = (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
+                }
+                if (cand.invoker().tryExecute(
+                        source, permKey, rawMacroArgs, cand.needsGuardState() ? guardState : null,
+                        execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+                    promotePreferredWithHysteresis(scope, pref, cand);
+                    tier4Hits.increment();
+                    return true;
+                }
+                tier4Deopts.increment();
             }
-            tier4Deopts.increment();
-        }
 
-        for (; i < n; i++) {
-            CompiledShape<S> cand = list[i];
-            if (cand == pref) {
-                continue;
+            // 3. Preferred full-line shape, then any remaining full-line shapes
+            if (pref != null && !pref.zeroStringify()) {
+                if (pref.needsGuardState() && guardState == null) {
+                    guardState = (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
+                }
+                if (pref.invoker().tryExecute(
+                        source, permKey, rawMacroArgs, pref.needsGuardState() ? guardState : null,
+                        execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+                    if (scope.lastFallbackHit != null) {
+                        scope.lastFallbackHit = null;
+                    }
+                    tier4Hits.increment();
+                    return true;
+                }
+                tier4Deopts.increment();
             }
-            if (cand.needsGuardState() && guardState == null) {
-                guardState = (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
+
+            for (; i < n; i++) {
+                CompiledShape<S> cand = list[i];
+                if (cand == pref) {
+                    continue;
+                }
+                if (cand.needsGuardState() && guardState == null) {
+                    guardState = (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
+                }
+                if (cand.invoker().tryExecute(
+                        source, permKey, rawMacroArgs, cand.needsGuardState() ? guardState : null,
+                        execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+                    promotePreferredWithHysteresis(scope, pref, cand);
+                    tier4Hits.increment();
+                    return true;
+                }
+                tier4Deopts.increment();
             }
-            if (cand.invoker().tryExecute(
-                    source, permKey, rawMacroArgs, cand.needsGuardState() ? guardState : null,
-                    execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
-                promotePreferredWithHysteresis(scope, pref, cand);
-                tier4Hits.increment();
-                return true;
+            return false;
+        } finally {
+            if (guardState != null) {
+                guardState.detach();
             }
-            tier4Deopts.increment();
         }
-        return false;
     }
 
     /** 2-strike hysteresis preventing preferred-shape ping-pong on interleaved polymorphic calls. */
@@ -390,5 +403,10 @@ abstract class AbstractTier4MacroController<S, C extends AbstractTier4MacroContr
     /** Records a direct {@link java.lang.invoke.MutableCallSite}-dispatched Tier-4 hit. */
     public void recordDirectHit() {
         tier4Hits.increment();
+    }
+
+    /** Removes the per-thread reusable guard parse state on server shutdown. */
+    public static void clearThreadLocals() {
+        THREAD_GUARD_STATE.remove();
     }
 }

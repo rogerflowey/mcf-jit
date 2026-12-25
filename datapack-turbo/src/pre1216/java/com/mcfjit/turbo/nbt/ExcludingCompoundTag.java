@@ -131,4 +131,28 @@ public final class ExcludingCompoundTag extends CompoundTag {
     public void remove(String key) {
         if (!isExcluded(key)) super.remove(key);
     }
+
+    @Override
+    public CompoundTag merge(CompoundTag other) {
+        if (other == null || other.isEmpty()) {
+            return this;
+        }
+        for (String key : other.getAllKeys()) {
+            if (isExcluded(key)) {
+                continue;
+            }
+            Tag val = other.get(key);
+            if (val == null) continue;
+            if (val.getId() == Tag.TAG_COMPOUND) {
+                if (this.contains(key, Tag.TAG_COMPOUND)) {
+                    this.getCompound(key).merge((CompoundTag) val);
+                } else {
+                    super.put(key, val.copy());
+                }
+            } else {
+                super.put(key, val.copy());
+            }
+        }
+        return this;
+    }
 }

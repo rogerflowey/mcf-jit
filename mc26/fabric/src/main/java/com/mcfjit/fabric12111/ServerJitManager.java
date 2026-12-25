@@ -6,6 +6,7 @@ import com.mcfjit.frontend.FrontendOps;
 import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.jit.macro.AbstractTier4MacroController;
 import com.mcfjit.jit.macro.FusedMacroGuardCompiler;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroRuntimeHelper;
@@ -160,6 +161,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     private record DirectTier4Mono(
             ServerJitManager mgr,
             ResourceId fnId,
+            Tier4FusedMacroFunction<Object> fnTier4,
             Object expectedPermKey,
             @Nullable CommandSourceStack expectedPermCss,
             @Nullable Object expectedParseSource,
@@ -174,7 +176,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 Object permSrcObj = (state.cachedEffectivePermSource != null && state.cachedPermBaseRef == state.baseSource)
                         ? state.cachedEffectivePermSource
                         : mgr.resolveDirectPermSource(state);
-                if (state.cachedEffectivePermKey == expectedPermKey) {
+                if (state.cachedEffectivePermKey == expectedPermKey
+                        || Objects.equals(state.cachedEffectivePermKey, expectedPermKey)) {
                     Object parseSrc = (permSrcObj != null && permSrcObj == expectedPermCss)
                             ? expectedParseSource
                             : (permSrcObj instanceof CommandSourceStack css ? mgr.cachedParseContext(css) : null);
@@ -183,6 +186,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                             if (invoker.tryExecute(
                                     parseSrc, expectedPermKey, macroArgs, null,
                                     state, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+                                fnTier4.recordDirectHit();
                                 mgr.packratTier4Hits.increment();
                                 return;
                             }
@@ -205,6 +209,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     private record DirectTier4Bi(
             ServerJitManager mgr,
             ResourceId fnId,
+            Tier4FusedMacroFunction<Object> fnTier4,
             Object expectedPermKey,
             @Nullable CommandSourceStack expectedPermCss,
             @Nullable Object expectedParseSource,
@@ -220,7 +225,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 Object permSrcObj = (state.cachedEffectivePermSource != null && state.cachedPermBaseRef == state.baseSource)
                         ? state.cachedEffectivePermSource
                         : mgr.resolveDirectPermSource(state);
-                if (state.cachedEffectivePermKey == expectedPermKey) {
+                if (state.cachedEffectivePermKey == expectedPermKey
+                        || Objects.equals(state.cachedEffectivePermKey, expectedPermKey)) {
                     Object parseSrc = (permSrcObj != null && permSrcObj == expectedPermCss)
                             ? expectedParseSource
                             : (permSrcObj instanceof CommandSourceStack css ? mgr.cachedParseContext(css) : null);
@@ -232,6 +238,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                                     || invoker1.tryExecute(
                                     parseSrc, expectedPermKey, macroArgs, null,
                                     state, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+                                fnTier4.recordDirectHit();
                                 mgr.packratTier4Hits.increment();
                                 return;
                             }
@@ -521,6 +528,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             SelectorRuntimeOps.clearThreadLocals();
             EntityRuntimeOps.clearThreadLocals();
             NbtRuntimeOps.clearThreadLocals();
+            AbstractTier4MacroController.clearThreadLocals();
             return;
         }
 
@@ -545,6 +553,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         SelectorRuntimeOps.clearThreadLocals();
         EntityRuntimeOps.clearThreadLocals();
         NbtRuntimeOps.clearThreadLocals();
+        AbstractTier4MacroController.clearThreadLocals();
     }
 
     // ---- Instance Fields (100% Server-Scoped!) ----
@@ -714,7 +723,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
 
             @Override
             public Object resolveMacroHandle(ResourceId fnId) {
-                return getOrCreateTier4MacroFunction(fnId);
+                Tier4FusedMacroFunction<Object> fn = getOrCreateTier4MacroFunction(fnId);
+                return (fn != null && !fn.isPermanentlyRetired()) ? fn : null;
             }
 
             @Override
@@ -1310,6 +1320,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             linked = ScoreRuntimeOps.linkConstPoolEntry(entry);
             if (linked != entry) return linked;
             linked = SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
+            if (linked != entry) return linked;
+            linked = EntityRuntimeOps.linkConstPoolEntry(this.caches, entry);
             if (linked != entry) return linked;
             linked = BlockRuntimeOps.linkConstPoolEntry(this.caches, entry);
             if (linked != entry) return linked;
@@ -2112,13 +2124,13 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             FusedMacroInvoker<Object> inv0 = invokers.get(0);
             runtime.installDirectMacroCallSite(fnId, expectedRuntimeGen, fallback ->
                     MH_DIRECT_TIER4_MONO.bindTo(new DirectTier4Mono(
-                            this, fnId, expectedPermKey, fnComp, fnCompParse, inv0, fallback)));
+                            this, fnId, fnTier4, expectedPermKey, fnComp, fnCompParse, inv0, fallback)));
         } else {
             FusedMacroInvoker<Object> inv0 = invokers.get(0);
             FusedMacroInvoker<Object> inv1 = invokers.get(1);
             runtime.installDirectMacroCallSite(fnId, expectedRuntimeGen, fallback ->
                     MH_DIRECT_TIER4_BI.bindTo(new DirectTier4Bi(
-                            this, fnId, expectedPermKey, fnComp, fnCompParse, inv0, inv1, fallback)));
+                            this, fnId, fnTier4, expectedPermKey, fnComp, fnCompParse, inv0, inv1, fallback)));
         }
     }
 
@@ -2156,7 +2168,9 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             }
             return ExecOutcome.PRE_EXEC_FALLBACK;
         }
-        if (runtime.hasDirectMacroOverride(fnId) && fnTier4.stats().hasMegamorphicLine()) {
+        if (fnTier4.isPermanentlyRetired()) {
+            runtime.detachMacroInterceptor(fnId);
+        } else if (runtime.hasDirectMacroOverride(fnId) && fnTier4.stats().hasMegamorphicLine()) {
             runtime.resetDirectMacroCallSite(fnId);
         }
         fnTier4.releaseFallbackState(parseSource);

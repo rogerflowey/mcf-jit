@@ -3,6 +3,8 @@ package com.mcfjit.turbo.mixin;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
+import com.llamalad7.mixinextras.sugar.Share;
+import com.llamalad7.mixinextras.sugar.ref.LocalRef;
 import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
@@ -29,44 +31,32 @@ import java.util.Set;
  *   <li>{@code DataCommands.resolveSourcePath} ({@code data modify ... from entity <src> <path>})</li>
  *   <li>{@code DataCommands.manipulateData}, {@code removeData}, and {@code mergeData}
  *       ({@code data modify/remove/merge entity <target> ...}) via {@code ExcludingValueOutput} +
- *       {@code PatchingValueInput} selective serialization &amp; deserialization.</li>
+ *       {@code PatchingValueInput} selective serialization &amp; deserialization, using per-invocation
+ *       MixinExtras {@link Share} stack locals (exception-safe, re-entrancy-safe, zero ThreadLocal leaks).</li>
  * </ul>
  */
 @Mixin(DataCommands.class)
 public abstract class MixinDataCommands {
 
     @Unique
-    private static final ThreadLocal<PendingSelectiveWrite> DPTURBO$PENDING_WRITE =
-            ThreadLocal.withInitial(PendingSelectiveWrite::new);
-
-    @Unique
     private static final class PendingSelectiveWrite {
-        Entity entity;
-        CompoundTag tag;
-        int excludedMask;
-        boolean matchAnyTag;
+        final Entity entity;
+        final CompoundTag tag;
+        final int excludedMask;
+        final boolean matchAnyTag;
 
-        void set(Entity entity, CompoundTag tag, int excludedMask, boolean matchAnyTag) {
+        PendingSelectiveWrite(Entity entity, CompoundTag tag, int excludedMask, boolean matchAnyTag) {
             this.entity = entity;
             this.tag = tag;
             this.excludedMask = excludedMask;
             this.matchAnyTag = matchAnyTag;
         }
 
-        int consumeIfMatch(Entity entity, CompoundTag data) {
-            int mask = 0;
+        int matchMask(Entity entity, CompoundTag data) {
             if (this.excludedMask != 0 && this.entity == entity && (this.matchAnyTag || this.tag == data)) {
-                mask = this.excludedMask;
+                return this.excludedMask;
             }
-            clear();
-            return mask;
-        }
-
-        void clear() {
-            this.entity = null;
-            this.tag = null;
-            this.excludedMask = 0;
-            this.matchAnyTag = false;
+            return 0;
         }
     }
 
@@ -132,10 +122,10 @@ public abstract class MixinDataCommands {
     private static CompoundTag dpturbo$selectiveSaveManipulateData(
             DataAccessor instance,
             Operation<CompoundTag> original,
-            @Local NbtPathArgument.NbtPath targetPath
+            @Local NbtPathArgument.NbtPath targetPath,
+            @Share("pendingWrite") LocalRef<PendingSelectiveWrite> pendingRef
     ) {
-        PendingSelectiveWrite pending = DPTURBO$PENDING_WRITE.get();
-        pending.clear();
+        pendingRef.set(null);
         if (instance instanceof AccessorEntityDataAccessor entityAcc) {
             Entity entity = entityAcc.dpturbo$getEntity();
             if (!(entity instanceof Player) && TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
@@ -143,7 +133,7 @@ public abstract class MixinDataCommands {
                 int excludedMask = SelectiveNbtKeys.computeExcludedEntityMaskSingle(entity, topKey);
                 if (excludedMask != 0) {
                     CompoundTag partial = EntityNbtFilterBridge.saveEntityExcluding(entity, excludedMask);
-                    pending.set(entity, partial, excludedMask, false);
+                    pendingRef.set(new PendingSelectiveWrite(entity, partial, excludedMask, false));
                     return partial;
                 }
             }
@@ -161,17 +151,18 @@ public abstract class MixinDataCommands {
     private static void dpturbo$selectiveLoadManipulateData(
             DataAccessor instance,
             CompoundTag data,
-            Operation<Void> original
+            Operation<Void> original,
+            @Share("pendingWrite") LocalRef<PendingSelectiveWrite> pendingRef
     ) {
-        if (instance instanceof AccessorEntityDataAccessor entityAcc) {
+        PendingSelectiveWrite pending = pendingRef.get();
+        pendingRef.set(null);
+        if (pending != null && instance instanceof AccessorEntityDataAccessor entityAcc) {
             Entity entity = entityAcc.dpturbo$getEntity();
-            int excludedMask = DPTURBO$PENDING_WRITE.get().consumeIfMatch(entity, data);
+            int excludedMask = pending.matchMask(entity, data);
             if (excludedMask != 0 && !(entity instanceof Player)) {
                 EntityNbtFilterBridge.loadEntityExcluding(entity, data, excludedMask);
                 return;
             }
-        } else {
-            DPTURBO$PENDING_WRITE.get().clear();
         }
         original.call(instance, data);
     }
@@ -186,10 +177,10 @@ public abstract class MixinDataCommands {
     private static CompoundTag dpturbo$selectiveSaveRemoveData(
             DataAccessor instance,
             Operation<CompoundTag> original,
-            @Local(argsOnly = true) NbtPathArgument.NbtPath path
+            @Local(argsOnly = true) NbtPathArgument.NbtPath path,
+            @Share("pendingWrite") LocalRef<PendingSelectiveWrite> pendingRef
     ) {
-        PendingSelectiveWrite pending = DPTURBO$PENDING_WRITE.get();
-        pending.clear();
+        pendingRef.set(null);
         if (instance instanceof AccessorEntityDataAccessor entityAcc) {
             Entity entity = entityAcc.dpturbo$getEntity();
             if (!(entity instanceof Player) && TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
@@ -197,7 +188,7 @@ public abstract class MixinDataCommands {
                 int excludedMask = SelectiveNbtKeys.computeExcludedEntityMaskSingle(entity, topKey);
                 if (excludedMask != 0) {
                     CompoundTag partial = EntityNbtFilterBridge.saveEntityExcluding(entity, excludedMask);
-                    pending.set(entity, partial, excludedMask, false);
+                    pendingRef.set(new PendingSelectiveWrite(entity, partial, excludedMask, false));
                     return partial;
                 }
             }
@@ -215,17 +206,18 @@ public abstract class MixinDataCommands {
     private static void dpturbo$selectiveLoadRemoveData(
             DataAccessor instance,
             CompoundTag data,
-            Operation<Void> original
+            Operation<Void> original,
+            @Share("pendingWrite") LocalRef<PendingSelectiveWrite> pendingRef
     ) {
-        if (instance instanceof AccessorEntityDataAccessor entityAcc) {
+        PendingSelectiveWrite pending = pendingRef.get();
+        pendingRef.set(null);
+        if (pending != null && instance instanceof AccessorEntityDataAccessor entityAcc) {
             Entity entity = entityAcc.dpturbo$getEntity();
-            int excludedMask = DPTURBO$PENDING_WRITE.get().consumeIfMatch(entity, data);
+            int excludedMask = pending.matchMask(entity, data);
             if (excludedMask != 0 && !(entity instanceof Player)) {
                 EntityNbtFilterBridge.loadEntityExcluding(entity, data, excludedMask);
                 return;
             }
-        } else {
-            DPTURBO$PENDING_WRITE.get().clear();
         }
         original.call(instance, data);
     }
@@ -240,10 +232,10 @@ public abstract class MixinDataCommands {
     private static CompoundTag dpturbo$selectiveSaveMergeData(
             DataAccessor instance,
             Operation<CompoundTag> original,
-            @Local(argsOnly = true) CompoundTag patch
+            @Local(argsOnly = true) CompoundTag patch,
+            @Share("pendingWrite") LocalRef<PendingSelectiveWrite> pendingRef
     ) {
-        PendingSelectiveWrite pending = DPTURBO$PENDING_WRITE.get();
-        pending.clear();
+        pendingRef.set(null);
         if (instance instanceof AccessorEntityDataAccessor entityAcc && patch != null && !patch.isEmpty()) {
             Entity entity = entityAcc.dpturbo$getEntity();
             if (!(entity instanceof Player) && TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
@@ -255,7 +247,7 @@ public abstract class MixinDataCommands {
                 int excludedMask = SelectiveNbtKeys.computeExcludedEntityMask(entity, keys);
                 if (excludedMask != 0) {
                     CompoundTag partial = EntityNbtFilterBridge.saveEntityExcluding(entity, excludedMask);
-                    pending.set(entity, partial, excludedMask, true);
+                    pendingRef.set(new PendingSelectiveWrite(entity, partial, excludedMask, true));
                     return partial;
                 }
             }
@@ -273,17 +265,18 @@ public abstract class MixinDataCommands {
     private static void dpturbo$selectiveLoadMergeData(
             DataAccessor instance,
             CompoundTag data,
-            Operation<Void> original
+            Operation<Void> original,
+            @Share("pendingWrite") LocalRef<PendingSelectiveWrite> pendingRef
     ) {
-        if (instance instanceof AccessorEntityDataAccessor entityAcc) {
+        PendingSelectiveWrite pending = pendingRef.get();
+        pendingRef.set(null);
+        if (pending != null && instance instanceof AccessorEntityDataAccessor entityAcc) {
             Entity entity = entityAcc.dpturbo$getEntity();
-            int excludedMask = DPTURBO$PENDING_WRITE.get().consumeIfMatch(entity, data);
+            int excludedMask = pending.matchMask(entity, data);
             if (excludedMask != 0 && !(entity instanceof Player)) {
                 EntityNbtFilterBridge.loadEntityExcluding(entity, data, excludedMask);
                 return;
             }
-        } else {
-            DPTURBO$PENDING_WRITE.get().clear();
         }
         original.call(instance, data);
     }

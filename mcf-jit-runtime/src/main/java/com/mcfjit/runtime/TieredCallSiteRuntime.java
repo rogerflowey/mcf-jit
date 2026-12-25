@@ -605,6 +605,34 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         }
     }
 
+    /**
+     * Permanently detaches the macro call interceptor for {@code fnId} in the current generation
+     * (e.g. when a megamorphic Tier-4 controller retires with zero compiled shapes), restoring
+     * direct Tier-1 execution without {@code MH_MACRO_INTERCEPTED} overhead.
+     */
+    public void detachMacroInterceptor(ResourceId fnId) {
+        if (fnId == null) return;
+        synchronized (installLock) {
+            if (closed) return;
+            FunctionSlot slot = macroSlots.get(fnId);
+            if (slot == null) {
+                return;
+            }
+            CompilationGeneration<L, E> gen = this.activeGeneration;
+            long genId = gen.generationId();
+            MacroInterceptorSlotState cur = slot.macroInterceptorState;
+            if (cur != null && cur.generationId() == genId
+                    && cur.handle() == NO_INTERCEPTOR_HANDLE
+                    && slot.directMacroOverrideGenId < 0L) {
+                return;
+            }
+            slot.macroInterceptorState = new MacroInterceptorSlotState(genId, NO_INTERCEPTOR_HANDLE);
+            slot.directMacroOverrideGenId = -1L;
+            restoreMacroSlotCallSiteLocked(slot, gen);
+            MutableCallSite.syncAll(new MutableCallSite[]{slot.callSite});
+        }
+    }
+
     /** Clears cached opaque macro interceptor handles and detaches any direct macro callsite overrides. */
     public void clearMacroInterceptorHandles() {
         synchronized (installLock) {
@@ -2308,11 +2336,13 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
 
                 List<MutableCallSite> toSync = null;
                 if (artifact.isMacro()) {
-                    MethodHandle fallback = boundMacroTrampoline(slot);
-                    MethodHandle targetHandle = buildMacroCallSiteTarget(slot, gen, loaded, paramsSnapshot);
-                    slot.callSite.setTarget(enabled ? targetHandle : fallback);
-                    toSync = new ArrayList<>();
-                    toSync.add(slot.callSite);
+                    if (slot.directMacroOverrideGenId != gen.generationId()) {
+                        MethodHandle fallback = boundMacroTrampoline(slot);
+                        MethodHandle targetHandle = buildMacroCallSiteTarget(slot, gen, loaded, paramsSnapshot);
+                        slot.callSite.setTarget(enabled ? targetHandle : fallback);
+                        toSync = new ArrayList<>();
+                        toSync.add(slot.callSite);
+                    }
                 } else {
                     slot.plainCallSlot.activeEntry =
                             (enabled && !shouldDeferArmingPlainSlot(slot, gen.generationId(), newState, targetTier))

@@ -344,6 +344,27 @@ public final class Tier4FusedMacroFunction<S>
         return checkNeedsDiscovery(cacheKeyOf(permissionKeyOf(source)));
     }
 
+    /**
+     * Returns {@code true} iff this controller is permanently retired with zero compiled shapes
+     * and zero pending async compiles (e.g. megamorphic {@code $$(cmd)} or all shapes declined),
+     * allowing callers to detach the macro callsite interceptor without permanent dispatch tax.
+     */
+    public boolean isPermanentlyRetired() {
+        if (!canFuse) {
+            return true;
+        }
+        if (pendingAsyncCompiles.get() != 0 || scopes.isEmpty()) {
+            return false;
+        }
+        int maxShapes = engine.config().maxShapesPerLine();
+        for (FnScopeState<S> s : scopes.values()) {
+            if (s.shapes.length > 0 || s.needsDiscovery(maxShapes)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** Releases retained per-line Packrat {@code MemoTable} state for {@code source}'s scope (idempotent). */
     public void releaseFallbackState(S source) {
         Object cacheKey = cacheKeyOf(permissionKeyOf(source));

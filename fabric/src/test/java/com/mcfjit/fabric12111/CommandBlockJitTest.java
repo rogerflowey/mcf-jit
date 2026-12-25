@@ -1096,4 +1096,34 @@ class CommandBlockJitTest {
                         + ", got " + exec.cacheSize());
         assertEquals(totalDistinct - 1, jit.score("#churn"));
     }
+
+    @Test
+    void cachedContextChainDoesNotRetainLiveSourceAndMixinUsesNoRedirect() throws Exception {
+        TestWorld jit = new TestWorld(true);
+        TestCommandBlock block = jit.newBlock("scoreboard players add #detach s 1", true);
+        jit.advanceTick();
+        assertTrue(block.tick());
+        assertEquals(1, jit.score("#detach"));
+
+        CommandBlockJitExecutor.CompiledCommandEntry entry = block.mcfjit$getCachedEntry();
+        assertNotNull(entry);
+        assertNotNull(entry.chain);
+        CommandSourceStack pinnedSource = entry.chain.getTopContext().getSource();
+        assertNotNull(pinnedSource);
+        assertNull(pinnedSource.getLevel(), "Cached ContextChain MUST NOT pin live ServerLevel");
+        assertNull(pinnedSource.getServer(), "Cached ContextChain MUST NOT pin live MinecraftServer");
+        assertNull(pinnedSource.getEntity(), "Cached ContextChain MUST NOT pin live Entity");
+
+        // Verify MixinBaseCommandBlock obeys the 0 @Redirect / 0 @Overwrite invariant
+        Class<?> mixinCls = Class.forName("com.mcfjit.fabric12111.mixin.MixinBaseCommandBlock");
+        for (java.lang.reflect.Method m : mixinCls.getDeclaredMethods()) {
+            for (var ann : m.getDeclaredAnnotations()) {
+                String annName = ann.annotationType().getName();
+                assertNotEquals("org.spongepowered.asm.mixin.injection.Redirect", annName,
+                        "MixinBaseCommandBlock#" + m.getName() + " must not use @Redirect");
+                assertNotEquals("org.spongepowered.asm.mixin.Overwrite", annName,
+                        "MixinBaseCommandBlock#" + m.getName() + " must not use @Overwrite");
+            }
+        }
+    }
 }

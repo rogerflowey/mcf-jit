@@ -80,19 +80,29 @@ final class McPackratArgumentBindings {
     }
 
     static ArgumentGrammarRegistry createRegistry() {
-        return createRegistry(McSnbtHostOps.INSTANCE);
+        return createRegistry(McSnbtHostOps.INSTANCE, ServerRuntimeCaches.HEADLESS_FALLBACK);
+    }
+
+    static ArgumentGrammarRegistry createRegistry(ServerRuntimeCaches caches) {
+        return createRegistry(McSnbtHostOps.INSTANCE, caches);
     }
 
     static ArgumentGrammarRegistry createRegistry(SnbtHostOps snbtHostOps) {
-        return ArgumentGrammarRegistry.createDefault().register(new McArgumentRuleFactory(snbtHostOps));
+        return createRegistry(snbtHostOps, ServerRuntimeCaches.HEADLESS_FALLBACK);
+    }
+
+    static ArgumentGrammarRegistry createRegistry(SnbtHostOps snbtHostOps, ServerRuntimeCaches caches) {
+        return ArgumentGrammarRegistry.createDefault().register(new McArgumentRuleFactory(snbtHostOps, caches));
     }
 
     private static final class McArgumentRuleFactory implements ArgumentGrammarRegistry.ArgumentRuleFactory {
 
         private final SnbtHostOps snbtHostOps;
+        private final ServerRuntimeCaches caches;
 
-        McArgumentRuleFactory(SnbtHostOps snbtHostOps) {
+        McArgumentRuleFactory(SnbtHostOps snbtHostOps, ServerRuntimeCaches caches) {
             this.snbtHostOps = snbtHostOps != null ? snbtHostOps : McSnbtHostOps.INSTANCE;
+            this.caches = caches != null ? caches : ServerRuntimeCaches.HEADLESS_FALLBACK;
         }
 
         @Override
@@ -163,7 +173,7 @@ final class McPackratArgumentBindings {
                                 NbtPathPackratGrammar.ParsedNbtPath parsed =
                                         scope.get(NbtPathPackratGrammar.NBT_PATH);
                                 if (parsed != null) {
-                                    return NbtRuntimeOps.parsedPathToMcNbtPath(parsed, raw);
+                                    return NbtRuntimeOps.parsedPathToMcNbtPath(parsed, raw, caches);
                                 }
                                 Object fallback = scope.get(MC_NBT_PATH_VANILLA);
                                 return (fallback instanceof NbtPathArgument.NbtPath) ? fallback : null;

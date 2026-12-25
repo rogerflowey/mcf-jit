@@ -87,9 +87,6 @@ public final class NbtRuntimeOps {
     private static final CompoundTag EMPTY_COMPOUND = new CompoundTag();
     private static final Tag AMBIGUOUS_MATCH = EndTag.INSTANCE;
 
-    private static final CompactBoundedCache<String, NbtPathArgument.NbtPath> PARSED_NBT_PATH_CACHE =
-            new CompactBoundedCache<>(512);
-
     private static final ThreadLocal<BlockPos.MutableBlockPos> TL_MUTABLE_POS =
             ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
 
@@ -2578,24 +2575,6 @@ public final class NbtRuntimeOps {
 
         if (be instanceof RandomizableContainer rc && be instanceof RandomizableContainerBlockEntity
                 && "Items".equals(top) && rc.getLootTable() == null) {
-            if (segs.size() == 1 && op == StorageOpKind.REMOVE) {
-                if (be instanceof ShulkerBoxBlockEntity) {
-                    if (rc.isEmpty()) {
-                        return 0;
-                    }
-                    rc.clearContent();
-                    notifyBlockEntityChanged(level, pos, be);
-                    return 1;
-                }
-                if (containerSavesEmptyItems(be)) {
-                    if (!rc.isEmpty()) {
-                        rc.clearContent();
-                        notifyBlockEntityChanged(level, pos, be);
-                    }
-                    return 1;
-                }
-                return -1;
-            }
             if (segs.size() >= 2
                     && segs.get(1) instanceof CompiledPath.PathSegment.FilteredList fl
                     && fl.filter().size() == 1 && fl.filter().get("Slot") instanceof NbtValue.NbtByte sb) {
@@ -4909,12 +4888,19 @@ public final class NbtRuntimeOps {
     static NbtPathArgument.NbtPath parsedPathToMcNbtPath(
             NbtPathPackratGrammar.ParsedNbtPath parsed, String rawOriginal
     ) {
+        return parsedPathToMcNbtPath(parsed, rawOriginal, ServerRuntimeCaches.HEADLESS_FALLBACK);
+    }
+
+    static NbtPathArgument.NbtPath parsedPathToMcNbtPath(
+            NbtPathPackratGrammar.ParsedNbtPath parsed, String rawOriginal, ServerRuntimeCaches caches
+    ) {
         if (parsed == null || parsed.segments().isEmpty()) {
             return null;
         }
         String orig = rawOriginal != null ? rawOriginal : parsed.format();
+        ServerRuntimeCaches targetCaches = caches != null ? caches : ServerRuntimeCaches.HEADLESS_FALLBACK;
         if (orig.length() <= 256) {
-            NbtPathArgument.NbtPath cached = PARSED_NBT_PATH_CACHE.get(orig);
+            NbtPathArgument.NbtPath cached = targetCaches.nbtPaths.get(orig);
             if (cached != null) {
                 return cached;
             }
@@ -4926,7 +4912,7 @@ public final class NbtRuntimeOps {
                 return null;
             }
             if (result != null && orig.length() <= 256) {
-                PARSED_NBT_PATH_CACHE.put(orig, result);
+                targetCaches.nbtPaths.put(orig, result);
             }
             return result;
         } catch (Exception ignored) {

@@ -1076,4 +1076,36 @@ class CommandBlockJitTest {
         assertTrue(exec.cacheSize() <= CommandBlockJitExecutor.MAX_CACHE_ENTRIES);
         assertEquals(totalDistinct - 1, jit.score("#churn"));
     }
+
+    @Test
+    void cachedContextChainDoesNotRetainLiveSourceAndMixinUsesNoRedirect() throws Exception {
+        TestWorld jit = new TestWorld(true);
+        TestCommandBlock block = jit.newBlock("scoreboard players add #detach s 1", true);
+        jit.advanceTick();
+        assertTrue(block.tick());
+        assertEquals(1, jit.score("#detach"));
+
+        CommandBlockJitExecutor.CompiledCommandEntry entry = block.mcfjit$getCachedEntry();
+        assertNotNull(entry);
+        assertNotNull(entry.chain);
+        Object pinnedSource = ((com.mojang.brigadier.context.CommandContext<?>) entry.chain.getTopContext()).getSource();
+        if (pinnedSource instanceof CommandSourceStack css) {
+            assertNull(css.getLevel(), "Cached ContextChain MUST NOT pin live ServerLevel");
+            assertNull(css.getServer(), "Cached ContextChain MUST NOT pin live MinecraftServer");
+            assertNull(css.getEntity(), "Cached ContextChain MUST NOT pin live Entity");
+        } else if (pinnedSource != null) {
+            assertFalse(pinnedSource instanceof BaseCommandBlock, "Cached ContextChain MUST NOT pin BaseCommandBlock");
+        }
+
+        Class<?> mixinCls = Class.forName("com.mcfjit.fabric12111.mixin.MixinBaseCommandBlock");
+        for (java.lang.reflect.Method m : mixinCls.getDeclaredMethods()) {
+            for (var ann : m.getDeclaredAnnotations()) {
+                String annName = ann.annotationType().getName();
+                assertNotEquals("org.spongepowered.asm.mixin.injection.Redirect", annName,
+                        "MixinBaseCommandBlock#" + m.getName() + " must not use @Redirect");
+                assertNotEquals("org.spongepowered.asm.mixin.Overwrite", annName,
+                        "MixinBaseCommandBlock#" + m.getName() + " must not use @Overwrite");
+            }
+        }
+    }
 }

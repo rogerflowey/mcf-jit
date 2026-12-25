@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -34,6 +35,7 @@ public final class BoundedReadCache<K, V> {
 
     private final int maxCapacity;
     private final int genCapacity;
+    private final Consumer<V> onEvict;
     private final Object rotationLock = new Object();
     private volatile Snapshot<K, V> state;
     private volatile long prevRemoveSeq;
@@ -41,11 +43,16 @@ public final class BoundedReadCache<K, V> {
     private volatile long rotations;
 
     public BoundedReadCache(int maxCapacity) {
+        this(maxCapacity, null);
+    }
+
+    public BoundedReadCache(int maxCapacity, Consumer<V> onEvict) {
         if (maxCapacity <= 0) {
             throw new IllegalArgumentException("maxCapacity must be > 0, got " + maxCapacity);
         }
         this.maxCapacity = maxCapacity;
         this.genCapacity = Math.max(1, maxCapacity >>> 1);
+        this.onEvict = onEvict;
         this.state = new Snapshot<>(new ConcurrentHashMap<>(Math.min(this.genCapacity, 64)), null, 0L);
     }
 
@@ -102,6 +109,10 @@ public final class BoundedReadCache<K, V> {
     public V put(K key, V value) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(value, "value");
+        ConcurrentHashMap<K, V> droppedPrev = null;
+        ConcurrentHashMap<K, V> keptAfterDrop = null;
+        V replacedVal = null;
+        V result;
         synchronized (rotationLock) {
             Snapshot<K, V> snap = this.state;
             ConcurrentHashMap<K, V> cur = snap.current;
@@ -112,20 +123,44 @@ public final class BoundedReadCache<K, V> {
                 ConcurrentHashMap<K, V> newPrev = (maxCapacity == 1) ? null : cur;
                 this.state = new Snapshot<>(next, newPrev, snap.epoch + 1L);
                 rotations++;
+                if (maxCapacity == 1) {
+                    droppedPrev = cur;
+                    keptAfterDrop = next;
+                } else {
+                    droppedPrev = prev;
+                    keptAfterDrop = cur;
+                }
                 if (prev != null) {
                     this.prevRemoveSeq = this.prevRemoveSeq + 1L;
-                    return prev.remove(key);
+                    result = prev.remove(key);
+                    if (result != null && result != value) {
+                        replacedVal = result;
+                    }
+                } else {
+                    result = null;
                 }
-                return null;
+            } else {
+                V old = cur.put(key, value);
+                V prevOld = null;
+                if (prev != null && prev.containsKey(key)) {
+                    this.prevRemoveSeq = this.prevRemoveSeq + 1L;
+                    prevOld = prev.remove(key);
+                }
+                result = old != null ? old : prevOld;
+                if (result != null && result != value) {
+                    replacedVal = result;
+                }
             }
-            V old = cur.put(key, value);
-            V prevOld = null;
-            if (prev != null && prev.containsKey(key)) {
-                this.prevRemoveSeq = this.prevRemoveSeq + 1L;
-                prevOld = prev.remove(key);
-            }
-            return old != null ? old : prevOld;
         }
+        if (onEvict != null) {
+            if (replacedVal != null) {
+                onEvict.accept(replacedVal);
+            }
+            if (droppedPrev != null) {
+                notifyDroppedMap(droppedPrev, keptAfterDrop, key);
+            }
+        }
+        return result;
     }
 
     /**
@@ -145,6 +180,9 @@ public final class BoundedReadCache<K, V> {
         if (computed == null) {
             return null;
         }
+        ConcurrentHashMap<K, V> droppedPrev = null;
+        ConcurrentHashMap<K, V> keptAfterDrop = null;
+        V result;
         synchronized (rotationLock) {
             if (this.clearSeq != startClearSeq) {
                 return computed;
@@ -173,31 +211,81 @@ public final class BoundedReadCache<K, V> {
                 ConcurrentHashMap<K, V> newPrev = (maxCapacity == 1) ? null : cur;
                 this.state = new Snapshot<>(next, newPrev, snap.epoch + 1L);
                 rotations++;
-                return computed;
+                if (maxCapacity == 1) {
+                    droppedPrev = cur;
+                    keptAfterDrop = next;
+                } else {
+                    droppedPrev = prev;
+                    keptAfterDrop = cur;
+                }
+                result = computed;
+            } else {
+                V raced = cur.putIfAbsent(key, computed);
+                result = raced != null ? raced : computed;
             }
-            V raced = cur.putIfAbsent(key, computed);
-            return raced != null ? raced : computed;
         }
+        if (onEvict != null && droppedPrev != null) {
+            notifyDroppedMap(droppedPrev, keptAfterDrop, key);
+        }
+        return result;
     }
 
     public V remove(K key) {
         Objects.requireNonNull(key, "key");
+        V removed;
         synchronized (rotationLock) {
             Snapshot<K, V> snap = this.state;
             V prevRemoved = snap.previous != null ? snap.previous.remove(key) : null;
             V curRemoved = snap.current.remove(key);
-            return curRemoved != null ? curRemoved : prevRemoved;
+            removed = curRemoved != null ? curRemoved : prevRemoved;
         }
+        if (onEvict != null && removed != null) {
+            onEvict.accept(removed);
+        }
+        return removed;
     }
 
     public void clear() {
+        Snapshot<K, V> oldSnap;
         synchronized (rotationLock) {
             clearSeq++;
-            Snapshot<K, V> snap = this.state;
+            oldSnap = this.state;
             this.state = new Snapshot<>(
                     new ConcurrentHashMap<>(Math.min(genCapacity, 64)),
                     null,
-                    snap.epoch + 1L);
+                    oldSnap.epoch + 1L);
+        }
+        if (onEvict != null) {
+            for (V v : oldSnap.current.values()) {
+                if (v != null) {
+                    onEvict.accept(v);
+                }
+            }
+            if (oldSnap.previous != null && !oldSnap.previous.isEmpty()) {
+                for (Map.Entry<K, V> entry : oldSnap.previous.entrySet()) {
+                    if (!oldSnap.current.containsKey(entry.getKey())) {
+                        V v = entry.getValue();
+                        if (v != null) {
+                            onEvict.accept(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private void notifyDroppedMap(ConcurrentHashMap<K, V> dropped, ConcurrentHashMap<K, V> kept, K newlyPutKey) {
+        if (dropped.isEmpty()) {
+            return;
+        }
+        for (Map.Entry<K, V> entry : dropped.entrySet()) {
+            K k = entry.getKey();
+            if (!k.equals(newlyPutKey) && (kept == null || !kept.containsKey(k))) {
+                V v = entry.getValue();
+                if (v != null) {
+                    onEvict.accept(v);
+                }
+            }
         }
     }
 

@@ -268,4 +268,35 @@ final class BoundedReadCacheTest {
         assertEquals(1, calls.get());
         assertEquals(2, tiny.get("b"));
     }
+
+    @Test
+    void evictionCallbackRunsOnRotationOverwriteRemoveAndClear() {
+        List<String> evicted = new ArrayList<>();
+        BoundedReadCache<String, String> cache = new BoundedReadCache<>(4, evicted::add); // genCapacity = 2
+
+        cache.put("a", "vA1");
+        cache.put("a", "vA2"); // overwrite same key -> evicts vA1
+        assertEquals(List.of("vA1"), evicted);
+        evicted.clear();
+
+        cache.put("b", "vB"); // gen0 full: {a: vA2, b: vB}
+        cache.put("c", "vC"); // rotates gen0 -> prev; cur = {c: vC}
+        assertTrue(evicted.isEmpty(), "First rotation keeps previous generation alive");
+
+        cache.put("d", "vD"); // cur = {c, d}, prev = {a, b}
+        cache.put("e", "vE"); // rotates again -> drops prev {a, b}!
+        assertEquals(2, evicted.size());
+        assertTrue(evicted.contains("vA2"));
+        assertTrue(evicted.contains("vB"));
+        evicted.clear();
+
+        cache.remove("c");
+        assertEquals(List.of("vC"), evicted);
+        evicted.clear();
+
+        cache.clear(); // clears remaining {d, e}
+        assertEquals(2, evicted.size());
+        assertTrue(evicted.contains("vD"));
+        assertTrue(evicted.contains("vE"));
+    }
 }

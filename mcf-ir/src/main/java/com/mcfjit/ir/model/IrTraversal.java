@@ -143,6 +143,8 @@ public final class IrTraversal {
                         forEachStateLocInNbt(nbt, visitor);
                     } else if (a instanceof Expr.Const con && con.value() instanceof Expr embedded) {
                         forEachStateLocInExpr(embedded, visitor);
+                    } else if (a instanceof Expr.Const con && con.value() instanceof Callee callee) {
+                        forEachStateLocInCallee(callee, visitor);
                     }
                 }
             }
@@ -264,6 +266,7 @@ public final class IrTraversal {
                     if (c.value() instanceof EntityRef ref) visitor.accept(ref);
                     else if (c.value() instanceof NbtValueExpr nbt) forEachEntityRef(nbt, visitor);
                     else if (c.value() instanceof Expr embedded) forEachEntityRef(embedded, visitor);
+                    else if (c.value() instanceof Callee callee) forEachEntityRef(callee, visitor);
                 }
                 case Expr.Load ld -> forEachEntityRef(ld.loc(), visitor);
                 case Expr.HasState hs -> forEachEntityRef(hs.loc(), visitor);
@@ -377,6 +380,7 @@ public final class IrTraversal {
                     if (c.value() instanceof EntityRef ref) collectEntityRefLocal(ref, out);
                     else if (c.value() instanceof NbtValueExpr nbt) collectUsedLocals(nbt, out);
                     else if (c.value() instanceof Expr embedded) collectUsedLocals(embedded, out);
+                    else if (c.value() instanceof Callee callee) collectUsedLocals(callee, out);
                 }
                 case Expr.NbtTemplate nt -> collectUsedLocals(nt.template(), out);
                 case Expr.MacroArg ignored -> {}
@@ -589,6 +593,10 @@ public final class IrTraversal {
                 if (c.value() instanceof EntityRef ref) yield Expr.Const.ofObj(renameEntityRef(ref, fromId, toId));
                 if (c.value() instanceof NbtValueExpr nbt) yield Expr.Const.ofObj(renameNbtExpr(nbt, fromId, toId));
                 if (c.value() instanceof Expr embedded) yield Expr.Const.ofObj(renameExpr(embedded, fromId, toId));
+                if (c.value() instanceof Callee callee) {
+                    Callee nc = renameCallee(callee, fromId, toId);
+                    yield nc == callee ? c : Expr.Const.ofObj(nc);
+                }
                 yield c;
             }
             case Expr.NbtTemplate nt -> new Expr.NbtTemplate(renameNbtExpr(nt.template(), fromId, toId));
@@ -798,6 +806,10 @@ public final class IrTraversal {
                 }
                 if (c.value() instanceof Expr embedded) {
                     yield Expr.Const.ofObj(replaceEntityLocalWithSelfExpr(embedded, elemLocal));
+                }
+                if (c.value() instanceof Callee callee) {
+                    Callee nc = replaceEntityLocalWithSelfCallee(callee, elemLocal);
+                    yield nc == callee ? c : Expr.Const.ofObj(nc);
                 }
                 yield c;
             }

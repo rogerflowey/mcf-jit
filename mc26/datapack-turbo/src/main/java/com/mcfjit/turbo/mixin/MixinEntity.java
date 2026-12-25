@@ -39,6 +39,9 @@ public abstract class MixinEntity {
             at = @At("TAIL")
     )
     private void dpturbo$wrapTagsSet(EntityType<?> entityType, Level level, CallbackInfo ci) {
+        if (level != null && level.isClientSide()) {
+            return;
+        }
         if (!(this.tags instanceof ObservingTagSet)) {
             this.tags = new ObservingTagSet((Entity) (Object) this, this.tags);
         }

@@ -171,6 +171,21 @@ public final class IncrementalParseState<S extends TrackedInput> implements Pars
         input.attachTracker(this);
     }
 
+    /**
+     * Releases strong references to the bound input, memo table, scope bindings, and trace
+     * recorder so a {@link ThreadLocal}-cached {@link IncrementalParseState} never retains a
+     * {@code CommandSourceStack} / {@code MinecraftServer} between calls.
+     */
+    public void detach() {
+        this.input = null;
+        this.memoTable = null;
+        this.traceRecorder = null;
+        this.scope.reset();
+        this.frameDepth = 0;
+        this.controlDepth = 0;
+        this.expandCompositeMemoHitsForTrace = false;
+    }
+
     @Override
     public Scope scope() {
         return scope;

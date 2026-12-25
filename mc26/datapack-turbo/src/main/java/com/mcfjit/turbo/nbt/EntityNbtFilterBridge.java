@@ -1379,7 +1379,9 @@ public final class EntityNbtFilterBridge {
                 && !"Items".equals(modifiedTopKey)
                 && !"LootTable".equals(modifiedTopKey)
                 && !"LootTableSeed".equals(modifiedTopKey)
+                && !"components".equals(modifiedTopKey)
                 && ((Object) be) instanceof InvokerBaseContainerBlockEntity
+                && be.getClass().getName().startsWith("net.minecraft.")
                 && (!(be instanceof RandomizableContainer rc) || rc.getLootTable() == null)
                 && filterEnabled;
         if (precheckNoOp && modifiedTopKey != null && filterEnabled) {

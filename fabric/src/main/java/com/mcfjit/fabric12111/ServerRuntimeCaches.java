@@ -148,8 +148,10 @@ final class ServerRuntimeCaches {
     // Command Dispatch & Macro caches
     final CompactBoundedCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> opaqueCommands = new CompactBoundedCache<>(1024);
     final CompactBoundedCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> macroCommands = new CompactBoundedCache<>(1024);
-    final BoundedReadCache<Object, Tier4FusedMacroLine<CommandSourceStack>> packratTier4Lines = new BoundedReadCache<>(512);
-    final BoundedReadCache<ResourceId, Optional<Tier4FusedMacroFunction<CommandSourceStack>>> packratTier4Functions = new BoundedReadCache<>(256);
+    final BoundedReadCache<Object, Tier4FusedMacroLine<CommandSourceStack>> packratTier4Lines =
+            new BoundedReadCache<>(512, line -> { if (line != null) line.clear(); });
+    final BoundedReadCache<ResourceId, Optional<Tier4FusedMacroFunction<CommandSourceStack>>> packratTier4Functions =
+            new BoundedReadCache<>(256, opt -> { if (opt != null && opt.isPresent()) opt.get().clear(); });
     final CompactBoundedCache<VanillaCommandPayload, CommandDispatchRuntimeOps.LinkedVanillaAction> actionMetaCache = new CompactBoundedCache<>(512);
     final CompactBoundedCache<CommandCacheSlot, CommandDispatchRuntimeOps.CachedCommandEntry> cmdSlotCache = new CompactBoundedCache<>(512);
 
@@ -191,15 +193,14 @@ final class ServerRuntimeCaches {
             boolean replacing = this.packratEngine != null;
             eng = BrigadierIncrementalMacroEngine.create(
                     dispatcher,
-                    McPackratArgumentBindings.createRegistry(),
+                    McPackratArgumentBindings.createRegistry(this),
                     unpacker,
                     PackratEngineConfig.PRODUCTION
             );
             this.packratEngine = eng;
             this.packratEngineDispatcher = dispatcher;
             if (replacing) {
-                this.packratTier4Lines.clear();
-                this.packratTier4Functions.clear();
+                clearTier4Caches();
             }
             return eng;
         }
@@ -361,7 +362,7 @@ final class ServerRuntimeCaches {
         tlScoreCache.remove();
     }
 
-    /** Clears Packrat Tier-4 line and function caches explicitly (decoupled from {@link #clearScoreCache()}). */
+    /** Clears Packrat Tier-4 line and function caches explicitly (releasing global compiled-spine slots). */
     void clearTier4Caches() {
         packratTier4Lines.clear();
         packratTier4Functions.clear();

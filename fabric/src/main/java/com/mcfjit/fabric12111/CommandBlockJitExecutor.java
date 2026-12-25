@@ -55,6 +55,9 @@ import net.minecraft.server.ServerFunctionLibrary;
 import net.minecraft.server.ServerFunctionManager;
 import net.minecraft.server.commands.FunctionCommand;
 import net.minecraft.server.level.ServerLevel;
+//? if >=1.21.11 {
+import net.minecraft.server.permissions.PermissionSet;
+//? }
 //? if >=1.21.2 {
 import net.minecraft.util.profiling.Profiler;
 //? } else {
@@ -218,42 +221,37 @@ public final class CommandBlockJitExecutor {
     // ---- Primary Entrypoint (Invoked by MixinBaseCommandBlock & Tests) ----
 
     /**
-     * Entrypoint invoked from {@code MixinBaseCommandBlock}'s {@code @Redirect} on
+     * Entrypoint invoked from {@code MixinBaseCommandBlock}'s {@code @WrapOperation} on
      * {@code Commands.performPrefixedCommand(CommandSourceStack, String)}.
+     *
+     * @return {@code true} if handled by MCF-JIT; {@code false} to delegate to Vanilla's original call
      */
-    public static void executeCommandBlock(
+    public static boolean tryExecuteCommandBlock(
             @Nullable CommandBlockJitCacheAccess cacheAccess,
             Commands commands,
             CommandSourceStack source,
             String rawCommand
     ) {
         if (commands == null || source == null || rawCommand == null) {
-            if (commands != null) {
-                commands.performPrefixedCommand(source, rawCommand);
-            }
-            return;
+            return false;
         }
         MinecraftServer server = source.getServer();
         if (server == null) {
-            commands.performPrefixedCommand(source, rawCommand);
-            return;
+            return false;
         }
         ServerJitManager mgr = ServerJitManager.get(server);
         if (mgr == null) {
             if ("false".equalsIgnoreCase(System.getProperty("mcfjit.enabled"))) {
-                commands.performPrefixedCommand(source, rawCommand);
-                return;
+                return false;
             }
             mgr = ServerJitManager.getOrCreate(server);
         }
         if (!mgr.isEnabled()) {
-            commands.performPrefixedCommand(source, rawCommand);
-            return;
+            return false;
         }
         CommandBlockJitExecutor exec = mgr.commandBlockExecutor();
         if (!exec.isEnabled()) {
-            commands.performPrefixedCommand(source, rawCommand);
-            return;
+            return false;
         }
 
         long curEpoch = exec.epoch();
@@ -271,6 +269,9 @@ public final class CommandBlockJitExecutor {
         }
         if (entry == null) {
             entry = exec.resolveOrCompile(commands, source, rawCommand, permKey, curEpoch);
+            if (entry == null) {
+                return false;
+            }
             if (cacheAccess != null) {
                 // Store BEFORE execution so self-modifying commands calling setCommand()/load()
                 // during execution cleanly invalidate this entry rather than being overwritten!
@@ -278,6 +279,19 @@ public final class CommandBlockJitExecutor {
             }
         }
         exec.execute(entry, source);
+        return true;
+    }
+
+    /** Convenience entrypoint for callers/tests invoking without a MixinExtras {@code Operation}. */
+    public static void executeCommandBlock(
+            @Nullable CommandBlockJitCacheAccess cacheAccess,
+            Commands commands,
+            CommandSourceStack source,
+            String rawCommand
+    ) {
+        if (!tryExecuteCommandBlock(cacheAccess, commands, source, rawCommand) && commands != null) {
+            commands.performPrefixedCommand(source, rawCommand);
+        }
     }
 
     // ---- Deduplicated Resolution & Parsing ----
@@ -301,8 +315,11 @@ public final class CommandBlockJitExecutor {
         parseCount.increment();
         ContextChain<CommandSourceStack> chain = null;
         CommandSyntaxException syntaxError = null;
+        // Parse with a detached stateless CommandSourceStack matching permissions so cached
+        // ContextChains never pin BaseCommandBlock / CommandBlockEntity / MinecartCommandBlock / ServerLevel.
+        CommandSourceStack parseSource = detachParseSource(source);
         try {
-            ParseResults<CommandSourceStack> parsed = commands.getDispatcher().parse(normalized, source);
+            ParseResults<CommandSourceStack> parsed = commands.getDispatcher().parse(normalized, parseSource);
             Commands.validateParseResults(parsed);
             chain = ContextChain.tryFlatten(parsed.getContext().build(normalized))
                     .orElseThrow(() -> CommandSyntaxException.BUILT_IN_EXCEPTIONS
@@ -310,6 +327,10 @@ public final class CommandBlockJitExecutor {
                             .createWithContext(parsed.getReader()));
         } catch (CommandSyntaxException e) {
             syntaxError = e;
+        } catch (RuntimeException e) {
+            // A modded command's requires() predicate may inspect live level/server state during parse;
+            // fall back uncached to Vanilla performPrefixedCommand.
+            return null;
         }
 
         net.minecraft.resources.Identifier directFnId = (chain != null)
@@ -793,6 +814,8 @@ public final class CommandBlockJitExecutor {
             if (linked != entry) return linked;
             linked = SelectorRuntimeOps.linkConstPoolEntry(caches, entry);
             if (linked != entry) return linked;
+            linked = EntityRuntimeOps.linkConstPoolEntry(caches, entry);
+            if (linked != entry) return linked;
             linked = BlockRuntimeOps.linkConstPoolEntry(caches, entry);
             if (linked != entry) return linked;
             linked = PredicateRuntimeBridge.linkConstPoolEntry(caches, entry);
@@ -883,7 +906,7 @@ public final class CommandBlockJitExecutor {
         }
         Command<CommandSourceStack> cmd = top.getCommand();
         if (!(cmd instanceof CustomCommandExecutor<?>)
-                || !cmd.getClass().getName().startsWith("net.minecraft.server.commands.FunctionCommand$")) {
+                || !cmd.getClass().getName().startsWith(FunctionCommand.class.getName() + "$")) {
             return null;
         }
         List<ParsedCommandNode<CommandSourceStack>> nodes = top.getNodes();
@@ -929,6 +952,22 @@ public final class CommandBlockJitExecutor {
 
     static boolean samePermKey(@Nullable Object a, @Nullable Object b) {
         return a == b || Objects.equals(a, b);
+    }
+
+    private static CommandSourceStack detachParseSource(CommandSourceStack source) {
+        //? if >=1.21.11 {
+        PermissionSet perms = source.permissions() != null
+                ? source.permissions() : PermissionSet.NO_PERMISSIONS;
+        return Commands.createCompilationContext(perms);
+        //? } else {
+        //int permLevel = source.hasPermission(4) ? 4
+        //        : (source.hasPermission(3) ? 3
+        //        : (source.hasPermission(2) ? 2
+        //        : (source.hasPermission(1) ? 1 : 0)));
+        //return new CommandSourceStack(
+        //        CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, null, permLevel,
+        //        "", CommonComponents.EMPTY, null, null);
+        //? }
     }
 
     private static int findMaxLocalId(Region region) {
