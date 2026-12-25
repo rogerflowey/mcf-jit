@@ -545,6 +545,7 @@ public final class ServerJitManager implements AutoCloseable {
     private final MinecraftServer server;
     private final ServerRuntimeCaches caches = new ServerRuntimeCaches();
     private final McfJitPredicateFastPathProvider predicateFastPath = new McfJitPredicateFastPathProvider(this);
+    private final CommandBlockJitExecutor commandBlockExecutor = new CommandBlockJitExecutor(this);
     private final TieredCallSiteRuntime<ServerLevel, Entity> runtime;
 
     private volatile ServerGeneration activeGeneration =
@@ -736,6 +737,7 @@ public final class ServerJitManager implements AutoCloseable {
     public TieredCallSiteRuntime<ServerLevel, Entity> runtime() { return runtime; }
     ServerRuntimeCaches caches() { return caches; }
     public McfJitPredicateFastPathProvider predicateFastPath() { return predicateFastPath; }
+    public CommandBlockJitExecutor commandBlockExecutor() { return commandBlockExecutor; }
     public ServerFunctionLibrary library() { return activeGeneration.library; }
     @Nullable CommandDispatcher<CommandSourceStack> dispatcher() {
         CommandDispatcher<CommandSourceStack> d = activeGeneration.dispatcher;
@@ -747,6 +749,7 @@ public final class ServerJitManager implements AutoCloseable {
     public void setEnabled(boolean enabled) {
         runtime.setEnabled(enabled);
         predicateFastPath.setEnabled(enabled);
+        commandBlockExecutor.setEnabled(enabled);
     }
     public boolean isClosed() { return runtime.isClosed(); }
     public int asyncCompileOpThreshold() { return runtime.asyncCompileOpThreshold(); }
@@ -1367,6 +1370,10 @@ public final class ServerJitManager implements AutoCloseable {
         }
     }
 
+    IrPack buildClosurePackForExternalIr(IrFunction rootFn, Map<String, ObjectiveKind> objKinds) {
+        return buildLazyClosurePack(this.activeGeneration, rootFn.id(), rootFn, objKinds);
+    }
+
     private IrPack buildTier4ClosurePack(ServerGeneration gen, IrFunction irFn, Map<String, ObjectiveKind> objKinds) {
         IrPack rawPack = buildLazyClosurePack(gen, irFn.id(), irFn, objKinds);
         IrFunction relinked = relinkTier4ParamMacros(irFn, rawPack);
@@ -1455,6 +1462,7 @@ public final class ServerJitManager implements AutoCloseable {
         macroCmdWarmup.clear();
         caches.clearOnReload();
         predicateFastPath.clearCaches();
+        commandBlockExecutor.onReload();
         PredicateRuntimeBridge.clearThreadLocals();
     }
 
@@ -1480,6 +1488,7 @@ public final class ServerJitManager implements AutoCloseable {
     public void onScoreboardObjectiveAssumptionChanged(@Nullable String objectiveName) {
         invalidateObjectiveSnapshotCache();
         caches.clearScoreCache();
+        commandBlockExecutor.onScoreboardAssumptionChanged(objectiveName);
         boolean global = (objectiveName == null || objectiveName.isEmpty());
         int invCount = runtime.invalidateObjectiveAssumption(
                 objectiveName, global ? "scoreboard_objective_changed" : ("scoreboard_objective:" + objectiveName));
@@ -1563,6 +1572,7 @@ public final class ServerJitManager implements AutoCloseable {
         compiledSlotKeys.clear();
         caches.clearAll();
         predicateFastPath.clearCaches();
+        commandBlockExecutor.close();
         ArrayDeque<ActiveFrame> stack = activeStack.get();
         if (stack != null) {
             while (!stack.isEmpty()) {

@@ -553,6 +553,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     private final ServerRuntimeCaches caches = new ServerRuntimeCaches();
     private final TieredCallSiteRuntime<ServerLevel, Entity> runtime;
     private final McfJitPredicateFastPathProvider predicateFastPathProvider;
+    private final CommandBlockJitExecutor commandBlockExecutor = new CommandBlockJitExecutor(this);
     private final AtomicLong generationSeq = new AtomicLong(1);
     private volatile ServerGeneration activeGeneration;
 
@@ -779,6 +780,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     public TieredCallSiteRuntime<ServerLevel, Entity> runtime() { return runtime; }
     ServerRuntimeCaches caches() { return caches; }
     public McfJitPredicateFastPathProvider predicateFastPathProvider() { return predicateFastPathProvider; }
+    public CommandBlockJitExecutor commandBlockExecutor() { return commandBlockExecutor; }
 
     public boolean isEnabled() { return runtime.isEnabled(); }
     public boolean isClosed() { return runtime.isClosed(); }
@@ -786,6 +788,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     public void setEnabled(boolean enabled) {
         runtime.setEnabled(enabled);
         predicateFastPathProvider.setEnabled(enabled);
+        commandBlockExecutor.setEnabled(enabled);
     }
 
     public int asyncCompileOpThreshold() { return runtime.asyncCompileOpThreshold(); }
@@ -1387,6 +1390,10 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         }
     }
 
+    IrPack buildClosurePackForExternalIr(IrFunction rootFn, Map<String, ObjectiveKind> objKinds) {
+        return buildLazyClosurePack(this.activeGeneration, rootFn.id(), rootFn, objKinds);
+    }
+
     private IrPack buildTier4ClosurePack(ServerGeneration gen, IrFunction irFn, Map<String, ObjectiveKind> objKinds) {
         IrPack rawPack = buildLazyClosurePack(gen, irFn.id(), irFn, objKinds);
         IrFunction relinked = relinkTier4ParamMacros(irFn, rawPack);
@@ -1466,6 +1473,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         this.macroCmdWarmup.clear();
         this.caches.clearOnReload();
         this.predicateFastPathProvider.clearCaches();
+        this.commandBlockExecutor.onReload();
         PredicateRuntimeBridge.clearThreadLocals();
     }
 
@@ -1488,6 +1496,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         if (isClosed()) return;
         invalidateObjectiveSnapshotCache();
         this.caches.clearScoreCache();
+        this.commandBlockExecutor.onScoreboardAssumptionChanged(objectiveName);
         boolean global = (objectiveName == null || objectiveName.isEmpty());
         int invCount = this.runtime.invalidateObjectiveAssumption(objectiveName, reason);
         boolean tier4Affected = global
@@ -1573,6 +1582,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         this.compiledSlotKeys.clear();
         this.caches.clearAll();
         this.predicateFastPathProvider.clearCaches();
+        this.commandBlockExecutor.close();
         ArrayDeque<ActiveFrame> stack = this.activeStack.get();
         if (stack != null) {
             stack.clear();
