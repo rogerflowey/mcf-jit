@@ -530,7 +530,7 @@ public final class SemanticToCfgLowerer {
      * Known non-barrier {@code VANILLA_ACTION_CMD}s derived by {@code OperandEffectDeriver}
      * remain fully eligible for Layer-2 CFG inlining!
      */
-    private static boolean regionHasDirectOpaqueBarrier(Region region, IrPack pack) {
+    public static boolean regionHasDirectOpaqueBarrier(Region region, IrPack pack) {
         for (IrOp op : region.ops()) {
             if (op instanceof IrOp.Intrinsic intr) {
                 OpDesc desc = intr.desc();
@@ -799,11 +799,15 @@ public final class SemanticToCfgLowerer {
         return true;
     }
 
-    private static boolean mayTriggerOpaqueReturn(OpDesc desc) {
-        return desc == OpRegistry.OPAQUE_ACTION
-                || desc == OpRegistry.MACRO_TEMPLATE_LINE
-                || desc == OpRegistry.VANILLA_ACTION_CMD
-                || desc == OpRegistry.TEMPLATE_ACTION_CMD;
+    private static boolean mayTriggerOpaqueReturn(OpDesc desc, List<Expr> args, IrPack pack) {
+        if (desc == OpRegistry.OPAQUE_ACTION || desc == OpRegistry.MACRO_TEMPLATE_LINE) {
+            return true;
+        }
+        if (desc == OpRegistry.VANILLA_ACTION_CMD || desc == OpRegistry.TEMPLATE_ACTION_CMD) {
+            EffectSummary eff = desc.computeEffect(args, pack);
+            return eff.opaqueWorldBarrier() || eff.mayReturn();
+        }
+        return false;
     }
 
     private record ActiveStore(StoreMode mode, StateLoc sink, NumericType numType, double scale, int promotedIdx, int boundCtxSaveSlot, int sourceLine) {}
@@ -1685,7 +1689,7 @@ public final class SemanticToCfgLowerer {
                     boolean intrReturnRun = insideReturnRun
                             && (desc == OpRegistry.FN_INVOKE_RESOLVED || desc == OpRegistry.FN_INVOKE_RESOLVED_WITH_DATA);
                     InlineFrame activeInline = inlineStack.peek();
-                    boolean explicitRet = activeInline != null && mayTriggerOpaqueReturn(desc);
+                    boolean explicitRet = activeInline != null && mayTriggerOpaqueReturn(desc, intr.args(), pack);
                     emit(new LoweredInst.IntrinsicInst(desc, intr.args(), intr.dstLocal(), cap, line, intrReturnRun, explicitRet));
 
                     emitLoadMask(reloadMask, line);
@@ -2496,7 +2500,7 @@ public final class SemanticToCfgLowerer {
                         canBatch = false;
                     } else if (inst instanceof LoweredInst.IntrinsicInst ii) {
                         OpDesc desc = ii.desc();
-                        if (mayTriggerOpaqueReturn(desc)) {
+                        if (mayTriggerOpaqueReturn(desc, ii.args(), pack)) {
                             bodyMayReturn = true;
                             canBatch = false;
                         } else if (ShadowSpillPolicy.isEligibleBarrier(ii)

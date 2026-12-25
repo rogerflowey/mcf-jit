@@ -62,6 +62,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MutableCallSite;
 import java.lang.reflect.Field;
 import java.util.*;
@@ -118,6 +119,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
 
     /** Multi-owner MC 26.x {@link RuntimeAbiSpec} verified reflectively against {@link #DOMAIN_CLASSES}. */
     public static final RuntimeAbiSpec ABI;
+    private static final MethodHandle MH_DIRECT_TIER4_MONO;
+    private static final MethodHandle MH_DIRECT_TIER4_BI;
 
     static {
         FrontendOps.ensureRegistered();
@@ -140,6 +143,108 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 ServerLevel.class,
                 Entity.class
         ).withDomainOwnerClasses(DOMAIN_CLASSES);
+        try {
+            MethodHandles.Lookup lookup = MethodHandles.lookup();
+            MH_DIRECT_TIER4_MONO = lookup.findVirtual(DirectTier4Mono.class, "invoke", ABI.macroMethodType());
+            MH_DIRECT_TIER4_BI = lookup.findVirtual(DirectTier4Bi.class, "invoke", ABI.macroMethodType());
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    /**
+     * Ultra-compact monomorphic direct callsite target for a stabilized single-shape whole-function
+     * Tier-4 macro ({@code @TrustedFinal} record fields enable C2 constant-folding of {@code invoker}).
+     */
+    private record DirectTier4Mono(
+            ServerJitManager mgr,
+            ResourceId fnId,
+            Object expectedPermKey,
+            @Nullable CommandSourceStack expectedPermCss,
+            @Nullable Object expectedParseSource,
+            FusedMacroInvoker<Object> invoker,
+            MethodHandle fallback
+    ) {
+        void invoke(
+                JitExecState state, ServerLevel level, Entity executor,
+                double x, double y, double z, float yaw, float pitch, int ctxFlags, Object[] macroArgs
+        ) throws Throwable {
+            if (macroArgs != null && state != null && state.spillDepth == 0) {
+                Object permSrcObj = (state.cachedEffectivePermSource != null && state.cachedPermBaseRef == state.baseSource)
+                        ? state.cachedEffectivePermSource
+                        : mgr.resolveDirectPermSource(state);
+                if (state.cachedEffectivePermKey == expectedPermKey) {
+                    Object parseSrc = (permSrcObj != null && permSrcObj == expectedPermCss)
+                            ? expectedParseSource
+                            : (permSrcObj instanceof CommandSourceStack css ? mgr.cachedParseContext(css) : null);
+                    if (parseSrc != null) {
+                        try {
+                            if (invoker.tryExecute(
+                                    parseSrc, expectedPermKey, macroArgs, null,
+                                    state, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+                                mgr.packratTier4Hits.increment();
+                                return;
+                            }
+                        } catch (VirtualMachineError vme) {
+                            throw vme;
+                        } catch (Throwable t) {
+                            mgr.handleDirectTier4Exception(fnId, state, t);
+                            return;
+                        }
+                    }
+                }
+            }
+            fallback.invokeExact(state, level, executor, x, y, z, yaw, pitch, ctxFlags, macroArgs);
+        }
+    }
+
+    /**
+     * Ultra-compact bimorphic direct callsite target for a stabilized 2-shape whole-function Tier-4 macro.
+     */
+    private record DirectTier4Bi(
+            ServerJitManager mgr,
+            ResourceId fnId,
+            Object expectedPermKey,
+            @Nullable CommandSourceStack expectedPermCss,
+            @Nullable Object expectedParseSource,
+            FusedMacroInvoker<Object> invoker0,
+            FusedMacroInvoker<Object> invoker1,
+            MethodHandle fallback
+    ) {
+        void invoke(
+                JitExecState state, ServerLevel level, Entity executor,
+                double x, double y, double z, float yaw, float pitch, int ctxFlags, Object[] macroArgs
+        ) throws Throwable {
+            if (macroArgs != null && state != null && state.spillDepth == 0) {
+                Object permSrcObj = (state.cachedEffectivePermSource != null && state.cachedPermBaseRef == state.baseSource)
+                        ? state.cachedEffectivePermSource
+                        : mgr.resolveDirectPermSource(state);
+                if (state.cachedEffectivePermKey == expectedPermKey) {
+                    Object parseSrc = (permSrcObj != null && permSrcObj == expectedPermCss)
+                            ? expectedParseSource
+                            : (permSrcObj instanceof CommandSourceStack css ? mgr.cachedParseContext(css) : null);
+                    if (parseSrc != null) {
+                        try {
+                            if (invoker0.tryExecute(
+                                    parseSrc, expectedPermKey, macroArgs, null,
+                                    state, level, executor, x, y, z, yaw, pitch, ctxFlags)
+                                    || invoker1.tryExecute(
+                                    parseSrc, expectedPermKey, macroArgs, null,
+                                    state, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+                                mgr.packratTier4Hits.increment();
+                                return;
+                            }
+                        } catch (VirtualMachineError vme) {
+                            throw vme;
+                        } catch (Throwable t) {
+                            mgr.handleDirectTier4Exception(fnId, state, t);
+                            return;
+                        }
+                    }
+                }
+            }
+            fallback.invokeExact(state, level, executor, x, y, z, yaw, pitch, ctxFlags, macroArgs);
+        }
     }
 
     private static final Object[] EMPTY_ARGS = new Object[0];
@@ -690,6 +795,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     public int assumptionInvalidationCount() { return runtime.assumptionInvalidationCount(); }
     public long reloadGeneration() { return runtime.reloadGeneration(); }
     public int compiledCount() { return runtime.compiledCount(); }
+    public int tier2ClusterCompiledCount() { return runtime.tier2ClusterCompiledCount(); }
+    public int tier2ClusterDemoteCount() { return runtime.tier2ClusterDemoteCount(); }
     public int compileFailures() { return runtime.compileFailures(); }
     public int pendingAsyncCompiles() { return runtime.pendingAsyncCompiles(); }
     public long asyncCompilesCompleted() { return runtime.asyncCompilesCompleted(); }
@@ -1008,14 +1115,20 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             }
             try {
                 long t4Gen = this.tier4Generation.get();
+                long rtGen = runtime.reloadGeneration();
                 Map<String, ObjectiveKind> snappedObjKinds = snapshotObjectiveKinds();
                 BrigadierToIrLifter.LiftOptions liftOpts = new BrigadierToIrLifter.LiftOptions(
                         snappedObjKinds, predId -> resolvePredicateElement(gen, predId), JsonPredicateLowerer.DEFAULT);
-                return Optional.ofNullable(Mc26FunctionLifter.buildTier4FusedMacroFunction(
+                Tier4FusedMacroFunction<Object> fnTier4 = Mc26FunctionLifter.buildTier4FusedMacroFunction(
                         id, mf, engine, liftOpts,
                         boundTier4Compiler(gen, snappedObjKinds, t4Gen),
                         tier4AsyncExecutorFor(t4Gen),
-                        tier4GenerationGuard(gen, t4Gen)));
+                        tier4GenerationGuard(gen, t4Gen));
+                if (fnTier4 != null) {
+                    fnTier4.setOnShapePublished(scopeCacheKey ->
+                            onTier4WholeFunctionShapePublished(id, fnTier4, gen, t4Gen, rtGen, scopeCacheKey));
+                }
+                return Optional.ofNullable(fnTier4);
             } catch (VirtualMachineError vme) {
                 throw vme;
             } catch (Throwable ignored) {
@@ -1925,6 +2038,68 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     }
 
     @Nullable
+    private CommandSourceStack resolveDirectPermSource(JitExecState state) {
+        CommandSourceStack fallbackBase = (state != null && state.baseSource instanceof CommandSourceStack b) ? b : null;
+        CommandSourceStack eff = CommandDispatchRuntimeOps.resolveEffectiveCommandParseSource(
+                state, server, fallbackBase, caches);
+        return eff != null ? eff : fallbackBase;
+    }
+
+    private void handleDirectTier4Exception(ResourceId fnId, JitExecState state, Throwable t) throws Throwable {
+        if (TieredCallSiteRuntime.isCalleeExecutionFailure(t)) {
+            throw t;
+        }
+        if (state != null && state.spillDepth > 0 && state.spillDrainHook != null) {
+            state.spillDrainHook.drainPendingSpillsForState(state);
+        }
+        runtime.resetDirectMacroCallSite(fnId);
+        LOGGER.error("Tier-4 direct macro execution error in {}, isolating mid-exec failure", fnId, t);
+        throw TieredCallSiteRuntime.newCalleeExecutionFailure(t);
+    }
+
+    /**
+     * Binds stabilized 1-shape ({@link DirectTier4Mono}) or 2-shape ({@link DirectTier4Bi}) whole-function
+     * Tier-4 macros directly onto the macro {@link MutableCallSite}.
+     */
+    private void onTier4WholeFunctionShapePublished(
+            ResourceId fnId,
+            Tier4FusedMacroFunction<Object> fnTier4,
+            ServerGeneration expectedGen,
+            long expectedTier4Gen,
+            long expectedRuntimeGen,
+            Object scopeCacheKey
+    ) {
+        if (isClosed()
+                || this.activeGeneration != expectedGen
+                || this.tier4Generation.get() != expectedTier4Gen
+                || runtime.reloadGeneration() != expectedRuntimeGen) {
+            return;
+        }
+        Tier4FusedMacroFunction.DirectShapeSnapshot<Object> snap =
+                fnTier4.directZeroStringifySnapshot(scopeCacheKey);
+        if (snap == null || snap.invokers().isEmpty() || snap.invokers().size() > 2) {
+            runtime.resetDirectMacroCallSite(fnId);
+            return;
+        }
+        List<FusedMacroInvoker<Object>> invokers = snap.invokers();
+        Object expectedPermKey = snap.permKey();
+        CommandSourceStack fnComp = CommandDispatchRuntimeOps.createFunctionCompileSource(server, caches);
+        Object fnCompParse = (fnComp != null) ? cachedParseContext(fnComp) : null;
+        if (invokers.size() == 1) {
+            FusedMacroInvoker<Object> inv0 = invokers.get(0);
+            runtime.installDirectMacroCallSite(fnId, expectedRuntimeGen, fallback ->
+                    MH_DIRECT_TIER4_MONO.bindTo(new DirectTier4Mono(
+                            this, fnId, expectedPermKey, fnComp, fnCompParse, inv0, fallback)));
+        } else {
+            FusedMacroInvoker<Object> inv0 = invokers.get(0);
+            FusedMacroInvoker<Object> inv1 = invokers.get(1);
+            runtime.installDirectMacroCallSite(fnId, expectedRuntimeGen, fallback ->
+                    MH_DIRECT_TIER4_BI.bindTo(new DirectTier4Bi(
+                            this, fnId, expectedPermKey, fnComp, fnCompParse, inv0, inv1, fallback)));
+        }
+    }
+
+    @Nullable
     private ExecOutcome tryExecuteWholeFunctionTier4Slow(
             ResourceId fnId,
             Tier4FusedMacroFunction<Object> fnTier4,
@@ -1957,6 +2132,9 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 }
             }
             return ExecOutcome.PRE_EXEC_FALLBACK;
+        }
+        if (runtime.hasDirectMacroOverride(fnId) && fnTier4.stats().hasMegamorphicLine()) {
+            runtime.resetDirectMacroCallSite(fnId);
         }
         fnTier4.releaseFallbackState(parseSource);
         return null;
