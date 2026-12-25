@@ -106,6 +106,28 @@ public class ArchV2CodegenTest {
             return MockRuntimeOps.checkScoreCompare(level, e, x, y, z, lh, lo, cmp, rh, ro);
         }
         public static boolean isObjectiveWritable(MockWorld level, String o) { return MockRuntimeOps.isObjectiveWritable(level, o); }
+        public static boolean hasEntityScoreSlot(MockWorld level, MockEntity e, Object o) { return MockRuntimeOps.hasEntityScoreSlot(level, e, o); }
+        public static int getEntityScoreSlot(MockWorld level, MockEntity e, Object o) { return MockRuntimeOps.getEntityScoreSlot(level, e, o); }
+        public static void setEntityScoreSlot(MockWorld level, MockEntity e, Object o, int v) { MockRuntimeOps.setEntityScoreSlot(level, e, o, v); }
+        public static boolean setEntityScoreCheckedSlot(MockWorld level, MockEntity e, Object o, int v) { return MockRuntimeOps.setEntityScoreCheckedSlot(level, e, o, v); }
+        public static void addEntityScoreSlot(MockWorld level, MockEntity e, Object o, int d) { MockRuntimeOps.addEntityScoreSlot(level, e, o, d); }
+        public static long addEntityScoreCheckedSlot(MockWorld level, MockEntity e, Object o, int d) { return MockRuntimeOps.addEntityScoreCheckedSlot(level, e, o, d); }
+        public static void ensureEntityScorePresentSlot(MockWorld level, MockEntity e, Object o) { MockRuntimeOps.ensureEntityScorePresentSlot(level, e, o); }
+        public static int resetEntityScoreSlot(MockWorld level, MockEntity e, Object o) { return MockRuntimeOps.resetEntityScoreSlot(level, e, o); }
+        public static int enableEntityTriggerSlot(MockWorld level, MockEntity e, Object o) { return MockRuntimeOps.enableEntityTriggerSlot(level, e, o); }
+        public static boolean hasSelectedScoreSlot(MockWorld level, MockEntity e, double x, double y, double z, Object sel, Object o) {
+            return MockRuntimeOps.hasSelectedScoreSlot(level, e, x, y, z, sel, o);
+        }
+        public static int getSelectedScoreSlot(MockWorld level, MockEntity e, double x, double y, double z, Object sel, Object o) {
+            return MockRuntimeOps.getSelectedScoreSlot(level, e, x, y, z, sel, o);
+        }
+        public static boolean isObjectiveWritableSlot(MockWorld level, Object o) { return MockRuntimeOps.isObjectiveWritableSlot(level, o); }
+        public static int checkScoreMatchesSlot(MockWorld level, MockEntity e, double x, double y, double z, Object h, Object o, Object r) {
+            return MockRuntimeOps.checkScoreMatchesSlot(level, e, x, y, z, h, o, r);
+        }
+        public static int checkScoreCompareSlot(MockWorld level, MockEntity e, double x, double y, double z, Object lh, Object lo, int cmp, Object rh, Object ro) {
+            return MockRuntimeOps.checkScoreCompareSlot(level, e, x, y, z, lh, lo, cmp, rh, ro);
+        }
         public static int beginShadowSpill(JitExecState s, MockWorld l, Object meta, long dirtyF, long present) {
             return MockRuntimeOps.beginShadowSpill(s, l, meta, dirtyF, present);
         }

@@ -1631,8 +1631,8 @@ public final class McfBytecodeCompiler {
                 mv.visitJumpInsn(IFNULL, alreadyPresent);
             }
             mv.visitVarInsn(ALOAD, L_LEVEL);
-            ExprBytecodeEmitter.emitStringConst(c, dstGuard.objective());
-            RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.IS_OBJECTIVE_WRITABLE);
+            ExprBytecodeEmitter.emitObjectiveRef(c, dstGuard.objective());
+            RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.IS_OBJECTIVE_WRITABLE_SLOT);
             mv.visitJumpInsn(IFEQ, alreadyPresent);
         }
         if (pIdx >= 0) {
@@ -1652,8 +1652,8 @@ public final class McfBytecodeCompiler {
             mv.visitVarInsn(ALOAD, L_LEVEL);
             if (slot.holder() instanceof ScoreHolder.SelfEntity) {
                 mv.visitVarInsn(ALOAD, L_EXECUTOR);
-                ExprBytecodeEmitter.emitStringConst(c, slot.objective());
-                RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.ENSURE_ENTITY_SCORE_PRESENT);
+                ExprBytecodeEmitter.emitObjectiveRef(c, slot.objective());
+                RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.ENSURE_ENTITY_SCORE_PRESENT_SLOT);
             } else if (slot.holder() instanceof ScoreHolder.Named n) {
                 ExprBytecodeEmitter.emitNamedScoreRef(c, n.name(), slot.objective());
                 RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.ENSURE_NAMED_SCORE_PRESENT_SLOT);
@@ -1993,7 +1993,7 @@ public final class McfBytecodeCompiler {
                     mv.visitInsn(ICONST_1); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
                     mv.visitVarInsn(ILOAD, slotLocal); mv.visitVarInsn(ISTORE, c.layout.lastResult);
                 }
-            } else {
+            } else if (!tryEmitEntityScoreAdd(c, sc, ws.value(), ws.captureResult())) {
                 ExprBytecodeEmitter.emitExprAsInt(c, ws.value());
                 mv.visitVarInsn(ISTORE, c.layout.scratchInt0);
                 if (ws.captureResult()) {
@@ -2170,6 +2170,46 @@ public final class McfBytecodeCompiler {
         return false;
     }
 
+    private boolean tryEmitEntityScoreAdd(MethodEmitCtx c, StateLoc.Score dst, Expr val, boolean captureResult) {
+        if (!(dst.slot().holder() instanceof ScoreHolder.SelfEntity)) return false;
+        if (!(val instanceof Expr.Binary b)) return false;
+        if (b.op() != Expr.BinaryOp.ADD && b.op() != Expr.BinaryOp.SUB) return false;
+        int delta;
+        if (b.lhs() instanceof Expr.Load ld && ld.loc().equals(dst) && b.rhs() instanceof Expr.Const con) {
+            delta = b.op() == Expr.BinaryOp.ADD ? con.asInt() : -con.asInt();
+        } else if (b.op() == Expr.BinaryOp.ADD
+                && b.rhs() instanceof Expr.Load ld && ld.loc().equals(dst) && b.lhs() instanceof Expr.Const con) {
+            delta = con.asInt();
+        } else {
+            return false;
+        }
+        MethodVisitor mv = c.mv;
+        mv.visitVarInsn(ALOAD, L_LEVEL);
+        mv.visitVarInsn(ALOAD, L_EXECUTOR);
+        ExprBytecodeEmitter.emitObjectiveRef(c, dst.slot().objective());
+        ExprBytecodeEmitter.pushInt(mv, delta);
+        if (!captureResult) {
+            RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.ADD_ENTITY_SCORE_SLOT);
+            return true;
+        }
+        RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.ADD_ENTITY_SCORE_CHECKED_SLOT);
+        Label failLbl = new Label(), doneLbl = new Label();
+        mv.visitInsn(DUP2);
+        mv.visitInsn(L2I);
+        mv.visitVarInsn(ISTORE, c.layout.scratchInt0);
+        mv.visitInsn(LCONST_0);
+        mv.visitInsn(LCMP);
+        mv.visitJumpInsn(IFEQ, failLbl);
+        mv.visitInsn(ICONST_1); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
+        mv.visitVarInsn(ILOAD, c.layout.scratchInt0); mv.visitVarInsn(ISTORE, c.layout.lastResult);
+        mv.visitJumpInsn(GOTO, doneLbl);
+        mv.visitLabel(failLbl);
+        mv.visitInsn(ICONST_0); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
+        mv.visitInsn(ICONST_0); mv.visitVarInsn(ISTORE, c.layout.lastResult);
+        mv.visitLabel(doneLbl);
+        return true;
+    }
+
     // ---- Declarative Table-Driven Intrinsic Emission ----
 
     private void emitIntrinsic(MethodEmitCtx c, LoweredInst.IntrinsicInst ii) {
@@ -2315,8 +2355,8 @@ public final class McfBytecodeCompiler {
                 mv.visitVarInsn(ALOAD, L_LEVEL);
                 if (isSelf) {
                     mv.visitVarInsn(ALOAD, L_EXECUTOR);
-                    ExprBytecodeEmitter.emitStringConst(c, slot.objective());
-                    RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.RESET_ENTITY_SCORE);
+                    ExprBytecodeEmitter.emitObjectiveRef(c, slot.objective());
+                    RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.RESET_ENTITY_SCORE_SLOT);
                 } else {
                     ExprBytecodeEmitter.emitNamedScoreRef(c, ((ScoreHolder.Named) slot.holder()).name(), slot.objective());
                     RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.RESET_NAMED_SCORE_SLOT);
@@ -2327,8 +2367,8 @@ public final class McfBytecodeCompiler {
                 mv.visitVarInsn(ALOAD, L_LEVEL);
                 if (isSelf) {
                     mv.visitVarInsn(ALOAD, L_EXECUTOR);
-                    ExprBytecodeEmitter.emitStringConst(c, slot.objective());
-                    RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.ENABLE_ENTITY_TRIGGER);
+                    ExprBytecodeEmitter.emitObjectiveRef(c, slot.objective());
+                    RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.ENABLE_ENTITY_TRIGGER_SLOT);
                 } else {
                     ExprBytecodeEmitter.emitStringConst(c, ((ScoreHolder.Named) slot.holder()).name());
                     ExprBytecodeEmitter.emitStringConst(c, slot.objective());
@@ -2427,14 +2467,14 @@ public final class McfBytecodeCompiler {
                 }
                 if (pIdx < 0) {
                     mv.visitVarInsn(ALOAD, L_LEVEL);
-                    ExprBytecodeEmitter.emitStringConst(c, slot.objective());
-                    RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.IS_OBJECTIVE_WRITABLE);
+                    ExprBytecodeEmitter.emitObjectiveRef(c, slot.objective());
+                    RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.IS_OBJECTIVE_WRITABLE_SLOT);
                     mv.visitJumpInsn(IFEQ, fail);
                 }
                 if (pIdxB < 0 && (pIdx >= 0 || !slotB.objective().equals(slot.objective()))) {
                     mv.visitVarInsn(ALOAD, L_LEVEL);
-                    ExprBytecodeEmitter.emitStringConst(c, slotB.objective());
-                    RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.IS_OBJECTIVE_WRITABLE);
+                    ExprBytecodeEmitter.emitObjectiveRef(c, slotB.objective());
+                    RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.IS_OBJECTIVE_WRITABLE_SLOT);
                     mv.visitJumpInsn(IFEQ, fail);
                 }
 
@@ -3255,9 +3295,9 @@ public final class McfBytecodeCompiler {
         c.mv.visitVarInsn(ALOAD, L_LEVEL);
         if (slot.holder() instanceof ScoreHolder.SelfEntity) {
             c.mv.visitVarInsn(ALOAD, L_EXECUTOR);
-            ExprBytecodeEmitter.emitStringConst(c, slot.objective());
+            ExprBytecodeEmitter.emitObjectiveRef(c, slot.objective());
             c.mv.visitVarInsn(ILOAD, valueLocal);
-            RuntimeBridgeContract.emitCall(c.mv, abi, RuntimeBridgeContract.SET_ENTITY_SCORE);
+            RuntimeBridgeContract.emitCall(c.mv, abi, RuntimeBridgeContract.SET_ENTITY_SCORE_SLOT);
         } else {
             ExprBytecodeEmitter.emitNamedScoreRef(c, ((ScoreHolder.Named) slot.holder()).name(), slot.objective());
             c.mv.visitVarInsn(ILOAD, valueLocal);
@@ -3270,9 +3310,9 @@ public final class McfBytecodeCompiler {
         mv.visitVarInsn(ALOAD, L_LEVEL);
         if (slot.holder() instanceof ScoreHolder.SelfEntity) {
             mv.visitVarInsn(ALOAD, L_EXECUTOR);
-            ExprBytecodeEmitter.emitStringConst(c, slot.objective());
+            ExprBytecodeEmitter.emitObjectiveRef(c, slot.objective());
             mv.visitVarInsn(ILOAD, valueLocal);
-            RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_ENTITY_SCORE_CHECKED);
+            RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_ENTITY_SCORE_CHECKED_SLOT);
         } else {
             ExprBytecodeEmitter.emitNamedScoreRef(c, ((ScoreHolder.Named) slot.holder()).name(), slot.objective());
             mv.visitVarInsn(ILOAD, valueLocal);
