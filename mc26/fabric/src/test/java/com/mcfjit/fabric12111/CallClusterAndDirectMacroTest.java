@@ -514,6 +514,90 @@ class CallClusterAndDirectMacroTest {
         }
     }
 
+    @Test
+    void plainCallSlotDispatchesAndTogglesCleanlyWithServerJitManager() throws Exception {
+        StubServer srv = alloc(StubServer.class);
+        try {
+            ServerScoreboard sb = new ServerScoreboard(srv) {
+                @Override public void onPlayerRemoved(ScoreHolder holder) {}
+                @Override public void onPlayerScoreRemoved(ScoreHolder holder, Objective obj) {}
+            };
+            sb.addObjective("s", ObjectiveCriteria.DUMMY, Component.literal("s"),
+                    ObjectiveCriteria.RenderType.INTEGER, false, null);
+            srv.sb = sb;
+
+            StubLevel level = alloc(StubLevel.class);
+            level.srv = srv;
+            level.sb = sb;
+            level.rules = new GameRules(net.minecraft.world.flag.FeatureFlags.VANILLA_SET);
+            setField(level, ServerLevel.class, "server", srv);
+
+            StringBuilder subSrc = new StringBuilder();
+            for (int i = 0; i < 35; i++) {
+                subSrc.append("execute if score #flag s matches 1 run scoreboard players set #spad")
+                        .append(i % 20).append(" s ").append(i).append('\n');
+            }
+            subSrc.append("scoreboard players add #hub_sum s 4\n");
+
+            StringBuilder hubSrc = new StringBuilder();
+            for (int i = 0; i < 35; i++) {
+                hubSrc.append("execute if score #flag s matches 1 run scoreboard players set #hpad")
+                        .append(i % 20).append(" s ").append(i).append('\n');
+            }
+            hubSrc.append("function hub26:sub\n");
+            hubSrc.append("scoreboard players add #hub_sum s 1\n");
+
+            IrPack pack = new McFunctionParser.PackSourceBuilder()
+                    .dummyObjective("s")
+                    .function("hub26:sub", subSrc.toString())
+                    .function("hub26:hub", hubSrc.toString())
+                    .function("hub26:root", """
+                            scoreboard players set #flag s 1
+                            function hub26:hub
+                            """)
+                    .build();
+
+            ResourceId rootId = ResourceId.parse("hub26:root");
+            ResourceId hubId = ResourceId.parse("hub26:hub");
+            ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+            assertTrue(mgr.supportsPlainCallSlots());
+            mgr.runtime().setTier2ClusterThreshold(6);
+            mgr.runtime().reload(
+                    LazyFunctionProvider.fromStaticPack(pack),
+                    (id, isMacro, st, lv, ex, x, y, z, yaw, pitch, flags, args) -> {
+                        int delta = id.equals(hubId) ? 5 : 4;
+                        ScoreRuntimeOps.setNamedScore(lv, "#hub_sum", "s",
+                                ScoreRuntimeOps.getNamedScore(lv, "#hub_sum", "s") + delta);
+                    });
+
+            mgr.runtime().compileNow(hubId, false);
+            mgr.runtime().compileNow(rootId, false);
+
+            PlainTextFunction<CommandSourceStack> rootFn = new PlainTextFunction<>(
+                    Identifier.fromNamespaceAndPath("hub26", "root"), List.of());
+            CommandSourceStack sender = makeSource(level, srv, true);
+
+            for (int tick = 1; tick <= 8; tick++) {
+                assertEquals(ExecOutcome.EXECUTED_OK, mgr.tryExecuteEntry(rootFn, sender, null, null));
+                if (tick == 6) {
+                    assertTrue(mgr.awaitPendingCompilations(10_000L));
+                }
+            }
+            assertTrue(mgr.awaitPendingCompilations(10_000L));
+            assertTrue(mgr.runtime().isClusterSlot(rootId));
+            assertEquals(8 * 5, ScoreRuntimeOps.getNamedScore(level, "#hub_sum", "s"));
+
+            var rootSlot = mgr.resolvePlainCallSlot(rootId);
+            assertNotNull(rootSlot.activeEntry);
+            mgr.setEnabled(false);
+            assertNull(rootSlot.activeEntry);
+            mgr.setEnabled(true);
+            assertNotNull(rootSlot.activeEntry);
+        } finally {
+            ServerJitManager.shutdown(srv);
+        }
+    }
+
     private static void setMacroArgs(CommandStorage storage, Identifier argsId, String op, int v) {
         CompoundTag root = new CompoundTag();
         CompoundTag p = new CompoundTag();

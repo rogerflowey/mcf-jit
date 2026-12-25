@@ -16,6 +16,7 @@ import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.BridgeDomain;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.PlainCallSlot;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.CallSiteResolver;
 import com.mcfjit.jit.codegen.FusedMacroPrologueSpec;
@@ -1598,6 +1599,16 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     }
 
     // ---- CallSiteResolver Delegation ----
+
+    @Override
+    public boolean supportsPlainCallSlots() {
+        return runtime.supportsPlainCallSlots();
+    }
+
+    @Override
+    public PlainCallSlot resolvePlainCallSlot(ResourceId target) {
+        return runtime.resolvePlainCallSlot(target);
+    }
 
     @Override
     public MutableCallSite resolveDirectCallSite(ResourceId target) {

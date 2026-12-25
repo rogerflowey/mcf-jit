@@ -62,18 +62,18 @@ class ClusterPlannerTest {
             @Override public long invocationCount(ResourceId fnId) { return counts.getOrDefault(fnId, 0L); }
         };
 
-        // Cap at 4 members: must pick [root, hot_direct, cold_direct, hot_grand]!
+        // Cap at 4 members: profile-weighted Best-First picks [root, hot_direct (500), hot_grand (250), cold_direct (0)]!
         ClusterPlanner planner = new ClusterPlanner(4, ClusterPlanner.DEFAULT_MAX_CLUSTER_CONST_POOL_EST, 600);
         ClusterPlanner.ClusterPlan plan = planner.plan(ResourceId.parse("cp:root"), pack, lowerer, ea, cla, elig);
         assertNotNull(plan);
         assertEquals(4, plan.size());
         assertEquals(ResourceId.parse("cp:root"), plan.members().get(0));
         assertEquals(ResourceId.parse("cp:hot_direct"), plan.members().get(1),
-                "Hot direct child must be prioritized first");
-        assertEquals(ResourceId.parse("cp:cold_direct"), plan.members().get(2),
-                "Direct children of root must precede deeper callees");
-        assertEquals(ResourceId.parse("cp:hot_grand"), plan.members().get(3),
-                "Hot grandchild (invocations > 0) must be chosen over cold grandchildren");
+                "Hot direct child (500 calls) must be prioritized first");
+        assertEquals(ResourceId.parse("cp:hot_grand"), plan.members().get(2),
+                "Hot depth-2 grandchild (250 calls) must beat cold depth-1 sibling (0 calls)!");
+        assertEquals(ResourceId.parse("cp:cold_direct"), plan.members().get(3),
+                "Among equal-heat (0-call) candidates, smaller depth must win");
         assertTrue(plan.intraClusterCallEdges() >= 3);
     }
 
@@ -283,5 +283,107 @@ class ClusterPlannerTest {
                 .filter(i -> i instanceof LoweredInst.CtxMaterialize)
                 .count();
         assertTrue(matCount >= 2, "Demoted DynamicMacro calls must materialize execution context");
+    }
+
+    @Test
+    void wideDepthOneFanoutPrunesColdBranchesAndPullsHotDepthTwoAndThreeHubs() {
+        assertEquals(96, ClusterPlanner.DEFAULT_MAX_CLUSTER_FNS);
+        assertEquals(4800, ClusterPlanner.DEFAULT_MAX_CLUSTER_TOTAL_OPS);
+        assertTrue(ClusterPlanner.DEFAULT_MAX_CLUSTER_CONST_POOL_EST < 2048);
+
+        McFunctionParser.PackSourceBuilder b = new McFunctionParser.PackSourceBuilder().dummyObjective("s");
+        StringBuilder rootSrc = new StringBuilder();
+        Map<ResourceId, Long> counts = new java.util.HashMap<>();
+        counts.put(ResourceId.parse("wide:root"), 20L);
+
+        // 35 cold depth-1 branches (0 invocations) that would have starved the old depth-1 FIFO 32-fn cap!
+        for (int i = 0; i < 35; i++) {
+            String name = "wide:cold_" + i;
+            rootSrc.append("function ").append(name).append('\n');
+            b.function(name, bigPlainBody("c" + i, 4));
+        }
+        // 5 hot depth-1 hubs -> each calls a hot depth-2 hub -> which calls a hot depth-3 leaf + a cold depth-3 branch
+        for (int h = 0; h < 5; h++) {
+            String d1 = "wide:hub_d1_" + h;
+            String d2 = "wide:hub_d2_" + h;
+            String d3Hot = "wide:leaf_d3_hot_" + h;
+            String d3Cold = "wide:leaf_d3_cold_" + h;
+            rootSrc.append("function ").append(d1).append('\n');
+            b.function(d1, "function " + d2 + "\n" + bigPlainBody("d1_" + h, 4));
+            b.function(d2, "function " + d3Hot + "\nfunction " + d3Cold + "\n" + bigPlainBody("d2_" + h, 4));
+            b.function(d3Hot, bigPlainBody("d3h_" + h, 4));
+            b.function(d3Cold, bigPlainBody("d3c_" + h, 4));
+            counts.put(ResourceId.parse(d1), 20L);
+            counts.put(ResourceId.parse(d2), 20L);
+            counts.put(ResourceId.parse(d3Hot), 20L);
+        }
+        b.function("wide:root", rootSrc.toString());
+
+        IrPack pack = b.build();
+        EffectAnalyzer ea = new EffectAnalyzer(pack);
+        ContextLivenessAnalysis cla = new ContextLivenessAnalysis(pack, ea);
+        SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true, false, false, false);
+
+        ClusterPlanner.MemberEligibility elig = new ClusterPlanner.MemberEligibility() {
+            @Override public boolean isEligible(ResourceId fnId) { return true; }
+            @Override public long invocationCount(ResourceId fnId) { return counts.getOrDefault(fnId, 0L); }
+        };
+
+        ClusterPlanner.ClusterPlan plan = new ClusterPlanner()
+                .plan(ResourceId.parse("wide:root"), pack, lowerer, ea, cla, elig);
+        assertNotNull(plan);
+        // Exactly root + 5*3 = 16 hot members; ZERO cold depth-1 or cold depth-3 functions!
+        assertEquals(16, plan.size(),
+                "Cold-branch pruning when rootInvocations >= 16 must skip all 35 cold depth-1 and 5 cold depth-3 branches");
+        for (int h = 0; h < 5; h++) {
+            assertTrue(plan.memberIndexById().containsKey(ResourceId.parse("wide:hub_d1_" + h)));
+            assertTrue(plan.memberIndexById().containsKey(ResourceId.parse("wide:hub_d2_" + h)));
+            assertTrue(plan.memberIndexById().containsKey(ResourceId.parse("wide:leaf_d3_hot_" + h)));
+            assertFalse(plan.memberIndexById().containsKey(ResourceId.parse("wide:leaf_d3_cold_" + h)));
+        }
+        for (int i = 0; i < 35; i++) {
+            assertFalse(plan.memberIndexById().containsKey(ResourceId.parse("wide:cold_" + i)));
+        }
+    }
+
+    @Test
+    void enforcesMaxClusterTotalOpsBudgetAndStillPacksSmallerHotMembers() {
+        McFunctionParser.PackSourceBuilder b = new McFunctionParser.PackSourceBuilder().dummyObjective("s");
+        b.function("ops:root", """
+                function ops:big_a
+                function ops:big_b
+                function ops:small_c
+                """);
+        b.function("ops:big_a", bigPlainBody("ba", 40));
+        b.function("ops:big_b", bigPlainBody("bb", 40));
+        b.function("ops:small_c", bigPlainBody("sc", 6));
+
+        IrPack pack = b.build();
+        EffectAnalyzer ea = new EffectAnalyzer(pack);
+        ContextLivenessAnalysis cla = new ContextLivenessAnalysis(pack, ea);
+        SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true, false, false, false);
+
+        Map<ResourceId, Long> counts = Map.of(
+                ResourceId.parse("ops:root"), 20L,
+                ResourceId.parse("ops:big_a"), 100L,
+                ResourceId.parse("ops:big_b"), 80L,
+                ResourceId.parse("ops:small_c"), 50L
+        );
+        ClusterPlanner.MemberEligibility elig = new ClusterPlanner.MemberEligibility() {
+            @Override public boolean isEligible(ResourceId fnId) { return true; }
+            @Override public long invocationCount(ResourceId fnId) { return counts.getOrDefault(fnId, 0L); }
+        };
+
+        // root (3 ops) + big_a (40 ops) = 43 ops; big_b (40 ops) would exceed totalOps=60,
+        // so big_b is skipped while small_c (6 ops -> 49 <= 60) still packs cleanly!
+        ClusterPlanner planner = new ClusterPlanner(96, 1600, 600, 60, 16L);
+        ClusterPlanner.ClusterPlan plan = planner.plan(ResourceId.parse("ops:root"), pack, lowerer, ea, cla, elig);
+        assertNotNull(plan);
+        assertEquals(List.of(
+                ResourceId.parse("ops:root"),
+                ResourceId.parse("ops:big_a"),
+                ResourceId.parse("ops:small_c")),
+                plan.members(),
+                "Total ops guardrail must skip big_b while still packing smaller hot member small_c");
     }
 }

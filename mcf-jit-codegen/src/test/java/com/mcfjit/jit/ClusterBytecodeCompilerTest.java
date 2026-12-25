@@ -13,6 +13,7 @@ import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.CompiledPlainEntry;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.abi.MockRuntimeOps;
+import com.mcfjit.jit.abi.PlainCallSlot;
 import com.mcfjit.jit.codegen.CallSiteResolver;
 import com.mcfjit.jit.codegen.ClusterBytecodeCompiler;
 import com.mcfjit.jit.codegen.ExprBytecodeEmitter;
@@ -331,5 +332,156 @@ class ClusterBytecodeCompilerTest {
         assertEquals(0, w.getScore("#n", "s"));
         assertEquals(12, w.getScore("#post", "s"));
         assertEquals(0, st.callDepth, "callDepth must unwind cleanly to 0");
+    }
+
+    @Test
+    void externalPlainEdgeWithPlainCallSlotEmitsZeroInvokedynamicAndSupportsMonomorphicSwapAndDepthFallback() throws Throwable {
+        ResourceId rootId = ResourceId.parse("cps:root");
+        ResourceId midId = ResourceId.parse("cps:mid");
+        ResourceId opaqueId = ResourceId.parse("cps:opaque_ext");
+
+        IrPack base = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("cps:mid", "scoreboard players add #acc s 5\n")
+                .function("cps:root", """
+                        function cps:mid
+                        function cps:opaque_ext
+                        """)
+                .build();
+        IrFunction opaqueExt = new IrFunction(opaqueId, FunctionKind.PLAIN, List.of(),
+                Region.of(new IrOp.Intrinsic(OpRegistry.OPAQUE_ACTION, List.of(Expr.Const.ofString("ext_cmd")), -1, 1)),
+                ConstPool.EMPTY);
+        IrPack pack = base.toBuilder().addFunction(opaqueExt).build();
+
+        EffectAnalyzer ea = new EffectAnalyzer(pack);
+        ContextLivenessAnalysis cla = new ContextLivenessAnalysis(pack, ea);
+        SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true, false, false, false);
+        ClusterPlanner.ClusterPlan plan = new ClusterPlanner()
+                .plan(rootId, pack, lowerer, ea, cla, ClusterPlanner.MemberEligibility.ALLOW_ALL);
+        assertNotNull(plan);
+        assertEquals(List.of(rootId, midId), plan.members());
+
+        AtomicInteger slowCalls = new AtomicInteger();
+        AtomicInteger tier1Calls = new AtomicInteger();
+        AtomicInteger tier2Calls = new AtomicInteger();
+        PlainCallSlot extSlot = new PlainCallSlot((st, l, e, x, y, z, yaw, pitch, fl) -> slowCalls.incrementAndGet());
+
+        CallSiteResolver slotResolver = new CallSiteResolver() {
+            @Override public boolean supportsPlainCallSlots() { return true; }
+            @Override public PlainCallSlot resolvePlainCallSlot(ResourceId target) {
+                assertEquals(opaqueId, target);
+                return extSlot;
+            }
+            @Override public MutableCallSite resolveDirectCallSite(ResourceId t) {
+                throw new AssertionError("Direct MutableCallSite must NOT be resolved when PlainCallSlot is supported");
+            }
+            @Override public MutableCallSite resolveTagCallSite(ResourceId t) { throw new AssertionError(t); }
+            @Override public MutableCallSite resolveMacroCallSite(ResourceId t) { throw new AssertionError(t); }
+        };
+
+        ClusterBytecodeCompiler.CompiledClusterArtifact art =
+                new ClusterBytecodeCompiler(MockRuntimeOps.abiSpec()).compileCluster(plan, slotResolver);
+        assertNotNull(art);
+        HiddenClassLoader.verifyBytecode(art.bytecode());
+
+        BytecodeAudit audit = auditClusterBytecode(art.bytecode());
+        assertTrue(audit.invokedynamicNames().isEmpty(),
+                "Cluster with PlainCallSlot resolver must emit ZERO INVOKEDYNAMIC even for external plain edges!");
+        assertTrue(audit.methodNames().contains("call$plainSlow"),
+                "External PlainCallSlot call must emit shared call$plainSlow helper");
+        assertTrue(audit.intraInvokestaticTargets().contains("fn$0->fn$1"));
+
+        HiddenClassLoader.LoadedClass loaded = HiddenClassLoader.defineHidden(
+                art.bytecode(), art.constPool(), art.entryMethodName(), MockRuntimeOps.abiSpec().plainMethodType());
+
+        MockWorld w = new MockWorld();
+        MockEntity p = w.spawnEntity("minecraft:player", "P", 0, 64, 0);
+
+        // 1. activeEntry == null -> dispatches via slowPath
+        JitExecState st1 = new JitExecState();
+        loaded.plainEntry().invoke(st1, w, p, 0, 64, 0, 0f, 0f, 0);
+        assertEquals(1, slowCalls.get());
+        assertEquals(0, tier1Calls.get());
+        assertEquals(0, st1.callDepth);
+
+        // 2. Arm activeEntry with Tier-1 entry -> monomorphic direct INVOKEINTERFACE, ZERO slowPath hits!
+        extSlot.activeEntry = (st, l, e, x, y, z, yaw, pitch, fl) -> tier1Calls.incrementAndGet();
+        loaded.plainEntry().invoke(st1, w, p, 0, 64, 0, 0f, 0f, 0);
+        assertEquals(1, slowCalls.get());
+        assertEquals(1, tier1Calls.get());
+        assertEquals(0, st1.callDepth);
+
+        // 3. Hot-swap activeEntry to Tier-2 entry -> immediate swap without recompiling caller!
+        extSlot.activeEntry = (st, l, e, x, y, z, yaw, pitch, fl) -> tier2Calls.incrementAndGet();
+        loaded.plainEntry().invoke(st1, w, p, 0, 64, 0, 0f, 0f, 0);
+        assertEquals(1, slowCalls.get());
+        assertEquals(1, tier1Calls.get());
+        assertEquals(1, tier2Calls.get());
+
+        // 4. Depth-limit fallback (safeStackDepth = 0): both activeEntry!=null and activeEntry==null hit heap queue!
+        AtomicInteger heapQueueHits = new AtomicInteger();
+        JitExecState stDepth = new JitExecState();
+        stDepth.safeStackDepth = 0;
+        stDepth.executionContext = (MockRuntimeOps.HeapQueueHandler)
+                (st, target, l, e, x, y, z, yaw, pitch, fl, args) -> heapQueueHits.incrementAndGet();
+        loaded.plainEntry().invoke(stDepth, w, p, 0, 64, 0, 0f, 0f, 0);
+        assertEquals(2, heapQueueHits.get(), "Both intra-cluster fn$1 and external PlainCallSlot must hit heap-queue fallback");
+        assertEquals(1, tier2Calls.get(), "Direct entry must NOT execute when enterCall() returns false");
+
+        extSlot.activeEntry = null;
+        loaded.plainEntry().invoke(stDepth, w, p, 0, 64, 0, 0f, 0f, 0);
+        assertEquals(4, heapQueueHits.get(), "Unarmed PlainCallSlot with safeStackDepth=0 must also hit heap-queue fallback");
+        assertEquals(1, slowCalls.get(), "slowPath must NOT execute when enterCall() returns false");
+    }
+
+    @Test
+    void outlinedStandaloneFunctionUsesPlainCallSlotWithZeroInvokedynamic() throws Throwable {
+        StringBuilder src = new StringBuilder();
+        for (int i = 0; i < 35; i++) {
+            src.append("scoreboard players add #p s 1\n");
+        }
+        src.append("function ops_out:leaf\n");
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("ops_out:leaf", "scoreboard players add #leaf s 10\n")
+                .function("ops_out:caller", src.toString())
+                .build();
+
+        ResourceId callerId = ResourceId.parse("ops_out:caller");
+        EffectAnalyzer ea = new EffectAnalyzer(pack);
+        ContextLivenessAnalysis cla = new ContextLivenessAnalysis(pack, ea);
+        SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true, false, false, false);
+        var lf = lowerer.lower(pack.function(callerId), pack, ea, cla);
+
+        AtomicInteger activeHits = new AtomicInteger();
+        PlainCallSlot leafSlot = new PlainCallSlot(
+                (st, l, e, x, y, z, yaw, pitch, fl) -> activeHits.incrementAndGet(),
+                (st, l, e, x, y, z, yaw, pitch, fl) -> { throw new AssertionError("Should hit armed activeEntry"); });
+
+        CallSiteResolver resolver = new CallSiteResolver() {
+            @Override public boolean supportsPlainCallSlots() { return true; }
+            @Override public PlainCallSlot resolvePlainCallSlot(ResourceId target) { return leafSlot; }
+            @Override public MutableCallSite resolveDirectCallSite(ResourceId t) { throw new AssertionError(t); }
+            @Override public MutableCallSite resolveTagCallSite(ResourceId t) { throw new AssertionError(t); }
+            @Override public MutableCallSite resolveMacroCallSite(ResourceId t) { throw new AssertionError(t); }
+        };
+
+        var art = new com.mcfjit.jit.codegen.McfBytecodeCompiler(MockRuntimeOps.abiSpec(), 400)
+                .compileOutlined(lf, resolver);
+        HiddenClassLoader.verifyBytecode(art.bytecode());
+        BytecodeAudit audit = auditClusterBytecode(art.bytecode());
+        assertTrue(audit.invokedynamicNames().isEmpty(),
+                "Outlined standalone function calling plain target must emit ZERO INVOKEDYNAMIC");
+        assertTrue(audit.methodNames().contains("call$plainSlow"));
+
+        var loaded = HiddenClassLoader.defineHidden(
+                art.bytecode(), art.constPool(), art.entryMethodName(), MockRuntimeOps.abiSpec().plainMethodType());
+        MockWorld w = new MockWorld();
+        MockEntity p = w.spawnEntity("minecraft:player", "P", 0, 64, 0);
+        JitExecState st = new JitExecState();
+        loaded.plainEntry().invoke(st, w, p, 0, 64, 0, 0f, 0f, 0);
+        assertEquals(35, w.getScore("#p", "s"));
+        assertEquals(1, activeHits.get());
+        assertEquals(0, st.callDepth);
     }
 }
