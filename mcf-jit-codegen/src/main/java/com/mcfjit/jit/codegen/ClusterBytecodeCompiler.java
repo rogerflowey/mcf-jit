@@ -4,6 +4,7 @@ import com.mcfjit.ir.lower.LoweredFunction;
 import com.mcfjit.ir.model.ConstPool;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.pass.ClusterPlanner;
+import com.mcfjit.jit.abi.PlainCallSlot;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.MethodTooLargeException;
@@ -167,7 +168,7 @@ public final class ClusterBytecodeCompiler {
         String plainDesc = abi.plainMethodDesc();
         int budget = compiler.splitBudgetBytes();
         String className = makeClusterClassName(rootId);
-        CallSiteResolver probeResolver = probeResolver(abi);
+        CallSiteResolver probeResolver = probeResolver(abi, resolver);
 
         @SuppressWarnings("unchecked")
         Map<Integer, int[]>[] nonPropMaps = new Map[m];
@@ -259,13 +260,19 @@ public final class ClusterBytecodeCompiler {
         }
     }
 
-    private static CallSiteResolver probeResolver(RuntimeAbiSpec abi) {
+    private static CallSiteResolver probeResolver(RuntimeAbiSpec abi, CallSiteResolver realResolver) {
         MutableCallSite plainCs = new MutableCallSite(abi.plainMethodType());
         MutableCallSite macroCs = new MutableCallSite(abi.macroMethodType());
+        boolean usePlainSlots = realResolver != null && realResolver.supportsPlainCallSlots();
+        PlainCallSlot dummySlot = usePlainSlots
+                ? new PlainCallSlot((st, l, e, x, y, z, yaw, pitch, fl) -> {})
+                : null;
         return new CallSiteResolver() {
             @Override public MutableCallSite resolveDirectCallSite(ResourceId target) { return plainCs; }
             @Override public MutableCallSite resolveTagCallSite(ResourceId tagId) { return plainCs; }
             @Override public MutableCallSite resolveMacroCallSite(ResourceId target) { return macroCs; }
+            @Override public boolean supportsPlainCallSlots() { return usePlainSlots; }
+            @Override public PlainCallSlot resolvePlainCallSlot(ResourceId target) { return dummySlot; }
         };
     }
 

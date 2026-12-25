@@ -931,7 +931,36 @@ public final class IrTraversal {
         });
     }
 
-    private static void collectAssumedDummyObjectivesFromExpr(Expr expr, IrPack pack, Set<String> out) {
+    public static void collectAssumedDummyObjectivesFromStateLoc(StateLoc loc, IrPack pack, Set<String> out) {
+        if (loc == null || out == null) return;
+        recordStateLocDummies(loc, pack, out);
+    }
+
+    public static void collectAssumedDummyObjectivesFromSelector(SelectorPlan sel, IrPack pack, Set<String> out) {
+        if (sel == null || out == null) return;
+        recordSelectorScoreDummies(sel, pack, out);
+    }
+
+    public static void collectAssumedDummyObjectivesFromCallee(Callee callee, IrPack pack, Set<String> out) {
+        if (callee == null || out == null) return;
+        forEachStateLocInCallee(callee, loc -> recordStateLocDummies(loc, pack, out));
+    }
+
+    public static void collectAssumedDummyObjectivesFromIntrinsic(
+            OpDesc desc, List<Expr> args, IrPack pack, Set<String> out
+    ) {
+        if (out == null) return;
+        if (args != null) {
+            for (Expr a : args) {
+                collectAssumedDummyObjectivesFromExpr(a, pack, out);
+            }
+            if (desc == OpRegistry.SCORE_RESET_ALL) {
+                recordStringArgObj(args, 1, pack, out);
+            }
+        }
+    }
+
+    public static void collectAssumedDummyObjectivesFromExpr(Expr expr, IrPack pack, Set<String> out) {
         if (expr == null) return;
         forEachExpr(expr, node -> {
             if (node instanceof Expr.Load ld) {

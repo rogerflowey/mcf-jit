@@ -594,36 +594,43 @@ class PerfAndScalingCodegenTest {
             McfBytecodeCompiler.CompiledArtifact art = engine.compiledArtifact(callerId);
             HiddenClassLoader.verifyBytecode(art.bytecode());
 
-            // Verify call$fb helper exists once, invokeHeapQueueFallback is invoked ONLY inside call$fb,
-            // and 40 sequential calls fit comfortably in a single compact method!
+            // Verify shared cold helper (call$plainSlow) exists once, invokeHeapQueueFallback is invoked ONLY inside it,
+            // zero INVOKEDYNAMIC is emitted for static plain calls, and 40 sequential calls stay compact (< 3000 B)!
             AtomicInteger directFallbackCallsInRun = new AtomicInteger();
             AtomicInteger enterCallsInRun = new AtomicInteger();
             AtomicInteger exitCallsInRun = new AtomicInteger();
-            boolean[] sawCallFb = new boolean[1];
+            AtomicInteger indyCountInRun = new AtomicInteger();
+            boolean[] sawColdHelper = new boolean[1];
             new ClassReader(art.bytecode()).accept(new ClassVisitor(Opcodes.ASM9) {
                 @Override
                 public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
-                    if ("call$fb".equals(name)) sawCallFb[0] = true;
+                    if ("call$plainSlow".equals(name) || "call$fb".equals(name)) sawColdHelper[0] = true;
                     return new MethodVisitor(Opcodes.ASM9) {
                         @Override
                         public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean itf) {
                             if ("run".equals(name)) {
                                 if ("invokeHeapQueueFallback".equals(mName)) directFallbackCallsInRun.incrementAndGet();
-                                if ("enterCall".equals(mName)) enterCallsInRun.incrementAndGet();
+                                if ("enterCall".equals(mName) || "tryEnter".equals(mName)) enterCallsInRun.incrementAndGet();
                                 if ("exitCall".equals(mName)) exitCallsInRun.incrementAndGet();
                             }
+                        }
+
+                        @Override
+                        public void visitInvokeDynamicInsn(String mName, String mDesc, org.objectweb.asm.Handle bsm, Object... bsmArgs) {
+                            if ("run".equals(name)) indyCountInRun.incrementAndGet();
                         }
                     };
                 }
             }, 0);
 
-            assertTrue(sawCallFb[0], "Class with depth-guarded calls must emit shared private static call$fb helper");
-            assertEquals(0, directFallbackCallsInRun.get(), "Hot run() must delegate depth fallback to call$fb");
+            assertTrue(sawColdHelper[0], "Class with depth-guarded calls must emit shared private static call$plainSlow helper");
+            assertEquals(0, directFallbackCallsInRun.get(), "Hot run() must delegate depth fallback to shared cold helper");
+            assertEquals(0, indyCountInRun.get(), "Static PLAIN calls must emit ZERO INVOKEDYNAMIC");
             assertEquals(40, enterCallsInRun.get(), "Expected 40 enterCall calls in run()");
             assertEquals(40, exitCallsInRun.get(), "Expected 40 exitCall calls in run()");
             int runBytes = art.methodBytecodeSizes().getOrDefault("run", Integer.MAX_VALUE);
             assertTrue(runBytes < 3000,
-                    "40 sequential calls with lean callDepth should stay compact (< 3000 B vs ~4400 B previously), got: " + runBytes);
+                    "40 sequential calls with lean PlainCallSlot + callDepth should stay compact (< 3000 B), got: " + runBytes);
 
             MockWorld w = new MockWorld();
             MockEntity p = w.spawnEntity("minecraft:player", "P", 0, 64, 0);

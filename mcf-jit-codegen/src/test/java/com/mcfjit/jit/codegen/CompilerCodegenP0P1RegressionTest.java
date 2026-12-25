@@ -414,14 +414,51 @@ final class CompilerCodegenP0P1RegressionTest {
                 IrPassPipeline.none(), false, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
             McfBytecodeCompiler.CompiledArtifact art = compiler.compileFunction(caller, pack, lowerer, ea, cl, engine);
             HiddenClassLoader.verifyBytecode(art.bytecode());
+            long plainSlotEntries = 0;
             long mcsEntries = 0;
             for (int i = 0; i < art.constPool().size(); i++) {
-                if (art.constPool().get(i) instanceof MutableCallSite) {
+                Object entry = art.constPool().get(i);
+                if (entry instanceof com.mcfjit.jit.abi.PlainCallSlot) {
+                    plainSlotEntries++;
+                } else if (entry instanceof MutableCallSite) {
                     mcsEntries++;
                 }
             }
-            assertEquals(1, mcsEntries,
-                    "120 repeated calls to the same target MUST share 1 MutableCallSite ConstPool entry (not 120!)");
+            assertEquals(1, plainSlotEntries,
+                    "120 repeated static PLAIN calls to the same target MUST share 1 PlainCallSlot ConstPool entry (not 120!)");
+            assertEquals(0, mcsEntries,
+                    "Static PLAIN calls with PlainCallSlot resolver MUST emit ZERO MutableCallSite entries");
+
+            // Structured macro calls continue sharing 1 MutableCallSite across repeated calls!
+            ResourceId macroId = ResourceId.of("cg", "macro_leaf");
+            ResourceId macroCallerId = ResourceId.of("cg", "many_macro_calls");
+            IrFunction macroLeaf = new IrFunction(macroId, FunctionKind.STRUCTURED_MACRO,
+                    List.of(new MacroParamSchema("k", MacroParamSchema.MacroParamType.INT)),
+                    Region.of(new IrOp.WriteState(new StateLoc.Score(ScoreSlot.dummyNamed("#m", "s")),
+                            new Expr.MacroArg("k", ValueType.INT), false, 1)),
+                    ConstPool.EMPTY);
+            List<IrOp> macroCalls = new ArrayList<>();
+            for (int i = 0; i < 40; i++) {
+                macroCalls.add(new IrOp.Call(
+                        new Callee.ParamMacro(macroId, List.of("k"), null, null, null, null),
+                        List.of(Expr.Const.ofInt(i)), i, i + 1));
+            }
+            IrFunction macroCaller = new IrFunction(macroCallerId, FunctionKind.PLAIN, List.of(),
+                    new Region(macroCalls), ConstPool.EMPTY);
+            IrPack macroPack = IrPack.builder().dummyObjective("s").addFunction(macroLeaf).addFunction(macroCaller).build();
+            EffectAnalyzer mea = new EffectAnalyzer(macroPack);
+            ContextLivenessAnalysis mcl = new ContextLivenessAnalysis(macroPack, mea);
+            McfBytecodeCompiler.CompiledArtifact macroArt =
+                    compiler.compileFunction(macroCaller, macroPack, lowerer, mea, mcl, engine);
+            HiddenClassLoader.verifyBytecode(macroArt.bytecode());
+            long macroMcsEntries = 0;
+            for (int i = 0; i < macroArt.constPool().size(); i++) {
+                if (macroArt.constPool().get(i) instanceof MutableCallSite) {
+                    macroMcsEntries++;
+                }
+            }
+            assertEquals(1, macroMcsEntries,
+                    "40 repeated structured macro calls to the same target MUST share 1 MutableCallSite ConstPool entry");
         }
     }
 }

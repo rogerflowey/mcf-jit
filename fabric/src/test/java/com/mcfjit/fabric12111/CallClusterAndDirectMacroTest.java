@@ -451,6 +451,92 @@ class CallClusterAndDirectMacroTest {
         assertFalse(mgr.runtime().hasDirectMacroOverride(macroId));
     }
 
+    @Test
+    void nonRootHotHubAutoClustersAndPlainCallSlotSwapsCleanlyOnServerJitManager() throws Exception {
+        MinecraftServer srv = newStubServer();
+        ServerScoreboard sb = new ServerScoreboard(srv) {
+            @Override public void onPlayerRemoved(ScoreHolder holder) {}
+            @Override public void onPlayerScoreRemoved(ScoreHolder holder, Objective obj) {}
+        };
+        sb.addObjective("s", ObjectiveCriteria.DUMMY, Component.literal("s"),
+                ObjectiveCriteria.RenderType.INTEGER, false, null);
+        setField(srv, MinecraftServer.class, "scoreboard", sb);
+
+        StubScoreLevel level = alloc(StubScoreLevel.class);
+        level.stubServer = srv;
+        level.stubScoreboard = sb;
+        //? if >=1.21.4 {
+        level.rules = new net.minecraft.world.level.gamerules.GameRules(
+                net.minecraft.world.flag.FeatureFlags.VANILLA_SET);
+        //? } else {
+        //level.rules = new net.minecraft.world.level.gamerules.GameRules();
+        //? }
+
+        StringBuilder subSrc = new StringBuilder();
+        for (int i = 0; i < 35; i++) {
+            subSrc.append("execute if score #flag s matches 1 run scoreboard players set #spad")
+                    .append(i % 20).append(" s ").append(i).append('\n');
+        }
+        subSrc.append("scoreboard players add #hub_sum s 4\n");
+
+        StringBuilder hubSrc = new StringBuilder();
+        for (int i = 0; i < 35; i++) {
+            hubSrc.append("execute if score #flag s matches 1 run scoreboard players set #hpad")
+                    .append(i % 20).append(" s ").append(i).append('\n');
+        }
+        hubSrc.append("function hub_fab:sub\n");
+        hubSrc.append("scoreboard players add #hub_sum s 1\n");
+
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("hub_fab:sub", subSrc.toString())
+                .function("hub_fab:hub", hubSrc.toString())
+                .function("hub_fab:root", """
+                        scoreboard players set #flag s 1
+                        function hub_fab:hub
+                        """)
+                .build();
+
+        ResourceId rootId = ResourceId.parse("hub_fab:root");
+        ResourceId hubId = ResourceId.parse("hub_fab:hub");
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+        mgr.runtime().setTier2ClusterThreshold(6);
+        mgr.runtime().reload(
+                LazyFunctionProvider.fromStaticPack(pack),
+                (id, isMacro, st, lv, ex, x, y, z, yaw, pitch, flags, args) -> {
+                    int delta = id.equals(hubId) ? 5 : 4;
+                    ScoreRuntimeOps.setNamedScore(lv, "#hub_sum", "s",
+                            ScoreRuntimeOps.getNamedScore(lv, "#hub_sum", "s") + delta);
+                });
+
+        // Pre-compile root & hub (block root from clustering so hub runs via PlainCallSlot!)
+        mgr.runtime().compileNow(hubId, false);
+        mgr.runtime().compileNow(rootId, false);
+        // Run hub via root until hub auto-clusters at threshold=6 (root itself runs 5 ticks before clustering,
+        // so invoke hub twice inside a tick or compile root after 1 tick; simpler: call root 8 times with root
+        // already compiled, verifying hub also arms PlainCallSlot cleanly!)
+        CommandFunction<CommandSourceStack> rootFn = new PlainTextFunction<>(McIds.parse("hub_fab:root"), List.of());
+        CommandSourceStack sender = makeSource(level, srv, true);
+
+        for (int tick = 1; tick <= 8; tick++) {
+            assertEquals(ExecOutcome.EXECUTED_OK, mgr.tryExecuteEntry(rootFn, sender, null, null));
+            if (tick == 6) {
+                assertTrue(mgr.awaitPendingCompilations(10_000L));
+            }
+        }
+        assertTrue(mgr.awaitPendingCompilations(10_000L));
+        assertTrue(mgr.runtime().isClusterSlot(rootId));
+        assertEquals(8 * 5, ScoreRuntimeOps.getNamedScore(level, "#hub_sum", "s"));
+
+        // Verify disable/enable toggles PlainCallSlot.activeEntry cleanly
+        var rootSlot = mgr.runtime().resolvePlainCallSlot(rootId);
+        assertNotNull(rootSlot.activeEntry);
+        mgr.setEnabled(false);
+        assertNull(rootSlot.activeEntry);
+        mgr.setEnabled(true);
+        assertNotNull(rootSlot.activeEntry);
+    }
+
     private static void setMacroArgs(CommandStorage storage, Object argsId, String op, int v) {
         CompoundTag root = new CompoundTag();
         CompoundTag p = new CompoundTag();

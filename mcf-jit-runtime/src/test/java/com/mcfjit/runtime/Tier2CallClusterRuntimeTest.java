@@ -435,4 +435,213 @@ class Tier2CallClusterRuntimeTest {
             assertTrue(observedArgs.isEmpty(), "Macro must execute directly in JIT without fallback!");
         }
     }
+
+    @Test
+    void nonRootHotHubBehindOpaqueBarrierAutoClustersAndArmsMonomorphicPlainCallSlot() throws Throwable {
+        ResourceId rootId = ResourceId.parse("hub:root");
+        ResourceId bridgeId = ResourceId.parse("hub:opaque_bridge");
+        ResourceId hubId = ResourceId.parse("hub:equip_hub");
+        ResourceId subAId = ResourceId.parse("hub:sub_a");
+        ResourceId subBId = ResourceId.parse("hub:sub_b");
+
+        // opaque_bridge contains an opaque barrier, so root's cluster stops BEFORE opaque_bridge,
+        // leaving hub:equip_hub as an external non-root hub called every tick via PlainCallSlot!
+        IrFunction subBFn = new IrFunction(subBId, FunctionKind.PLAIN, List.of(),
+                Region.of(new IrOp.WriteState(new StateLoc.Score(ScoreSlot.dummyNamed("#v", "s")),
+                        new Expr.Binary(Expr.BinaryOp.ADD,
+                                new Expr.Load(new StateLoc.Score(ScoreSlot.dummyNamed("#v", "s")), ValueType.INT),
+                                Expr.Const.ofInt(5), ValueType.INT),
+                        false, 1)),
+                ConstPool.EMPTY);
+        IrFunction subAFn = new IrFunction(subAId, FunctionKind.PLAIN, List.of(),
+                Region.of(
+                        new IrOp.WriteState(new StateLoc.Score(ScoreSlot.dummyNamed("#v", "s")),
+                                new Expr.Binary(Expr.BinaryOp.ADD,
+                                        new Expr.Load(new StateLoc.Score(ScoreSlot.dummyNamed("#v", "s")), ValueType.INT),
+                                        Expr.Const.ofInt(3), ValueType.INT),
+                                false, 1),
+                        new IrOp.Call(new Callee.Direct(subBId), List.of(), 0, 2)
+                ),
+                ConstPool.EMPTY);
+        IrFunction hubFn = new IrFunction(hubId, FunctionKind.PLAIN, List.of(),
+                Region.of(
+                        new IrOp.WriteState(new StateLoc.Score(ScoreSlot.dummyNamed("#v", "s")),
+                                new Expr.Binary(Expr.BinaryOp.ADD,
+                                        new Expr.Load(new StateLoc.Score(ScoreSlot.dummyNamed("#v", "s")), ValueType.INT),
+                                        Expr.Const.ofInt(2), ValueType.INT),
+                                false, 1),
+                        new IrOp.Call(new Callee.Direct(subAId), List.of(), 0, 2)
+                ),
+                ConstPool.EMPTY);
+        IrFunction bridgeFn = new IrFunction(bridgeId, FunctionKind.PLAIN, List.of(),
+                Region.of(
+                        new IrOp.Intrinsic(OpRegistry.VANILLA_ACTION_CMD,
+                                List.of(Expr.Const.ofObj((java.util.function.BiConsumer<JitExecState, MockWorld>) (st, w) -> {}),
+                                        Expr.FALSE, Expr.Const.ofObj(EffectSummary.OPAQUE_BARRIER)),
+                                -1, 1),
+                        new IrOp.Call(new Callee.Direct(hubId), List.of(), 0, 2)
+                ),
+                ConstPool.EMPTY);
+        IrFunction rootFn = new IrFunction(rootId, FunctionKind.PLAIN, List.of(),
+                Region.of(new IrOp.Call(new Callee.Direct(bridgeId), List.of(), 0, 1)),
+                ConstPool.EMPTY);
+
+        IrPack pack = IrPack.builder()
+                .dummyObjective("s")
+                .addFunction(rootFn)
+                .addFunction(bridgeFn)
+                .addFunction(hubFn)
+                .addFunction(subAFn)
+                .addFunction(subBFn)
+                .build();
+
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                nonInlineConfig(1, false),
+                LazyFunctionProvider.fromStaticPack(pack),
+                (fnId, isMacro, st, w, e, x, y, z, yaw, pitch, fl, args) -> {},
+                CompilationListener.NOOP,
+                6)) {
+            MockWorld world = new MockWorld();
+            MockEntity player = world.spawnEntity("minecraft:player", "P", 0, 64, 0);
+
+            // Run 10 ticks via root: hub:equip_hub is NEVER called as a top-level entry, ONLY via compiled bridgeFn!
+            for (int tick = 1; tick <= 10; tick++) {
+                JitExecState st = rt.borrowState();
+                st.remainingQuota = 10_000;
+                assertEquals(ExecOutcome.EXECUTED_OK, rt.tryExecute(rootId, st, world, player, 0, 64, 0, 0f, 0f, 0));
+                rt.releaseState(st);
+                if (tick == 6 || tick == 7) {
+                    assertTrue(rt.awaitPendingCompilations(5_000L));
+                }
+            }
+            assertTrue(rt.awaitPendingCompilations(5_000L));
+
+            assertTrue(rt.isClusterSlot(hubId),
+                    "Non-root hot hub called via PlainCallSlot MUST accumulate invocations and auto-promote to Tier-2 Call-Cluster!");
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_2_SPECIALIZED, rt.tierOf(hubId, false));
+            var hubSlot = rt.resolvePlainCallSlot(hubId);
+            assertNotNull(hubSlot.activeEntry, "Promoted hub PlainCallSlot MUST have non-null activeEntry");
+            assertTrue(hubSlot.activeEntry.getClass().getName().contains("GenCluster$"),
+                    "Hub PlainCallSlot.activeEntry MUST point directly to the Tier-2 Call-Cluster instance!");
+            assertEquals(10 * 10, world.getScore("#v", "s"), "All 10 ticks must accumulate exact score 100");
+
+            // setEnabled(false) must immediately clear PlainCallSlot.activeEntry, and setEnabled(true) restores it!
+            rt.setEnabled(false);
+            assertNull(hubSlot.activeEntry, "setEnabled(false) MUST clear PlainCallSlot.activeEntry");
+            rt.setEnabled(true);
+            assertNotNull(hubSlot.activeEntry, "setEnabled(true) MUST restore PlainCallSlot.activeEntry");
+            assertTrue(hubSlot.activeEntry.getClass().getName().contains("GenCluster$"));
+
+            // /reload clears activeEntry and unloads the cluster HiddenClass cleanly
+            WeakReference<Class<?>> hubClusterRef = new WeakReference<>(hubSlot.activeEntry.getClass());
+            rt.reload(LazyFunctionProvider.fromStaticPack(pack));
+            assertNull(hubSlot.activeEntry, "/reload MUST clear PlainCallSlot.activeEntry");
+            for (int i = 0; i < 8 && hubClusterRef.get() != null; i++) {
+                System.gc();
+                Thread.sleep(20);
+            }
+            assertNull(hubClusterRef.get(), "Retired non-root hub cluster HiddenClass MUST unload on GC after /reload");
+        }
+    }
+
+    @Test
+    void coldBranchPruningExcludesNeverExecutedBranchFromClusterAndDummyObjectiveAssumptions() throws Throwable {
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("hot_obj")
+                .dummyObjective("dead_obj")
+                .function("cbp:hot_leaf", "scoreboard players add #h hot_obj 1\n")
+                .function("cbp:dead_leaf", "scoreboard players add #d dead_obj 1\n")
+                .function("cbp:root", """
+                        function cbp:hot_leaf
+                        execute if score #never hot_obj matches 999 run function cbp:dead_leaf
+                        """)
+                .build();
+
+        ResourceId rootId = ResourceId.parse("cbp:root");
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                nonInlineConfig(1, false),
+                LazyFunctionProvider.fromStaticPack(pack),
+                (fnId, isMacro, st, w, e, x, y, z, yaw, pitch, fl, args) -> {},
+                CompilationListener.NOOP,
+                16)) {
+            MockWorld world = new MockWorld();
+            MockEntity player = world.spawnEntity("minecraft:player", "P", 0, 64, 0);
+
+            for (int tick = 1; tick <= 17; tick++) {
+                JitExecState st = rt.borrowState();
+                st.remainingQuota = 10_000;
+                assertEquals(ExecOutcome.EXECUTED_OK, rt.tryExecute(rootId, st, world, player, 0, 64, 0, 0f, 0f, 0));
+                rt.releaseState(st);
+                if (tick == 16) {
+                    assertTrue(rt.awaitPendingCompilations(5_000L));
+                }
+            }
+            assertTrue(rt.awaitPendingCompilations(5_000L));
+            assertTrue(rt.isClusterSlot(rootId));
+            assertEquals(17, world.getScore("#h", "hot_obj"));
+            assertEquals(0, world.getScore("#d", "dead_obj"));
+
+            // Dead branch was pruned at rootInvocations >= 16 -> changing dead_obj MUST NOT invalidate root's cluster!
+            assertEquals(0, rt.invalidateObjectiveAssumption("dead_obj", "recreated"),
+                    "Pruned cold dead branch must NOT poison cluster's assumedDummyObjectives");
+            assertTrue(rt.isClusterSlot(rootId));
+
+            // Changing hot_obj MUST invalidate root's cluster!
+            assertTrue(rt.invalidateObjectiveAssumption("hot_obj", "recreated") >= 1);
+            assertFalse(rt.isClusterSlot(rootId));
+        }
+    }
+
+    @Test
+    void macroCallSiteWithoutSwitchPointWrapperResetsCleanlyOnDisableObjectiveDeoptAndReload() throws Throwable {
+        IrPack packV1 = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("m")
+                .function("mcsp:mfn", "$scoreboard players add #v m $(x)\n")
+                .function("mcsp:caller", "function mcsp:mfn {x:5}\n")
+                .build();
+        IrPack packV2 = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("m")
+                .function("mcsp:mfn", "$scoreboard players add #v m 100\n")
+                .function("mcsp:caller", "function mcsp:mfn {x:5}\n")
+                .build();
+
+        ResourceId macroId = ResourceId.parse("mcsp:mfn");
+        ResourceId callerId = ResourceId.parse("mcsp:caller");
+        AtomicInteger tier0Hits = new AtomicInteger();
+
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                nonInlineConfig(1, false),
+                LazyFunctionProvider.fromStaticPack(packV1),
+                (fnId, isMacro, st, w, e, x, y, z, yaw, pitch, fl, args) -> {
+                    if (fnId.equals(macroId)) tier0Hits.incrementAndGet();
+                })) {
+            rt.compileNow(macroId, true);
+            rt.compileNow(callerId, false);
+            MockWorld w = new MockWorld();
+            MockEntity p = w.spawnEntity("minecraft:player", "P", 0, 64, 0);
+
+            JitExecState st = rt.borrowState();
+            assertEquals(ExecOutcome.EXECUTED_OK, rt.tryExecute(callerId, st, w, p, 0, 64, 0, 0f, 0f, 0));
+            assertEquals(5, w.getScore("#v", "m"));
+            assertEquals(0, tier0Hits.get());
+
+            // Disable -> macro callsite resets immediately to trampoline (Tier-0 fallback) even via dynamicInvoker!
+            rt.setEnabled(false);
+            rt.dynamicInvoker(macroId, true).invoke(st, w, p, 0.0, 64.0, 0.0, 0f, 0f, 0, new Object[]{5});
+            assertEquals(1, tier0Hits.get(), "Disabled macro callsite MUST hit Tier-0 trampoline immediately");
+            assertEquals(5, w.getScore("#v", "m"));
+
+            // Re-enable -> restores compiled macro callsite cleanly!
+            rt.setEnabled(true);
+            assertEquals(ExecOutcome.EXECUTED_OK, rt.tryExecute(callerId, st, w, p, 0, 64, 0, 0f, 0f, 0));
+            assertEquals(10, w.getScore("#v", "m"));
+            assertEquals(1, tier0Hits.get());
+
+            // /reload to packV2 -> resets macro callsite & executes v2 (+100) cleanly!
+            rt.reload(LazyFunctionProvider.fromStaticPack(packV2));
+            assertEquals(ExecOutcome.EXECUTED_OK, rt.tryExecute(callerId, st, w, p, 0, 64, 0, 0f, 0f, 0));
+            assertEquals(110, w.getScore("#v", "m"));
+            rt.releaseState(st);
+        }
+    }
 }
