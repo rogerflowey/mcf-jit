@@ -241,6 +241,7 @@ class CodexP1Mc26FabricRegressionTest {
 
         @Override
         public void saveWithoutId(ValueOutput output) {
+            output.store("Pos", Vec3.CODEC, position() != null ? position() : Vec3.ZERO);
             if (customSaved != null) {
                 for (String k : customSaved.keySet()) {
                     Tag t = customSaved.get(k);

@@ -91,7 +91,8 @@ public final class FilteringCompoundTag extends CompoundTag {
      * {@code key}. For plain Vanilla {@link CompoundTag} instances, returns {@code false} in ~1 ns.
      */
     public static boolean shouldSkipKey(CompoundTag nbt, String key) {
-        return nbt instanceof FilteringCompoundTag f && !f.wants(key);
+        return (nbt instanceof FilteringCompoundTag f && !f.wants(key))
+                || (nbt instanceof ExcludingCompoundTag e && e.isExcluded(key));
     }
 
     /**

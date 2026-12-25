@@ -27,6 +27,8 @@ public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
     private static final String POST_1205_ENCH_FULL_NAME = MIXIN_PREFIX + POST_1205_ENCH_SIMPLE_NAME;
     private static final String POST_1205_CUSTOM_DATA_SIMPLE_NAME = "AccessorCustomDataTag";
     private static final String POST_1205_CUSTOM_DATA_FULL_NAME = MIXIN_PREFIX + POST_1205_CUSTOM_DATA_SIMPLE_NAME;
+    private static final String POST_1205_CONTAINER_INVOKER_SIMPLE_NAME = "InvokerBaseContainerBlockEntity";
+    private static final String POST_1205_CONTAINER_INVOKER_FULL_NAME = MIXIN_PREFIX + POST_1205_CONTAINER_INVOKER_SIMPLE_NAME;
     private static final String POST_1216_ENTITY_CUSTOM_DATA_SIMPLE_NAME = "AccessorEntityCustomData";
     private static final String POST_1216_ENTITY_CUSTOM_DATA_FULL_NAME = MIXIN_PREFIX + POST_1216_ENTITY_CUSTOM_DATA_SIMPLE_NAME;
     private static final String PRE_1216_MARKER_DATA_SIMPLE_NAME = "AccessorMarkerData";
@@ -66,7 +68,9 @@ public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
         if (POST_1216_FULL_NAME.equals(mixinClassName) || POST_1216_ENTITY_CUSTOM_DATA_FULL_NAME.equals(mixinClassName)) {
             return this.isPost1216 && hasClassResource(mixinClassName);
         }
-        if (POST_1205_ENCH_FULL_NAME.equals(mixinClassName) || POST_1205_CUSTOM_DATA_FULL_NAME.equals(mixinClassName)) {
+        if (POST_1205_ENCH_FULL_NAME.equals(mixinClassName)
+                || POST_1205_CUSTOM_DATA_FULL_NAME.equals(mixinClassName)
+                || POST_1205_CONTAINER_INVOKER_FULL_NAME.equals(mixinClassName)) {
             return this.isPost1205 && hasClassResource(mixinClassName);
         }
         return true;
@@ -90,6 +94,7 @@ public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
         if (this.isPost1205) {
             extra.add(POST_1205_ENCH_SIMPLE_NAME);
             extra.add(POST_1205_CUSTOM_DATA_SIMPLE_NAME);
+            extra.add(POST_1205_CONTAINER_INVOKER_SIMPLE_NAME);
         }
         return extra.isEmpty() ? null : extra;
     }

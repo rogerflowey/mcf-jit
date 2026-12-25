@@ -39,6 +39,8 @@ if (isPre1216) {
     }
     tasks.named<JavaCompile>("compileJava") {
         exclude("com/mcfjit/turbo/nbt/FilteringValueOutput.java")
+        exclude("com/mcfjit/turbo/nbt/ExcludingValueOutput.java")
+        exclude("com/mcfjit/turbo/nbt/PatchingValueInput.java")
         exclude("com/mcfjit/turbo/nbt/NoOpValueOutput.java")
         if (isPre1205) {
             exclude("com/mcfjit/turbo/mixin/AccessorEnchantmentsPredicate.java")

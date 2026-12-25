@@ -5,7 +5,11 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 //? if >=1.21.6 {
 import com.mcfjit.turbo.nbt.FilteringValueOutput;
+import com.mcfjit.turbo.nbt.PatchingValueInput;
+import com.mcfjit.turbo.nbt.SelectiveNbtKeys;
+import net.minecraft.world.entity.EntityEquipment;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
+import net.minecraft.world.level.storage.ValueInput;
 import net.minecraft.world.level.storage.ValueOutput;
 import java.util.List;
 //? } else {
@@ -56,6 +60,12 @@ public abstract class MixinLivingEntityFilterGuard {
     @Shadow
     @Final
     private Map<Holder<MobEffect>, MobEffectInstance> activeEffects;
+
+    //? if >=1.21.6 {
+    @Shadow
+    @Final
+    protected EntityEquipment equipment;
+    //? }
 
     //? if >=1.21.6 {
     @WrapOperation(
@@ -111,6 +121,43 @@ public abstract class MixinLivingEntityFilterGuard {
             return true;
         }
         return original.call(instance);
+    }
+
+    @WrapOperation(
+            method = "readAdditionalSaveData(Lnet/minecraft/world/level/storage/ValueInput;)V",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Ljava/util/Map;clear()V"
+            )
+    )
+    private void dpturbo$preserveActiveEffectsOnPatchLoad(
+            Map<?, ?> instance,
+            Operation<Void> original,
+            @Local(argsOnly = true) ValueInput input
+    ) {
+        if (instance == this.activeEffects && PatchingValueInput.shouldSkipBit(input, SelectiveNbtKeys.BIT_ACTIVE_EFFECTS)) {
+            return;
+        }
+        original.call(instance);
+    }
+
+    @WrapOperation(
+            method = "readAdditionalSaveData(Lnet/minecraft/world/level/storage/ValueInput;)V",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/world/entity/EntityEquipment;setAll(Lnet/minecraft/world/entity/EntityEquipment;)V"
+            )
+    )
+    private void dpturbo$preserveEquipmentOnPatchLoad(
+            EntityEquipment instance,
+            EntityEquipment source,
+            Operation<Void> original,
+            @Local(argsOnly = true) ValueInput input
+    ) {
+        if (instance == this.equipment && PatchingValueInput.shouldSkipBit(input, SelectiveNbtKeys.BIT_EQUIPMENT)) {
+            return;
+        }
+        original.call(instance, source);
     }
     //? } else {
     //@WrapOperation(

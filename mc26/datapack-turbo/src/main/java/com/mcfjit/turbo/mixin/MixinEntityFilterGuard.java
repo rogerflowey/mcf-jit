@@ -4,8 +4,14 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mcfjit.turbo.nbt.FilteringValueOutput;
+import com.mcfjit.turbo.nbt.PatchingValueInput;
+import com.mcfjit.turbo.nbt.SelectiveNbtKeys;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.component.CustomData;
+import net.minecraft.world.level.storage.ValueInput;
 import net.minecraft.world.level.storage.ValueOutput;
 import net.minecraft.world.entity.Entity;
+import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -56,5 +62,59 @@ public abstract class MixinEntityFilterGuard {
             return false;
         }
         return original.call(instance);
+    }
+
+    @WrapOperation(
+            method = "load(Lnet/minecraft/world/level/storage/ValueInput;)V",
+            at = @At(value = "INVOKE", target = "Ljava/util/Set;clear()V")
+    )
+    private void dpturbo$preserveTagsOnPatchLoad(
+            Set<?> instance,
+            Operation<Void> original,
+            @Local(argsOnly = true) ValueInput input
+    ) {
+        if (instance == this.tags && PatchingValueInput.shouldSkipBit(input, SelectiveNbtKeys.BIT_TAGS)) {
+            return;
+        }
+        original.call(instance);
+    }
+
+    @WrapOperation(
+            method = "load(Lnet/minecraft/world/level/storage/ValueInput;)V",
+            at = @At(
+                    value = "FIELD",
+                    target = "Lnet/minecraft/world/entity/Entity;customData:Lnet/minecraft/world/item/component/CustomData;",
+                    opcode = Opcodes.PUTFIELD
+            )
+    )
+    private void dpturbo$preserveCustomDataOnPatchLoad(
+            Entity instance,
+            CustomData value,
+            Operation<Void> original,
+            @Local(argsOnly = true) ValueInput input
+    ) {
+        if (PatchingValueInput.shouldSkipBit(input, SelectiveNbtKeys.BIT_DATA)) {
+            return;
+        }
+        original.call(instance, value);
+    }
+
+    @WrapOperation(
+            method = "load(Lnet/minecraft/world/level/storage/ValueInput;)V",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/world/entity/Entity;setCustomName(Lnet/minecraft/network/chat/Component;)V"
+            )
+    )
+    private void dpturbo$preserveCustomNameOnPatchLoad(
+            Entity instance,
+            Component value,
+            Operation<Void> original,
+            @Local(argsOnly = true) ValueInput input
+    ) {
+        if (PatchingValueInput.shouldSkipBit(input, SelectiveNbtKeys.BIT_CUSTOM_NAME)) {
+            return;
+        }
+        original.call(instance, value);
     }
 }

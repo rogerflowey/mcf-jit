@@ -4,13 +4,17 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mcfjit.turbo.nbt.FilteringValueOutput;
+import com.mcfjit.turbo.nbt.PatchingValueInput;
+import com.mcfjit.turbo.nbt.SelectiveNbtKeys;
 import net.minecraft.core.Holder;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.entity.EntityEquipment;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.Brain;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeMap;
+import net.minecraft.world.level.storage.ValueInput;
 import net.minecraft.world.level.storage.ValueOutput;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -34,6 +38,10 @@ public abstract class MixinLivingEntityFilterGuard {
     @Shadow
     @Final
     private Map<Holder<MobEffect>, MobEffectInstance> activeEffects;
+
+    @Shadow
+    @Final
+    protected EntityEquipment equipment;
 
     @WrapOperation(
             method = "addAdditionalSaveData(Lnet/minecraft/world/level/storage/ValueOutput;)V",
@@ -87,5 +95,42 @@ public abstract class MixinLivingEntityFilterGuard {
             return true;
         }
         return original.call(instance);
+    }
+
+    @WrapOperation(
+            method = "readAdditionalSaveData(Lnet/minecraft/world/level/storage/ValueInput;)V",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Ljava/util/Map;clear()V"
+            )
+    )
+    private void dpturbo$preserveActiveEffectsOnPatchLoad(
+            Map<?, ?> instance,
+            Operation<Void> original,
+            @Local(argsOnly = true) ValueInput input
+    ) {
+        if (instance == this.activeEffects && PatchingValueInput.shouldSkipBit(input, SelectiveNbtKeys.BIT_ACTIVE_EFFECTS)) {
+            return;
+        }
+        original.call(instance);
+    }
+
+    @WrapOperation(
+            method = "readAdditionalSaveData(Lnet/minecraft/world/level/storage/ValueInput;)V",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/world/entity/EntityEquipment;setAll(Lnet/minecraft/world/entity/EntityEquipment;)V"
+            )
+    )
+    private void dpturbo$preserveEquipmentOnPatchLoad(
+            EntityEquipment instance,
+            EntityEquipment source,
+            Operation<Void> original,
+            @Local(argsOnly = true) ValueInput input
+    ) {
+        if (instance == this.equipment && PatchingValueInput.shouldSkipBit(input, SelectiveNbtKeys.BIT_EQUIPMENT)) {
+            return;
+        }
+        original.call(instance, source);
     }
 }

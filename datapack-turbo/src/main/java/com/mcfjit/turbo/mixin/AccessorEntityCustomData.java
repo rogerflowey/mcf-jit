@@ -16,6 +16,9 @@ public interface AccessorEntityCustomData {
 
     @Accessor("customData")
     CustomData dpturbo$getCustomData();
+
+    @Accessor("customData")
+    void dpturbo$setCustomData(CustomData customData);
 }
 //? } else {
 ///** Pre-1.21.6 placeholder (gated off by {@link DatapackTurboMixinPlugin}). */

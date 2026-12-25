@@ -77,7 +77,8 @@ class DatapackTurboMixinConfigTest {
                 "MixinPlayerValueOutputFilterGuard",
                 "AccessorEntityCustomData",
                 "AccessorEnchantmentsPredicate",
-                "AccessorCustomDataTag"), dynamicMixins);
+                "AccessorCustomDataTag",
+                "InvokerBaseContainerBlockEntity"), dynamicMixins);
         assertTrue(plugin.shouldApplyMixin(
                 "net.minecraft.world.entity.player.Player",
                 "com.mcfjit.turbo.mixin.MixinPlayerValueOutputFilterGuard"));
@@ -101,7 +102,8 @@ class DatapackTurboMixinConfigTest {
         //        "MixinPlayerFilterGuard",
         //        "AccessorMarkerData",
         //        "AccessorEnchantmentsPredicate",
-        //        "AccessorCustomDataTag"), dynamicMixins);
+        //        "AccessorCustomDataTag",
+        //        "InvokerBaseContainerBlockEntity"), dynamicMixins);
         //assertTrue(plugin.shouldApplyMixin(
         //        "net.minecraft.world.entity.player.Player",
         //        "com.mcfjit.turbo.mixin.MixinPlayerFilterGuard"));
