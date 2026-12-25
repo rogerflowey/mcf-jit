@@ -23,6 +23,8 @@ import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ContextChain;
 import com.mojang.brigadier.context.ParsedCommandNode;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import net.minecraft.advancements.AdvancementHolder;
+import net.minecraft.advancements.AdvancementProgress;
 import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSigningContext;
 import net.minecraft.commands.CommandSource;
@@ -31,26 +33,41 @@ import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityAnchorArgument;
 import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.commands.arguments.ResourceArgument;
+//? if >=1.20.5 {
+import net.minecraft.commands.arguments.ResourceOrIdArgument;
+//? } else {
+//import net.minecraft.world.level.storage.loot.LootDataType;
+//? }
+//? if >=1.21.2 {
+import net.minecraft.resources.ResourceKey;
+//? }
 import net.minecraft.commands.arguments.coordinates.Coordinates;
 import net.minecraft.commands.arguments.coordinates.LocalCoordinates;
 import net.minecraft.commands.arguments.coordinates.WorldCoordinate;
 import net.minecraft.commands.arguments.coordinates.WorldCoordinates;
+import net.minecraft.commands.arguments.item.ItemInput;
 import net.minecraft.commands.arguments.item.ItemPredicateArgument;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.core.Holder;
 import net.minecraft.core.particles.ParticleOptions;
+import net.minecraft.network.protocol.game.ClientboundStopSoundPacket;
+import net.minecraft.server.PlayerAdvancements;
 import net.minecraft.server.bossevents.CustomBossEvent;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.Container;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.SlotAccess;
 import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeMap;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.storage.CommandStorage;
+import net.minecraft.world.level.storage.loot.functions.LootItemFunction;
 import net.minecraft.commands.execution.CommandQueueEntry;
 import net.minecraft.commands.execution.CustomCommandExecutor;
 import net.minecraft.commands.execution.EntryAction;
@@ -591,6 +608,224 @@ public final class CommandDispatchRuntimeOps {
     }
 
     /**
+     * Link-time pre-bound entity selector wrapper for {@link DirectNativeLeaf} commands.
+     * Routes bare {@code @s} and supported {@code @e/@a/@p/@r/@n} selectors through
+     * {@link SelectorRuntimeOps} (indexed entity lookup, zero {@code EntitySelector.findEntities}
+     * linear scan, zero {@code CommandSyntaxException} allocation), while falling back cleanly to
+     * Vanilla {@link EntitySelector} for player names, UUIDs, or unsupported selector options.
+     */
+    static final class FastLeafSelector {
+        private final EntitySelector vanilla;
+        private final boolean usesSelector;
+        private final boolean isBareSelf;
+        @Nullable private final SelectorRuntimeOps.CompiledSelector compiled;
+
+        private FastLeafSelector(
+                EntitySelector vanilla,
+                boolean isBareSelf,
+                @Nullable SelectorRuntimeOps.CompiledSelector compiled
+        ) {
+            this.vanilla = vanilla;
+            this.usesSelector = vanilla.usesSelector();
+            this.isBareSelf = isBareSelf;
+            this.compiled = compiled;
+        }
+
+        static FastLeafSelector bind(
+                CommandContext<CommandSourceStack> top,
+                List<ParsedCommandNode<CommandSourceStack>> nodes,
+                int nodeIdx,
+                EntitySelector vanilla
+        ) {
+            if (nodeIdx >= 0 && nodeIdx < nodes.size()) {
+                String rawSel = nodes.get(nodeIdx).getRange().get(top.getInput()).trim();
+                if ("@s".equals(rawSel)) {
+                    return new FastLeafSelector(vanilla, true, null);
+                }
+                if (rawSel.startsWith("@")) {
+                    SelectorPlan plan = SelectorPlan.parse(rawSel);
+                    if (plan != null) {
+                        SelectorRuntimeOps.CompiledSelector cs = SelectorRuntimeOps.buildCompiledSelectorForLeaf(plan);
+                        if (cs != null && cs.fastPath) {
+                            return new FastLeafSelector(vanilla, false, cs);
+                        }
+                    }
+                }
+            }
+            return new FastLeafSelector(vanilla, false, null);
+        }
+
+        boolean usesCompiledFastPath() {
+            return this.isBareSelf || this.compiled != null;
+        }
+
+        @Nullable
+        List<? extends Entity> findEntities(ServerLevel execLevel, CommandSourceStack css) {
+            if (this.usesSelector && !allowSelectors(css)) {
+                return null;
+            }
+            if (this.isBareSelf) {
+                Entity e = css.getEntity();
+                return e == null ? List.of() : List.of(e);
+            }
+            if (this.compiled != null) {
+                Vec3 pos = css.getPosition();
+                return SelectorRuntimeOps.selectEntitiesCompiled(
+                        execLevel, css.getEntity(), pos.x, pos.y, pos.z, this.compiled, false);
+            }
+            try {
+                return this.vanilla.findEntities(css);
+            } catch (CommandSyntaxException ex) {
+                return null;
+            }
+        }
+
+        @Nullable
+        Entity findSingleEntity(ServerLevel execLevel, CommandSourceStack css) {
+            if (this.usesSelector && !allowSelectors(css)) {
+                return null;
+            }
+            if (this.isBareSelf) {
+                return css.getEntity();
+            }
+            if (this.compiled != null) {
+                Vec3 pos = css.getPosition();
+                if (this.compiled.effectiveLimit == 1 || this.compiled.plan.base() == SelectorPlan.SelectorBase.SELF) {
+                    return SelectorRuntimeOps.selectSingleEntityCompiled(
+                            execLevel, css.getEntity(), pos.x, pos.y, pos.z, this.compiled);
+                }
+                List<Entity> found = SelectorRuntimeOps.selectEntitiesCompiled(
+                        execLevel, css.getEntity(), pos.x, pos.y, pos.z, this.compiled, false);
+                return found.size() == 1 ? found.get(0) : null;
+            }
+            try {
+                return this.vanilla.findSingleEntity(css);
+            } catch (CommandSyntaxException ex) {
+                return null;
+            }
+        }
+
+        @Nullable
+        List<ServerPlayer> findPlayers(ServerLevel execLevel, CommandSourceStack css) {
+            if (this.usesSelector && !allowSelectors(css)) {
+                return null;
+            }
+            if (this.isBareSelf) {
+                return css.getEntity() instanceof ServerPlayer sp ? List.of(sp) : List.of();
+            }
+            if (this.compiled != null) {
+                Vec3 pos = css.getPosition();
+                List<Entity> found = SelectorRuntimeOps.selectEntitiesCompiled(
+                        execLevel, css.getEntity(), pos.x, pos.y, pos.z, this.compiled, false);
+                int sz = found.size();
+                if (sz == 0) return List.of();
+                if (sz == 1) {
+                    return found.get(0) instanceof ServerPlayer sp ? List.of(sp) : List.of();
+                }
+                ArrayList<ServerPlayer> out = new ArrayList<>(sz);
+                for (int i = 0; i < sz; i++) {
+                    if (found.get(i) instanceof ServerPlayer sp) {
+                        out.add(sp);
+                    }
+                }
+                return out;
+            }
+            try {
+                return this.vanilla.findPlayers(css);
+            } catch (CommandSyntaxException ex) {
+                return null;
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface LootModifierResolver {
+        @Nullable LootItemFunction resolve(CommandSourceStack css);
+    }
+
+    @Nullable
+    private static LootModifierResolver extractLootModifierResolver(
+            CommandContext<CommandSourceStack> top, String argName
+    ) {
+        //? if >=1.20.5 {
+        Holder<LootItemFunction> holder = ResourceOrIdArgument.getLootModifier(top, argName);
+        if (holder == null) return null;
+        LootItemFunction fn = holder.value();
+        return css -> fn;
+        //? } else {
+        //net.minecraft.resources.ResourceLocation modId =
+        //        top.getArgument(argName, net.minecraft.resources.ResourceLocation.class);
+        //if (modId == null) return null;
+        //return css -> {
+        //    if (css.getServer() == null) return null;
+        //    return css.getServer().getLootData().getElement(LootDataType.MODIFIER, modId);
+        //};
+        //? }
+    }
+
+    private static boolean isValidSlotAccess(@Nullable SlotAccess sa) {
+        //? if >=1.21.11 {
+        return sa != null;
+        //? } else {
+        //return sa != null && sa != SlotAccess.NULL;
+        //? }
+    }
+
+    @Nullable
+    private static Container getLoadedBlockContainer(
+            ServerLevel execLevel, CommandSourceStack css, Coordinates posCoord
+    ) {
+        BlockPos pos = posCoord.getBlockPos(css);
+        if (!execLevel.hasChunkAt(pos) || !execLevel.isInWorldBounds(pos)) {
+            return null;
+        }
+        BlockEntity be = execLevel.getBlockEntity(pos);
+        return be instanceof Container c ? c : null;
+    }
+
+    private static boolean setBlockSlotSilent(
+            JitExecState state, ServerLevel execLevel, CommandSourceStack css,
+            Coordinates posCoord, int slot, ItemStack stack
+    ) {
+        Container c = getLoadedBlockContainer(execLevel, css, posCoord);
+        if (c == null || slot < 0 || slot >= c.getContainerSize()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return true;
+        }
+        c.setItem(slot, stack);
+        state.lastSuccess = true;
+        state.lastResult = 1;
+        return true;
+    }
+
+    private static boolean setEntitySlotsSilent(
+            JitExecState state, ServerLevel execLevel, CommandSourceStack css,
+            FastLeafSelector targetsSel, int slot, ItemStack stack
+    ) {
+        List<? extends Entity> targets = targetsSel.findEntities(execLevel, css);
+        if (targets == null || targets.isEmpty()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return true;
+        }
+        int count = 0;
+        for (int i = 0, sz = targets.size(); i < sz; i++) {
+            Entity e = targets.get(i);
+            SlotAccess sa = e.getSlot(slot);
+            if (isValidSlotAccess(sa) && sa.set(stack.copy())) {
+                count++;
+                if (e instanceof ServerPlayer sp) {
+                    sp.containerMenu.broadcastChanges();
+                }
+            }
+        }
+        state.lastSuccess = count > 0;
+        state.lastResult = count;
+        return true;
+    }
+
+    /**
      * Pre-extracts immutable parsed arguments ONCE at link time for hot silent RPG leaf commands,
      * eliminating per-call {@code CommandContext.getArgument} lookups and exception-as-control-flow
      * ({@code CommandSyntaxException} + {@code TranslatableContents} regex formatting).
@@ -607,19 +842,13 @@ public final class CommandDispatchRuntimeOps {
             if ("attribute".equals(root) && n >= 4) {
                 String sub = nodes.get(3).getNode().getName();
                 if ((n == 4 || n == 5) && "get".equals(sub)) {
-                    EntitySelector targetSel = top.getArgument("target", EntitySelector.class);
+                    FastLeafSelector targetSel = FastLeafSelector.bind(
+                            top, nodes, 1, top.getArgument("target", EntitySelector.class));
                     Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
                     double scale = n == 5 ? top.getArgument("scale", Double.class) : 1.0;
                     return (state, execLevel, css) -> {
                         if (!css.isSilent()) return false;
-                        Entity target;
-                        try {
-                            target = targetSel.findSingleEntity(css);
-                        } catch (CommandSyntaxException ex) {
-                            state.lastSuccess = false;
-                            state.lastResult = 0;
-                            return true;
-                        }
+                        Entity target = targetSel.findSingleEntity(execLevel, css);
                         if (!(target instanceof LivingEntity living) || !living.getAttributes().hasAttribute(attr)) {
                             state.lastSuccess = false;
                             state.lastResult = 0;
@@ -633,19 +862,13 @@ public final class CommandDispatchRuntimeOps {
                 if ("base".equals(sub) && n >= 5) {
                     String baseOp = nodes.get(4).getNode().getName();
                     if ((n == 5 || n == 6) && "get".equals(baseOp)) {
-                        EntitySelector targetSel = top.getArgument("target", EntitySelector.class);
+                        FastLeafSelector targetSel = FastLeafSelector.bind(
+                                top, nodes, 1, top.getArgument("target", EntitySelector.class));
                         Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
                         double scale = n == 6 ? top.getArgument("scale", Double.class) : 1.0;
                         return (state, execLevel, css) -> {
                             if (!css.isSilent()) return false;
-                            Entity target;
-                            try {
-                                target = targetSel.findSingleEntity(css);
-                            } catch (CommandSyntaxException ex) {
-                                state.lastSuccess = false;
-                                state.lastResult = 0;
-                                return true;
-                            }
+                            Entity target = targetSel.findSingleEntity(execLevel, css);
                             if (!(target instanceof LivingEntity living) || !living.getAttributes().hasAttribute(attr)) {
                                 state.lastSuccess = false;
                                 state.lastResult = 0;
@@ -657,19 +880,13 @@ public final class CommandDispatchRuntimeOps {
                         };
                     }
                     if (n == 6 && "set".equals(baseOp)) {
-                        EntitySelector targetSel = top.getArgument("target", EntitySelector.class);
+                        FastLeafSelector targetSel = FastLeafSelector.bind(
+                                top, nodes, 1, top.getArgument("target", EntitySelector.class));
                         Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
                         double value = top.getArgument("value", Double.class);
                         return (state, execLevel, css) -> {
                             if (!css.isSilent()) return false;
-                            Entity target;
-                            try {
-                                target = targetSel.findSingleEntity(css);
-                            } catch (CommandSyntaxException ex) {
-                                state.lastSuccess = false;
-                                state.lastResult = 0;
-                                return true;
-                            }
+                            Entity target = targetSel.findSingleEntity(execLevel, css);
                             if (!(target instanceof LivingEntity living)) {
                                 state.lastSuccess = false;
                                 state.lastResult = 0;
@@ -692,20 +909,14 @@ public final class CommandDispatchRuntimeOps {
                 if ("modifier".equals(sub) && n >= 6) {
                     String modOp = nodes.get(4).getNode().getName();
                     if (n == 6 && "remove".equals(modOp)) {
-                        EntitySelector targetSel = top.getArgument("target", EntitySelector.class);
+                        FastLeafSelector targetSel = FastLeafSelector.bind(
+                                top, nodes, 1, top.getArgument("target", EntitySelector.class));
                         Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
                         net.minecraft.resources.Identifier modId =
                                 top.getArgument("id", net.minecraft.resources.Identifier.class);
                         return (state, execLevel, css) -> {
                             if (!css.isSilent()) return false;
-                            Entity target;
-                            try {
-                                target = targetSel.findSingleEntity(css);
-                            } catch (CommandSyntaxException ex) {
-                                state.lastSuccess = false;
-                                state.lastResult = 0;
-                                return true;
-                            }
+                            Entity target = targetSel.findSingleEntity(execLevel, css);
                             if (!(target instanceof LivingEntity living)) {
                                 state.lastSuccess = false;
                                 state.lastResult = 0;
@@ -725,21 +936,15 @@ public final class CommandDispatchRuntimeOps {
                     }
                     if ((n == 7 || n == 8) && "value".equals(modOp)
                             && "get".equals(nodes.get(5).getNode().getName())) {
-                        EntitySelector targetSel = top.getArgument("target", EntitySelector.class);
+                        FastLeafSelector targetSel = FastLeafSelector.bind(
+                                top, nodes, 1, top.getArgument("target", EntitySelector.class));
                         Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
                         net.minecraft.resources.Identifier modId =
                                 top.getArgument("id", net.minecraft.resources.Identifier.class);
                         double scale = n == 8 ? top.getArgument("scale", Double.class) : 1.0;
                         return (state, execLevel, css) -> {
                             if (!css.isSilent()) return false;
-                            Entity target;
-                            try {
-                                target = targetSel.findSingleEntity(css);
-                            } catch (CommandSyntaxException ex) {
-                                state.lastSuccess = false;
-                                state.lastResult = 0;
-                                return true;
-                            }
+                            Entity target = targetSel.findSingleEntity(execLevel, css);
                             if (!(target instanceof LivingEntity living)) {
                                 state.lastSuccess = false;
                                 state.lastResult = 0;
@@ -765,7 +970,8 @@ public final class CommandDispatchRuntimeOps {
                             default -> null;
                         };
                         if (op == null) return null;
-                        EntitySelector targetSel = top.getArgument("target", EntitySelector.class);
+                        FastLeafSelector targetSel = FastLeafSelector.bind(
+                                top, nodes, 1, top.getArgument("target", EntitySelector.class));
                         Holder<Attribute> attr = ResourceArgument.getAttribute(top, "attribute");
                         net.minecraft.resources.Identifier modId =
                                 top.getArgument("id", net.minecraft.resources.Identifier.class);
@@ -773,14 +979,7 @@ public final class CommandDispatchRuntimeOps {
                         AttributeModifier prebuiltMod = new AttributeModifier(modId, value, op);
                         return (state, execLevel, css) -> {
                             if (!css.isSilent()) return false;
-                            Entity target;
-                            try {
-                                target = targetSel.findSingleEntity(css);
-                            } catch (CommandSyntaxException ex) {
-                                state.lastSuccess = false;
-                                state.lastResult = 0;
-                                return true;
-                            }
+                            Entity target = targetSel.findSingleEntity(execLevel, css);
                             if (!(target instanceof LivingEntity living)) {
                                 state.lastSuccess = false;
                                 state.lastResult = 0;
@@ -805,7 +1004,9 @@ public final class CommandDispatchRuntimeOps {
                 if (n >= 2 && !"targets".equals(nodes.get(1).getNode().getName())) return null;
                 if (n >= 3 && !"item".equals(nodes.get(2).getNode().getName())) return null;
                 if (n == 4 && !"maxCount".equals(nodes.get(3).getNode().getName())) return null;
-                EntitySelector targetsSel = n >= 2 ? top.getArgument("targets", EntitySelector.class) : null;
+                FastLeafSelector targetsSel = n >= 2
+                        ? FastLeafSelector.bind(top, nodes, 1, top.getArgument("targets", EntitySelector.class))
+                        : null;
                 Predicate<ItemStack> itemPred = n >= 3
                         ? ItemPredicateArgument.getItemPredicate(top, "item")
                         : stack -> true;
@@ -824,15 +1025,14 @@ public final class CommandDispatchRuntimeOps {
                         sp.containerMenu.broadcastChanges();
                         sp.inventoryMenu.slotsChanged(sp.getInventory());
                     } else {
-                        Collection<ServerPlayer> players;
-                        try {
-                            players = targetsSel.findPlayers(css);
-                        } catch (CommandSyntaxException ex) {
+                        List<ServerPlayer> players = targetsSel.findPlayers(execLevel, css);
+                        if (players == null || players.isEmpty()) {
                             state.lastSuccess = false;
                             state.lastResult = 0;
                             return true;
                         }
-                        for (ServerPlayer sp : players) {
+                        for (int i = 0, sz = players.size(); i < sz; i++) {
+                            ServerPlayer sp = players.get(i);
                             total += sp.getInventory().clearOrCountMatchingItems(
                                     itemPred, maxCount, sp.inventoryMenu.getCraftSlots());
                             sp.containerMenu.broadcastChanges();
@@ -849,8 +1049,9 @@ public final class CommandDispatchRuntimeOps {
                     && "players".equals(nodes.get(3).getNode().getName())) {
                 net.minecraft.resources.Identifier barId =
                         top.getArgument("id", net.minecraft.resources.Identifier.class);
-                EntitySelector playersSel = n == 5
-                        ? top.getArgument("targets", EntitySelector.class) : null;
+                FastLeafSelector playersSel = n == 5
+                        ? FastLeafSelector.bind(top, nodes, 4, top.getArgument("targets", EntitySelector.class))
+                        : null;
                 return (state, execLevel, css) -> {
                     if (!css.isSilent() || css.getServer() == null) return false;
                     CustomBossEvent bar = css.getServer().getCustomBossEvents().get(barId);
@@ -863,13 +1064,13 @@ public final class CommandDispatchRuntimeOps {
                     if (playersSel == null) {
                         nextPlayers = List.of();
                     } else {
-                        try {
-                            nextPlayers = playersSel.findPlayers(css);
-                        } catch (CommandSyntaxException ex) {
+                        List<ServerPlayer> resolved = playersSel.findPlayers(execLevel, css);
+                        if (resolved == null) {
                             state.lastSuccess = false;
                             state.lastResult = 0;
                             return true;
                         }
+                        nextPlayers = resolved;
                     }
                     Collection<ServerPlayer> cur = bar.getPlayers();
                     if (cur.size() == nextPlayers.size()) {
@@ -900,21 +1101,21 @@ public final class CommandDispatchRuntimeOps {
             }
             if ("effect".equals(root) && n >= 3 && "clear".equals(nodes.get(1).getNode().getName())
                     && (n == 3 || n == 4)) {
-                EntitySelector targetsSel = top.getArgument("targets", EntitySelector.class);
+                FastLeafSelector targetsSel = FastLeafSelector.bind(
+                        top, nodes, 2, top.getArgument("targets", EntitySelector.class));
                 Holder<MobEffect> effect = n == 4
                         ? ResourceArgument.getMobEffect(top, "effect") : null;
                 return (state, execLevel, css) -> {
                     if (!css.isSilent()) return false;
-                    Collection<? extends Entity> targets;
-                    try {
-                        targets = targetsSel.findEntities(css);
-                    } catch (CommandSyntaxException ex) {
+                    List<? extends Entity> targets = targetsSel.findEntities(execLevel, css);
+                    if (targets == null || targets.isEmpty()) {
                         state.lastSuccess = false;
                         state.lastResult = 0;
                         return true;
                     }
                     int count = 0;
-                    for (Entity e : targets) {
+                    for (int i = 0, sz = targets.size(); i < sz; i++) {
+                        Entity e = targets.get(i);
                         if (e instanceof LivingEntity living) {
                             boolean ok = (effect == null)
                                     ? living.removeAllEffects()
@@ -933,7 +1134,8 @@ public final class CommandDispatchRuntimeOps {
             }
             if ("effect".equals(root) && n >= 4 && n <= 7
                     && "give".equals(nodes.get(1).getNode().getName())) {
-                EntitySelector targetsSel = top.getArgument("targets", EntitySelector.class);
+                FastLeafSelector targetsSel = FastLeafSelector.bind(
+                        top, nodes, 2, top.getArgument("targets", EntitySelector.class));
                 Holder<MobEffect> effect = ResourceArgument.getMobEffect(top, "effect");
                 Integer seconds = null;
                 if (n >= 5) {
@@ -954,17 +1156,16 @@ public final class CommandDispatchRuntimeOps {
                         : (inst ? 1 : 600);
                 return (state, execLevel, css) -> {
                     if (!css.isSilent()) return false;
-                    Collection<? extends Entity> targets;
-                    try {
-                        targets = targetsSel.findEntities(css);
-                    } catch (CommandSyntaxException ex) {
+                    List<? extends Entity> targets = targetsSel.findEntities(execLevel, css);
+                    if (targets == null || targets.isEmpty()) {
                         state.lastSuccess = false;
                         state.lastResult = 0;
                         return true;
                     }
                     Entity srcEnt = css.getEntity();
                     int count = 0;
-                    for (Entity e : targets) {
+                    for (int i = 0, sz = targets.size(); i < sz; i++) {
+                        Entity e = targets.get(i);
                         if (e instanceof LivingEntity living) {
                             //? if >=1.20.5 {
                             MobEffectInstance mei = new MobEffectInstance(effect, ticks, amplifier, false, showParticles);
@@ -981,6 +1182,123 @@ public final class CommandDispatchRuntimeOps {
                     return true;
                 };
             }
+            if ("stopsound".equals(root) && n >= 2 && n <= 4
+                    && "targets".equals(nodes.get(1).getNode().getName())) {
+                FastLeafSelector targetsSel = FastLeafSelector.bind(
+                        top, nodes, 1, top.getArgument("targets", EntitySelector.class));
+                SoundSource source = null;
+                if (n >= 3) {
+                    String srcName = nodes.get(2).getNode().getName();
+                    if (!"*".equals(srcName)) {
+                        for (SoundSource s : SoundSource.values()) {
+                            if (s.getName().equals(srcName)) {
+                                source = s;
+                                break;
+                            }
+                        }
+                        if (source == null) return null;
+                    }
+                }
+                net.minecraft.resources.Identifier sound = n == 4
+                        ? top.getArgument("sound", net.minecraft.resources.Identifier.class) : null;
+                ClientboundStopSoundPacket packet = new ClientboundStopSoundPacket(sound, source);
+                return (state, execLevel, css) -> {
+                    if (!css.isSilent()) return false;
+                    List<ServerPlayer> players = targetsSel.findPlayers(execLevel, css);
+                    if (players == null || players.isEmpty()) {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return true;
+                    }
+                    for (int i = 0, sz = players.size(); i < sz; i++) {
+                        ServerPlayer sp = players.get(i);
+                        if (sp.connection != null) {
+                            sp.connection.send(packet);
+                        }
+                    }
+                    state.lastSuccess = true;
+                    state.lastResult = players.size();
+                    return true;
+                };
+            }
+            if ("advancement".equals(root) && (n == 5 || n == 6)
+                    && "only".equals(nodes.get(3).getNode().getName())) {
+                String actionName = nodes.get(1).getNode().getName();
+                boolean isGrant;
+                if ("grant".equals(actionName)) {
+                    isGrant = true;
+                } else if ("revoke".equals(actionName)) {
+                    isGrant = false;
+                } else {
+                    return null;
+                }
+                FastLeafSelector targetsSel = FastLeafSelector.bind(
+                        top, nodes, 2, top.getArgument("targets", EntitySelector.class));
+                //? if >=1.21.2 {
+                ResourceKey<?> advKey = top.getArgument("advancement", ResourceKey.class);
+                //? if >=1.21.11 {
+                net.minecraft.resources.Identifier advId = advKey.identifier();
+                //? } else {
+                //net.minecraft.resources.Identifier advId = advKey.location();
+                //? }
+                //? } else {
+                //net.minecraft.resources.Identifier advId =
+                //        top.getArgument("advancement", net.minecraft.resources.Identifier.class);
+                //? }
+                String criterion = n == 6 ? top.getArgument("criterion", String.class) : null;
+                return (state, execLevel, css) -> {
+                    if (!css.isSilent() || css.getServer() == null) return false;
+                    AdvancementHolder holder = css.getServer().getAdvancements().get(advId);
+                    if (holder == null) {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return true;
+                    }
+                    if (criterion != null && !holder.value().criteria().containsKey(criterion)) {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return true;
+                    }
+                    List<ServerPlayer> players = targetsSel.findPlayers(execLevel, css);
+                    if (players == null || players.isEmpty()) {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return true;
+                    }
+                    int count = 0;
+                    for (int i = 0, sz = players.size(); i < sz; i++) {
+                        ServerPlayer sp = players.get(i);
+                        PlayerAdvancements pa = sp.getAdvancements();
+                        if (criterion != null) {
+                            boolean ok = isGrant ? pa.award(holder, criterion) : pa.revoke(holder, criterion);
+                            if (ok) count++;
+                        } else {
+                            AdvancementProgress progress = pa.getOrStartProgress(holder);
+                            if (isGrant) {
+                                if (!progress.isDone()) {
+                                    for (String c : progress.getRemainingCriteria()) {
+                                        pa.award(holder, c);
+                                    }
+                                    count++;
+                                }
+                            } else {
+                                if (progress.hasProgress()) {
+                                    for (String c : progress.getCompletedCriteria()) {
+                                        pa.revoke(holder, c);
+                                    }
+                                    count++;
+                                }
+                            }
+                        }
+                    }
+                    state.lastSuccess = count > 0;
+                    state.lastResult = count;
+                    return true;
+                };
+            }
+            if ("item".equals(root) && n >= 6) {
+                return tryBuildItemDirectLeaf(top, nodes);
+            }
             if ("particle".equals(root) && n >= 2 && n <= 8) {
                 ParticleOptions particle = top.getArgument("name", ParticleOptions.class);
                 Coordinates posCoord = n >= 3 ? top.getArgument("pos", Coordinates.class) : null;
@@ -988,20 +1306,22 @@ public final class CommandDispatchRuntimeOps {
                 float speed = n >= 5 ? top.getArgument("speed", Float.class) : 0.0f;
                 int count = n >= 6 ? top.getArgument("count", Integer.class) : 0;
                 boolean force = n >= 7 && "force".equals(nodes.get(6).getNode().getName());
-                EntitySelector viewersSel = n == 8 ? top.getArgument("viewers", EntitySelector.class) : null;
+                FastLeafSelector viewersSel = n == 8
+                        ? FastLeafSelector.bind(top, nodes, 7, top.getArgument("viewers", EntitySelector.class))
+                        : null;
                 return (state, execLevel, css) -> {
                     if (!css.isSilent()) return false;
                     Vec3 pos = posCoord != null ? posCoord.getPosition(css) : css.getPosition();
                     Vec3 delta = deltaCoord != null ? deltaCoord.getPosition(css) : Vec3.ZERO;
                     Collection<ServerPlayer> viewers;
                     if (viewersSel != null) {
-                        try {
-                            viewers = viewersSel.findPlayers(css);
-                        } catch (CommandSyntaxException ex) {
+                        List<ServerPlayer> resolved = viewersSel.findPlayers(execLevel, css);
+                        if (resolved == null || resolved.isEmpty()) {
                             state.lastSuccess = false;
                             state.lastResult = 0;
                             return true;
                         }
+                        viewers = resolved;
                     } else if (css.getServer() != null) {
                         viewers = css.getServer().getPlayerList().getPlayers();
                     } else {
@@ -1031,6 +1351,175 @@ public final class CommandDispatchRuntimeOps {
             }
         } catch (Throwable ignored) {
             // Modded or unexpected argument shape -> fall back cleanly to Vanilla command lambda.
+        }
+        return null;
+    }
+
+    @Nullable
+    private static DirectNativeLeaf tryBuildItemDirectLeaf(
+            CommandContext<CommandSourceStack> top,
+            List<ParsedCommandNode<CommandSourceStack>> nodes
+    ) {
+        int n = nodes.size();
+        String op = nodes.get(1).getNode().getName();
+        String targetKind = nodes.get(2).getNode().getName();
+        boolean targetBlock;
+        if ("block".equals(targetKind)) {
+            targetBlock = true;
+        } else if ("entity".equals(targetKind)) {
+            targetBlock = false;
+        } else {
+            return null;
+        }
+        Coordinates targetPos = targetBlock ? top.getArgument("pos", Coordinates.class) : null;
+        FastLeafSelector targetSel = targetBlock ? null : FastLeafSelector.bind(
+                top, nodes, 3, top.getArgument("targets", EntitySelector.class));
+        int targetSlot = top.getArgument("slot", Integer.class);
+
+        if ("modify".equals(op) && n == 6) {
+            LootModifierResolver modRes = extractLootModifierResolver(top, "modifier");
+            if (modRes == null) return null;
+            if (targetBlock) {
+                return (state, execLevel, css) -> {
+                    if (!css.isSilent()) return false;
+                    LootItemFunction fn = modRes.resolve(css);
+                    if (fn == null) {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return true;
+                    }
+                    Container c = getLoadedBlockContainer(execLevel, css, targetPos);
+                    if (c == null || targetSlot < 0 || targetSlot >= c.getContainerSize()) {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return true;
+                    }
+                    Vec3 origin = css.getPosition();
+                    ItemStack modified = ReusableCommandLootContext.applyModifier(
+                            state, execLevel, css.getEntity(), origin.x, origin.y, origin.z,
+                            fn, c.getItem(targetSlot).copy());
+                    c.setItem(targetSlot, modified);
+                    state.lastSuccess = true;
+                    state.lastResult = 1;
+                    return true;
+                };
+            }
+            return (state, execLevel, css) -> {
+                if (!css.isSilent()) return false;
+                LootItemFunction fn = modRes.resolve(css);
+                if (fn == null) {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return true;
+                }
+                List<? extends Entity> targets = targetSel.findEntities(execLevel, css);
+                if (targets == null || targets.isEmpty()) {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return true;
+                }
+                Vec3 origin = css.getPosition();
+                Entity srcEnt = css.getEntity();
+                int count = 0;
+                for (int i = 0, sz = targets.size(); i < sz; i++) {
+                    Entity e = targets.get(i);
+                    SlotAccess sa = e.getSlot(targetSlot);
+                    if (!isValidSlotAccess(sa)) continue;
+                    ItemStack modified = ReusableCommandLootContext.applyModifier(
+                            state, execLevel, srcEnt, origin.x, origin.y, origin.z,
+                            fn, sa.get().copy());
+                    if (sa.set(modified)) {
+                        count++;
+                        if (e instanceof ServerPlayer sp) {
+                            sp.containerMenu.broadcastChanges();
+                        }
+                    }
+                }
+                state.lastSuccess = count > 0;
+                state.lastResult = count;
+                return true;
+            };
+        }
+
+        if ("replace".equals(op) && n >= 7) {
+            String srcMode = nodes.get(5).getNode().getName();
+            if ("with".equals(srcMode) && (n == 7 || n == 8)) {
+                ItemInput itemInput = top.getArgument("item", ItemInput.class);
+                boolean explicitCount = n == 8;
+                int itemCount = explicitCount ? top.getArgument("count", Integer.class) : 1;
+                return (state, execLevel, css) -> {
+                    if (!css.isSilent()) return false;
+                    ItemStack stack;
+                    try {
+                        stack = itemInput.createItemStack(itemCount, explicitCount);
+                    } catch (CommandSyntaxException ex) {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return true;
+                    }
+                    return targetBlock
+                            ? setBlockSlotSilent(state, execLevel, css, targetPos, targetSlot, stack)
+                            : setEntitySlotsSilent(state, execLevel, css, targetSel, targetSlot, stack);
+                };
+            }
+            if ("from".equals(srcMode) && (n == 9 || n == 10)) {
+                String srcKind = nodes.get(6).getNode().getName();
+                boolean srcBlock;
+                if ("block".equals(srcKind)) {
+                    srcBlock = true;
+                } else if ("entity".equals(srcKind)) {
+                    srcBlock = false;
+                } else {
+                    return null;
+                }
+                Coordinates srcPos = srcBlock ? top.getArgument("source", Coordinates.class) : null;
+                FastLeafSelector srcSel = srcBlock ? null : FastLeafSelector.bind(
+                        top, nodes, 7, top.getArgument("source", EntitySelector.class));
+                int srcSlot = top.getArgument("sourceSlot", Integer.class);
+                LootModifierResolver modRes = n == 10 ? extractLootModifierResolver(top, "modifier") : null;
+                if (n == 10 && modRes == null) return null;
+                return (state, execLevel, css) -> {
+                    if (!css.isSilent()) return false;
+                    ItemStack srcStack;
+                    if (srcBlock) {
+                        Container sc = getLoadedBlockContainer(execLevel, css, srcPos);
+                        if (sc == null || srcSlot < 0 || srcSlot >= sc.getContainerSize()) {
+                            state.lastSuccess = false;
+                            state.lastResult = 0;
+                            return true;
+                        }
+                        srcStack = sc.getItem(srcSlot).copy();
+                    } else {
+                        Entity se = srcSel.findSingleEntity(execLevel, css);
+                        if (se == null) {
+                            state.lastSuccess = false;
+                            state.lastResult = 0;
+                            return true;
+                        }
+                        SlotAccess ssa = se.getSlot(srcSlot);
+                        if (!isValidSlotAccess(ssa)) {
+                            state.lastSuccess = false;
+                            state.lastResult = 0;
+                            return true;
+                        }
+                        srcStack = ssa.get().copy();
+                    }
+                    if (modRes != null) {
+                        LootItemFunction fn = modRes.resolve(css);
+                        if (fn == null) {
+                            state.lastSuccess = false;
+                            state.lastResult = 0;
+                            return true;
+                        }
+                        Vec3 origin = css.getPosition();
+                        srcStack = ReusableCommandLootContext.applyModifier(
+                                state, execLevel, css.getEntity(), origin.x, origin.y, origin.z, fn, srcStack);
+                    }
+                    return targetBlock
+                            ? setBlockSlotSilent(state, execLevel, css, targetPos, targetSlot, srcStack)
+                            : setEntitySlotsSilent(state, execLevel, css, targetSel, targetSlot, srcStack);
+                };
+            }
         }
         return null;
     }

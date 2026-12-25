@@ -38,6 +38,9 @@ class DatapackTurboMixinConfigTest {
             "MixinPlayerValueOutputFilterGuard",
             "AccessorEnchantmentsPredicate",
             "AccessorCustomDataTag",
+            "InvokerBaseContainerBlockEntity",
+            "MixinPatchedDataComponentMap",
+            "MixinItemStack",
             "AccessorEntityCustomData",
             "AccessorMarkerData"
     );
@@ -78,7 +81,9 @@ class DatapackTurboMixinConfigTest {
                 "AccessorEntityCustomData",
                 "AccessorEnchantmentsPredicate",
                 "AccessorCustomDataTag",
-                "InvokerBaseContainerBlockEntity"), dynamicMixins);
+                "InvokerBaseContainerBlockEntity",
+                "MixinPatchedDataComponentMap",
+                "MixinItemStack"), dynamicMixins);
         assertTrue(plugin.shouldApplyMixin(
                 "net.minecraft.world.entity.player.Player",
                 "com.mcfjit.turbo.mixin.MixinPlayerValueOutputFilterGuard"));
@@ -103,7 +108,9 @@ class DatapackTurboMixinConfigTest {
         //        "AccessorMarkerData",
         //        "AccessorEnchantmentsPredicate",
         //        "AccessorCustomDataTag",
-        //        "InvokerBaseContainerBlockEntity"), dynamicMixins);
+        //        "InvokerBaseContainerBlockEntity",
+        //        "MixinPatchedDataComponentMap",
+        //        "MixinItemStack"), dynamicMixins);
         //assertTrue(plugin.shouldApplyMixin(
         //        "net.minecraft.world.entity.player.Player",
         //        "com.mcfjit.turbo.mixin.MixinPlayerFilterGuard"));
@@ -125,6 +132,12 @@ class DatapackTurboMixinConfigTest {
         //assertFalse(plugin.shouldApplyMixin(
         //        "net.minecraft.advancements.critereon.ItemEnchantmentsPredicate",
         //        "com.mcfjit.turbo.mixin.AccessorEnchantmentsPredicate"));
+        //assertFalse(plugin.shouldApplyMixin(
+        //        "net.minecraft.core.component.PatchedDataComponentMap",
+        //        "com.mcfjit.turbo.mixin.MixinPatchedDataComponentMap"));
+        //assertFalse(plugin.shouldApplyMixin(
+        //        "net.minecraft.world.item.ItemStack",
+        //        "com.mcfjit.turbo.mixin.MixinItemStack"));
         //assertFalse(hasMixinAnnotation(MixinPlayerValueOutputFilterGuard.class),
         //        "Pre-1.21.6 stub must NOT carry @Mixin annotation");
         //? }

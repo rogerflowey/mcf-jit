@@ -29,6 +29,10 @@ public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
     private static final String POST_1205_CUSTOM_DATA_FULL_NAME = MIXIN_PREFIX + POST_1205_CUSTOM_DATA_SIMPLE_NAME;
     private static final String POST_1205_CONTAINER_INVOKER_SIMPLE_NAME = "InvokerBaseContainerBlockEntity";
     private static final String POST_1205_CONTAINER_INVOKER_FULL_NAME = MIXIN_PREFIX + POST_1205_CONTAINER_INVOKER_SIMPLE_NAME;
+    private static final String POST_1205_PATCHED_COMP_MAP_SIMPLE_NAME = "MixinPatchedDataComponentMap";
+    private static final String POST_1205_PATCHED_COMP_MAP_FULL_NAME = MIXIN_PREFIX + POST_1205_PATCHED_COMP_MAP_SIMPLE_NAME;
+    private static final String POST_1205_ITEM_STACK_SIMPLE_NAME = "MixinItemStack";
+    private static final String POST_1205_ITEM_STACK_FULL_NAME = MIXIN_PREFIX + POST_1205_ITEM_STACK_SIMPLE_NAME;
     private static final String POST_1216_ENTITY_CUSTOM_DATA_SIMPLE_NAME = "AccessorEntityCustomData";
     private static final String POST_1216_ENTITY_CUSTOM_DATA_FULL_NAME = MIXIN_PREFIX + POST_1216_ENTITY_CUSTOM_DATA_SIMPLE_NAME;
     private static final String PRE_1216_MARKER_DATA_SIMPLE_NAME = "AccessorMarkerData";
@@ -70,7 +74,9 @@ public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
         }
         if (POST_1205_ENCH_FULL_NAME.equals(mixinClassName)
                 || POST_1205_CUSTOM_DATA_FULL_NAME.equals(mixinClassName)
-                || POST_1205_CONTAINER_INVOKER_FULL_NAME.equals(mixinClassName)) {
+                || POST_1205_CONTAINER_INVOKER_FULL_NAME.equals(mixinClassName)
+                || POST_1205_PATCHED_COMP_MAP_FULL_NAME.equals(mixinClassName)
+                || POST_1205_ITEM_STACK_FULL_NAME.equals(mixinClassName)) {
             return this.isPost1205 && hasClassResource(mixinClassName);
         }
         return true;
@@ -95,6 +101,8 @@ public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
             extra.add(POST_1205_ENCH_SIMPLE_NAME);
             extra.add(POST_1205_CUSTOM_DATA_SIMPLE_NAME);
             extra.add(POST_1205_CONTAINER_INVOKER_SIMPLE_NAME);
+            extra.add(POST_1205_PATCHED_COMP_MAP_SIMPLE_NAME);
+            extra.add(POST_1205_ITEM_STACK_SIMPLE_NAME);
         }
         return extra.isEmpty() ? null : extra;
     }

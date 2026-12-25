@@ -23,6 +23,8 @@ import net.minecraft.core.component.DataComponentType;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.*;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.ComponentSerialization;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.bossevents.CustomBossEvent;
@@ -30,6 +32,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
 import net.minecraft.util.ProblemReporter;
+import net.minecraft.world.LockCode;
 import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.entity.AgeableMob;
 import net.minecraft.world.entity.Display;
@@ -45,8 +48,11 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.level.BaseCommandBlock;
+import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.BarrelBlockEntity;
+import net.minecraft.world.level.block.entity.BaseContainerBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.BrewingStandBlockEntity;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.entity.CommandBlockEntity;
 import net.minecraft.world.level.block.entity.DispenserBlockEntity;
@@ -1270,6 +1276,27 @@ public final class NbtRuntimeOps {
             return false;
         }
         String top = fk.key();
+        if (be instanceof BaseContainerBlockEntity bcb) {
+            if (LockCode.TAG_LOCK.equals(top) && EntityNbtFilterBridge.isContainerUnlocked(bcb)) {
+                return true;
+            }
+            if ("CustomName".equals(top) && bcb.getCustomName() == null) {
+                return true;
+            }
+            if ("Items".equals(top) && (containerSavesEmptyItems(be) || be instanceof ShulkerBoxBlockEntity)) {
+                if (be instanceof RandomizableContainer rc && rc.getLootTable() != null) {
+                    return true;
+                }
+                if (bcb.isEmpty()) {
+                    if (segs.size() >= 2) {
+                        return true;
+                    }
+                    if (be instanceof ShulkerBoxBlockEntity) {
+                        return true;
+                    }
+                }
+            }
+        }
         if (be instanceof RandomizableContainer rc) {
             var loot = rc.getLootTable();
             if ("LootTable".equals(top)) {
@@ -1375,7 +1402,9 @@ public final class NbtRuntimeOps {
         return be instanceof ChestBlockEntity
                 || be instanceof BarrelBlockEntity
                 || be instanceof DispenserBlockEntity
-                || be instanceof HopperBlockEntity;
+                || be instanceof HopperBlockEntity
+                || be instanceof AbstractFurnaceBlockEntity
+                || be instanceof BrewingStandBlockEntity;
     }
 
     static Integer tryFastBlockDataExists(BlockEntity be, CompiledPath path) {
@@ -1383,6 +1412,38 @@ public final class NbtRuntimeOps {
             return null;
         }
         List<CompiledPath.PathSegment> segs = path.segments();
+        if (segs.get(0) instanceof CompiledPath.PathSegment.FilteredCompound fc) {
+            Map<String, NbtValue> filter = fc.filter();
+            if (filter.isEmpty()) {
+                return segs.size() == 1 ? 1 : null;
+            }
+            if (be instanceof BaseContainerBlockEntity bcb) {
+                if (filter.containsKey(LockCode.TAG_LOCK) && EntityNbtFilterBridge.isContainerUnlocked(bcb)) {
+                    return 0;
+                }
+                if (filter.containsKey("CustomName") && bcb.getCustomName() == null) {
+                    return 0;
+                }
+                if (filter.containsKey("Items")) {
+                    if (be instanceof RandomizableContainer rc && rc.getLootTable() != null) {
+                        return 0;
+                    }
+                    if (be instanceof ShulkerBoxBlockEntity && bcb.isEmpty()) {
+                        return 0;
+                    }
+                }
+            }
+            if (be instanceof RandomizableContainer rc) {
+                if (filter.containsKey("LootTable") && rc.getLootTable() == null) {
+                    return 0;
+                }
+                if (filter.containsKey("LootTableSeed")
+                        && (rc.getLootTable() == null || rc.getLootTableSeed() == 0L)) {
+                    return 0;
+                }
+            }
+            return null;
+        }
         if (!(segs.get(0) instanceof CompiledPath.PathSegment.FieldKey fk)) {
             return null;
         }
@@ -1395,6 +1456,38 @@ public final class NbtRuntimeOps {
         }
         if (be instanceof SignBlockEntity && segs.size() == 1 && "is_waxed".equals(top)) {
             return 1;
+        }
+        if (be instanceof BaseContainerBlockEntity bcb) {
+            if (LockCode.TAG_LOCK.equals(top)) {
+                LockCode lock = EntityNbtFilterBridge.getContainerLockKey(bcb);
+                if (lock != null) {
+                    if (EntityNbtFilterBridge.isLockAbsent(lock)) {
+                        return 0;
+                    }
+                    if (segs.size() == 1) {
+                        return 1;
+                    }
+                }
+            }
+            if ("CustomName".equals(top)) {
+                if (bcb.getCustomName() == null) {
+                    return 0;
+                }
+                if (segs.size() == 1) {
+                    return 1;
+                }
+            }
+            if ("Items".equals(top) && (containerSavesEmptyItems(be) || be instanceof ShulkerBoxBlockEntity)) {
+                if (be instanceof RandomizableContainer rc && rc.getLootTable() != null) {
+                    return 0;
+                }
+                if (bcb.isEmpty()) {
+                    if (segs.size() == 1) {
+                        return containerSavesEmptyItems(be) ? 1 : 0;
+                    }
+                    return 0;
+                }
+            }
         }
         if (be instanceof RandomizableContainer rc) {
             if ("LootTable".equals(top) && segs.size() == 1) {
@@ -2407,6 +2500,81 @@ public final class NbtRuntimeOps {
             return -1;
         }
         String top = fk.key();
+
+        if (be instanceof BaseContainerBlockEntity bcb) {
+            if (segs.size() == 1 && LockCode.TAG_LOCK.equals(top) && op == StorageOpKind.REMOVE) {
+                LockCode curLock = EntityNbtFilterBridge.getContainerLockKey(bcb);
+                if (curLock != null) {
+                    if (EntityNbtFilterBridge.isLockAbsent(curLock)) {
+                        return 0;
+                    }
+                    if (EntityNbtFilterBridge.setContainerLockKey(bcb, LockCode.NO_LOCK)) {
+                        notifyBlockEntityChanged(level, pos, be);
+                        return 1;
+                    }
+                }
+            }
+            if (segs.size() == 1 && "CustomName".equals(top)) {
+                if (op == StorageOpKind.REMOVE) {
+                    if (bcb.getCustomName() == null) {
+                        return 0;
+                    }
+                    if (EntityNbtFilterBridge.setContainerCustomName(bcb, null)) {
+                        notifyBlockEntityChanged(level, pos, be);
+                        return 1;
+                    }
+                }
+                if (op == StorageOpKind.SET) {
+                    Tag val = singleLiteral != null
+                            ? singleLiteral
+                            : (vals != null && !vals.isEmpty() ? vals.get(vals.size() - 1) : null);
+                    if (val != null) {
+                        var ops = EntityNbtFilterBridge.getOrCreateRegistryOps(level.registryAccess());
+                        Component parsed = ComponentSerialization.CODEC.parse(ops, val).result().orElse(null);
+                        if (parsed != null) {
+                            Component cur = bcb.getCustomName();
+                            if (cur != null && cur.equals(parsed)) {
+                                Tag curEncoded = ComponentSerialization.CODEC.encodeStart(ops, cur).result().orElse(null);
+                                if (val.equals(curEncoded)) {
+                                    return 0;
+                                }
+                            }
+                            if (EntityNbtFilterBridge.setContainerCustomName(bcb, parsed)) {
+                                notifyBlockEntityChanged(level, pos, be);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if ("Items".equals(top) && (containerSavesEmptyItems(be) || be instanceof ShulkerBoxBlockEntity)) {
+                boolean hasLootTable = be instanceof RandomizableContainer rc && rc.getLootTable() != null;
+                if (hasLootTable) {
+                    if (op == StorageOpKind.REMOVE) {
+                        return 0;
+                    }
+                } else {
+                    if (segs.size() == 1 && op == StorageOpKind.REMOVE) {
+                        if (be instanceof ShulkerBoxBlockEntity) {
+                            if (bcb.isEmpty()) {
+                                return 0;
+                            }
+                            bcb.clearContent();
+                            notifyBlockEntityChanged(level, pos, be);
+                            return 1;
+                        }
+                        if (!bcb.isEmpty()) {
+                            bcb.clearContent();
+                            notifyBlockEntityChanged(level, pos, be);
+                        }
+                        return 1;
+                    }
+                    if (segs.size() >= 2 && op == StorageOpKind.REMOVE && bcb.isEmpty()) {
+                        return 0;
+                    }
+                }
+            }
+        }
 
         if (be instanceof RandomizableContainer rc && be instanceof RandomizableContainerBlockEntity
                 && "Items".equals(top) && rc.getLootTable() == null) {

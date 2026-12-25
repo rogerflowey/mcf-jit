@@ -122,6 +122,36 @@ public final class RuntimeBridgeContract {
     public static final MethodSpec IS_OBJECTIVE_WRITABLE = register(BridgeDomain.SCORE, "isObjectiveWritable",
             abi -> "(" + abi.levelDesc() + "Ljava/lang/String;)Z");
 
+    // Direct-linked static ObjectiveRef slot overloads (bypass ScoreSlotTable objective hash on hot path)
+    public static final MethodSpec HAS_ENTITY_SCORE_SLOT = register(BridgeDomain.SCORE, "hasEntityScoreSlot",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/Object;)Z");
+    public static final MethodSpec GET_ENTITY_SCORE_SLOT = register(BridgeDomain.SCORE, "getEntityScoreSlot",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/Object;)I");
+    public static final MethodSpec SET_ENTITY_SCORE_SLOT = register(BridgeDomain.SCORE, "setEntityScoreSlot",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/Object;I)V");
+    public static final MethodSpec SET_ENTITY_SCORE_CHECKED_SLOT = register(BridgeDomain.SCORE, "setEntityScoreCheckedSlot",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/Object;I)Z");
+    public static final MethodSpec ADD_ENTITY_SCORE_SLOT = register(BridgeDomain.SCORE, "addEntityScoreSlot",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/Object;I)V");
+    public static final MethodSpec ADD_ENTITY_SCORE_CHECKED_SLOT = register(BridgeDomain.SCORE, "addEntityScoreCheckedSlot",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/Object;I)J");
+    public static final MethodSpec ENSURE_ENTITY_SCORE_PRESENT_SLOT = register(BridgeDomain.SCORE, "ensureEntityScorePresentSlot",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/Object;)V");
+    public static final MethodSpec RESET_ENTITY_SCORE_SLOT = register(BridgeDomain.SCORE, "resetEntityScoreSlot",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/Object;)I");
+    public static final MethodSpec ENABLE_ENTITY_TRIGGER_SLOT = register(BridgeDomain.SCORE, "enableEntityTriggerSlot",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/Object;)I");
+    public static final MethodSpec HAS_SELECTED_SCORE_SLOT = register(BridgeDomain.SCORE, "hasSelectedScoreSlot",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/Object;)Z");
+    public static final MethodSpec GET_SELECTED_SCORE_SLOT = register(BridgeDomain.SCORE, "getSelectedScoreSlot",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/Object;)I");
+    public static final MethodSpec IS_OBJECTIVE_WRITABLE_SLOT = register(BridgeDomain.SCORE, "isObjectiveWritableSlot",
+            abi -> "(" + abi.levelDesc() + "Ljava/lang/Object;)Z");
+    public static final MethodSpec CHECK_SCORE_MATCHES_SLOT = register(BridgeDomain.SCORE, "checkScoreMatchesSlot",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)I");
+    public static final MethodSpec CHECK_SCORE_COMPARE_SLOT = register(BridgeDomain.SCORE, "checkScoreCompareSlot",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/Object;ILjava/lang/Object;Ljava/lang/Object;)I");
+
     /**
      * Stage 3B Shadow Spill Frame prologue: pushes a zero-allocation shadow spill frame onto
      * {@code state} and attaches {@code activeSpillState} on the scoreboard.
@@ -208,6 +238,13 @@ public final class RuntimeBridgeContract {
                     + "DDDLjava/lang/Object;Ljava/lang/String;Z)V");
     public static final MethodSpec ENTITY_DATA_EXISTS = register(BridgeDomain.ENTITY, "entityDataExists",
             abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)Z");
+    public static final MethodSpec CHECK_ENTITY_ITEMS_SLOT = register(BridgeDomain.ENTITY, "checkEntityItemsSlot",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;)I");
+
+    // ---- 3b. BLOCK Domain (linked slot overloads) ----
+
+    public static final MethodSpec CHECK_BLOCK_ITEMS_SLOT = register(BridgeDomain.BLOCK, "checkBlockItemsSlot",
+            abi -> "(" + abi.levelDesc() + "DDDLjava/lang/Object;)I");
 
     // ---- 4. NBT Domain ----
 

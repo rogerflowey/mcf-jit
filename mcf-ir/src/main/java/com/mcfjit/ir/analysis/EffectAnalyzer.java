@@ -706,7 +706,8 @@ public final class EffectAnalyzer {
                         selEff.readsBossbar() || body.readsBossbar(), body.writesBossbar(),
                         selEff.observableIo() || body.observableIo());
             }
-            case IrOp.CaptureResult cr -> analyzeRegionStatic(cr.body(), fnMap, pack).merge(cr.sink().writeEffect(pack));
+            case IrOp.CaptureResult cr -> analyzeRegionStatic(cr.body(), fnMap, pack)
+                    .merge(cr.mode() == StoreMode.COUNT_SUCCESS ? EffectSummary.COUNT_SUCCESS : cr.sink().writeEffect(pack));
             case IrOp.WriteState ws -> {
                 EffectSummary eff = analyzeExprStatic(ws.value(), pack).merge(ws.target().writeEffect(pack));
                 if (ws.ensurePresentSrc() != null) {

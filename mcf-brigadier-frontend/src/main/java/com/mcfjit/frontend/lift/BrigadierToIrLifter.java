@@ -180,6 +180,23 @@ public final class BrigadierToIrLifter {
             McArgUnpacker unpacker,
             LiftOptions options
     ) {
+        return liftPlainCommand(chain, originalUnboundAction, rawCommand, sourceLine, unpacker, options, false);
+    }
+
+    /**
+     * Lifts a single plain Vanilla {@link ContextChain} into an IR v2 {@link Region}, optionally
+     * preserving exact single-command result/success capture semantics ({@code insideCaptureResult = true},
+     * used when wrapping a top-level command block in {@link StoreMode#COUNT_SUCCESS}).
+     */
+    public <S> Region liftPlainCommand(
+            ContextChain<S> chain,
+            Object originalUnboundAction,
+            String rawCommand,
+            int sourceLine,
+            McArgUnpacker unpacker,
+            LiftOptions options,
+            boolean insideCaptureResult
+    ) {
         Objects.requireNonNull(chain, "chain");
         Objects.requireNonNull(unpacker, "unpacker");
         LiftOptions opts = options == null ? LiftOptions.DEFAULT : options;
@@ -192,7 +209,7 @@ public final class BrigadierToIrLifter {
         }
         Map<String, MacroParamSchema.MacroParamType> ignoredParams = new LinkedHashMap<>();
         LiftCtx<S> lctx = new LiftCtx<>(unpacker, opts, ignoredParams, false, originalUnboundAction, chain, raw, sourceLine, null, null, Map.of());
-        List<IrOp> lifted = liftStageSequence(views, 0, false, false, lctx);
+        List<IrOp> lifted = liftStageSequence(views, 0, false, false, insideCaptureResult, lctx);
         if (lifted == null) {
             return Region.of(makeWholeChainFallback(lctx, rawStages));
         }

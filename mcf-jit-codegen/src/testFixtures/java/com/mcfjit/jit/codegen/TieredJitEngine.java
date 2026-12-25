@@ -9,8 +9,10 @@ import com.mcfjit.ir.interp.VanillaReferenceInterpreter;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.pass.IrPassPipeline;
+import com.mcfjit.jit.abi.CompiledPlainEntry;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.abi.MockRuntimeOps;
+import com.mcfjit.jit.abi.PlainCallSlot;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 
 import java.lang.invoke.MethodHandle;
@@ -65,6 +67,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
         final ResourceId id;
         final boolean isMacro;
         final MutableCallSite callSite;
+        final PlainCallSlot plainCallSlot;
         final AtomicInteger invocations = new AtomicInteger(0);
         final AtomicReference<Tier> tier = new AtomicReference<>(Tier.TIER_0_INTERPRETED);
         volatile long failedGeneration = -1L;
@@ -72,10 +75,11 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
         volatile McfBytecodeCompiler.CompiledArtifact artifact;
         volatile HiddenClassLoader.LoadedClass loadedClass;
 
-        FunctionSlot(ResourceId id, boolean isMacro, MethodType type) {
+        FunctionSlot(ResourceId id, boolean isMacro, MethodType type, CompiledPlainEntry plainSlowPath) {
             this.id = id;
             this.isMacro = isMacro;
             this.callSite = new MutableCallSite(type);
+            this.plainCallSlot = (!isMacro && plainSlowPath != null) ? new PlainCallSlot(plainSlowPath) : null;
         }
 
         public Tier tier() { return tier.get(); }
@@ -83,6 +87,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
         public McfBytecodeCompiler.CompiledArtifact artifact() { return artifact; }
         public HiddenClassLoader.LoadedClass loadedClass() { return loadedClass; }
         public MutableCallSite callSite() { return callSite; }
+        public PlainCallSlot plainCallSlot() { return plainCallSlot; }
     }
 
     /** Immutable generation snapshot shared lock-free with the background compiler thread. */
@@ -424,7 +429,17 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
         return slot != null ? slot.loadedClass : null;
     }
 
-    // ---- CallSiteResolver (used by McfBytecodeCompiler for INVOKEDYNAMIC) ----
+    // ---- CallSiteResolver (used by McfBytecodeCompiler for PlainCallSlot / INVOKEDYNAMIC) ----
+
+    @Override
+    public boolean supportsPlainCallSlots() {
+        return true;
+    }
+
+    @Override
+    public PlainCallSlot resolvePlainCallSlot(ResourceId target) {
+        return getOrCreateSlot(target, false).plainCallSlot;
+    }
 
     @Override
     public MutableCallSite resolveDirectCallSite(ResourceId target) {
@@ -459,7 +474,8 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             existing = map.get(id);
             if (existing != null) return existing;
             MethodType mt = isMacro ? abi.macroMethodType() : abi.plainMethodType();
-            FunctionSlot slot = new FunctionSlot(id, isMacro, mt);
+            FunctionSlot slot = new FunctionSlot(id, isMacro, mt, isMacro ? null :
+                    (st, l, e, x, y, z, yaw, pitch, fl) -> plainTrampoline(id, st, l, e, x, y, z, yaw, pitch, fl));
             MethodHandle tramp = isMacro ? boundMacroTrampoline(id) : boundPlainTrampoline(id);
             slot.callSite.setTarget(activeGeneration.switchPoint().guardWithTest(tramp, tramp));
             map.put(id, slot);
@@ -590,6 +606,9 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             slot.artifact = artifact;
             slot.loadedClass = loaded;
             slot.tier.set(targetTier);
+            if (!artifact.isMacro() && slot.plainCallSlot != null) {
+                slot.plainCallSlot.activeEntry = loaded.plainEntry();
+            }
             slot.callSite.setTarget(guarded);
             MutableCallSite.syncAll(new MutableCallSite[]{slot.callSite});
             if (isAsync) asyncCompilesCompleted.incrementAndGet();
@@ -698,6 +717,9 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
                 FunctionSlot slot = e.getValue();
                 slot.artifact = null;
                 slot.loadedClass = null;
+                if (slot.plainCallSlot != null) {
+                    slot.plainCallSlot.activeEntry = null;
+                }
                 slot.failedGeneration = -1L;
                 slot.compilingGeneration = -1L;
                 slot.tier.set(Tier.TIER_0_INTERPRETED);
@@ -718,6 +740,9 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
                 FunctionSlot slot = e.getValue();
                 slot.artifact = null;
                 slot.loadedClass = null;
+                if (slot.plainCallSlot != null) {
+                    slot.plainCallSlot.activeEntry = null;
+                }
                 slot.failedGeneration = -1L;
                 slot.compilingGeneration = -1L;
                 slot.tier.set(Tier.TIER_0_INTERPRETED);

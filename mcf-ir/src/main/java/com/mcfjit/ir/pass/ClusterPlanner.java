@@ -47,9 +47,11 @@ import java.util.function.Function;
  */
 public final class ClusterPlanner {
 
-    public static final int DEFAULT_MAX_CLUSTER_FNS = 32;
+    public static final int DEFAULT_MAX_CLUSTER_FNS = 96;
     public static final int DEFAULT_MAX_CLUSTER_CONST_POOL_EST = 1600;
     public static final int DEFAULT_MAX_MEMBER_OPS = 600;
+    public static final int DEFAULT_MAX_CLUSTER_TOTAL_OPS = 4800;
+    public static final long DEFAULT_MIN_ROOT_INVOCATIONS_FOR_COLD_PRUNING = 16L;
 
     /** Eligibility &amp; profile callback provided by runtime (decoupled from runtime/MC types). */
     public interface MemberEligibility {
@@ -95,20 +97,40 @@ public final class ClusterPlanner {
     private final int maxClusterFns;
     private final int maxClusterConstPoolEst;
     private final int maxMemberOps;
+    private final int maxClusterTotalOps;
+    private final long minRootInvocationsForColdPruning;
 
     public ClusterPlanner() {
-        this(DEFAULT_MAX_CLUSTER_FNS, DEFAULT_MAX_CLUSTER_CONST_POOL_EST, DEFAULT_MAX_MEMBER_OPS);
+        this(DEFAULT_MAX_CLUSTER_FNS, DEFAULT_MAX_CLUSTER_CONST_POOL_EST,
+                DEFAULT_MAX_MEMBER_OPS, DEFAULT_MAX_CLUSTER_TOTAL_OPS,
+                DEFAULT_MIN_ROOT_INVOCATIONS_FOR_COLD_PRUNING);
     }
 
     public ClusterPlanner(int maxClusterFns, int maxClusterConstPoolEst, int maxMemberOps) {
+        this(maxClusterFns, maxClusterConstPoolEst, maxMemberOps,
+                Math.max(Math.max(16, maxMemberOps), DEFAULT_MAX_CLUSTER_TOTAL_OPS),
+                DEFAULT_MIN_ROOT_INVOCATIONS_FOR_COLD_PRUNING);
+    }
+
+    public ClusterPlanner(
+            int maxClusterFns,
+            int maxClusterConstPoolEst,
+            int maxMemberOps,
+            int maxClusterTotalOps,
+            long minRootInvocationsForColdPruning
+    ) {
         this.maxClusterFns = Math.max(1, maxClusterFns);
         this.maxClusterConstPoolEst = Math.max(32, maxClusterConstPoolEst);
         this.maxMemberOps = Math.max(16, maxMemberOps);
+        this.maxClusterTotalOps = Math.max(16, maxClusterTotalOps);
+        this.minRootInvocationsForColdPruning = Math.max(1L, minRootInvocationsForColdPruning);
     }
 
     public int maxClusterFns() { return maxClusterFns; }
     public int maxClusterConstPoolEst() { return maxClusterConstPoolEst; }
     public int maxMemberOps() { return maxMemberOps; }
+    public int maxClusterTotalOps() { return maxClusterTotalOps; }
+    public long minRootInvocationsForColdPruning() { return minRootInvocationsForColdPruning; }
 
     /**
      * Returns {@code true} iff {@code lowered} contains at least one non-inlined static
@@ -124,6 +146,70 @@ public final class ClusterPlanner {
             }
         }
         return false;
+    }
+
+    /**
+     * Collects every scoreboard objective assumed to be {@link ObjectiveKind#DUMMY} directly inside
+     * {@code lf} (including promoted slots, all lowered instructions, and any functions already
+     * inlined into {@code lf}), WITHOUT walking into un-clustered external {@code CallInst} targets.
+     */
+    public static void collectAssumedDummyObjectives(LoweredFunction lf, IrPack pack, Set<String> out) {
+        if (lf == null || out == null) return;
+        for (PromotedSlot ps : lf.promotedSlots()) {
+            if (ps != null && ps.objective() != null && (pack == null || pack.isDummyObjective(ps.objective()))) {
+                out.add(ps.objective());
+            }
+        }
+        for (BasicBlock block : lf.blocks()) {
+            for (LoweredInst inst : block.instructions()) {
+                switch (inst) {
+                    case LoweredInst.SlotLoad sl ->
+                            IrTraversal.collectAssumedDummyObjectivesFromStateLoc(new StateLoc.Score(sl.slot()), pack, out);
+                    case LoweredInst.SlotFlush sf ->
+                            IrTraversal.collectAssumedDummyObjectivesFromStateLoc(new StateLoc.Score(sf.slot()), pack, out);
+                    case LoweredInst.WriteStateInst ws -> {
+                        IrTraversal.collectAssumedDummyObjectivesFromStateLoc(ws.target(), pack, out);
+                        IrTraversal.collectAssumedDummyObjectivesFromExpr(ws.value(), pack, out);
+                    }
+                    case LoweredInst.IntrinsicInst ii ->
+                            IrTraversal.collectAssumedDummyObjectivesFromIntrinsic(ii.desc(), ii.args(), pack, out);
+                    case LoweredInst.StoreCommit sc ->
+                            IrTraversal.collectAssumedDummyObjectivesFromStateLoc(sc.sink(), pack, out);
+                    case LoweredInst.WriteLastResult wlr -> {
+                        IrTraversal.collectAssumedDummyObjectivesFromExpr(wlr.success(), pack, out);
+                        IrTraversal.collectAssumedDummyObjectivesFromExpr(wlr.result(), pack, out);
+                    }
+                    case LoweredInst.CondBranch cb ->
+                            IrTraversal.collectAssumedDummyObjectivesFromExpr(cb.cond(), pack, out);
+                    case LoweredInst.SwitchInst sw ->
+                            IrTraversal.collectAssumedDummyObjectivesFromExpr(sw.scrutinee(), pack, out);
+                    case LoweredInst.ForkLoopBegin flb -> {
+                        if (flb.selector() != null) {
+                            IrTraversal.collectAssumedDummyObjectivesFromSelector(flb.selector(), pack, out);
+                        }
+                    }
+                    case LoweredInst.CallInst ci -> {
+                        IrTraversal.collectAssumedDummyObjectivesFromCallee(ci.target(), pack, out);
+                        for (Expr a : ci.args()) {
+                            IrTraversal.collectAssumedDummyObjectivesFromExpr(a, pack, out);
+                        }
+                    }
+                    case LoweredInst.ReturnInst ri ->
+                            IrTraversal.collectAssumedDummyObjectivesFromExpr(ri.value(), pack, out);
+                    case LoweredInst.CtxSave ignored -> {}
+                    case LoweredInst.CtxRestore ignored -> {}
+                    case LoweredInst.CtxMaterialize ignored -> {}
+                    case LoweredInst.QuotaCheck ignored -> {}
+                    case LoweredInst.SetLastResult ignored -> {}
+                    case LoweredInst.ReadLastResult ignored -> {}
+                    case LoweredInst.Jump ignored -> {}
+                    case LoweredInst.ForkLoopNext ignored -> {}
+                    case LoweredInst.LoopMarkIter ignored -> {}
+                    case LoweredInst.BranchIfCalleeReturned ignored -> {}
+                    case LoweredInst.ExitInst ignored -> {}
+                }
+            }
+        }
     }
 
     /** Convenience overload lowering candidates via {@code lowerer} on demand. */
@@ -183,13 +269,16 @@ public final class ClusterPlanner {
         loweredMembers.add(rootLf);
         memberIndexById.put(rootId, 0);
         int totalConstEst = rootEst;
+        int totalOps = rootIr.totalOpCount();
+
+        long rootInvocations = elig.invocationCount(rootId);
+        boolean pruneColdBranches = rootInvocations >= minRootInvocationsForColdPruning;
 
         Set<ResourceId> seen = new HashSet<>();
         seen.add(rootId);
 
         PriorityQueue<Candidate> queue = new PriorityQueue<>(CANDIDATE_ORDER);
-        int[] orderSeq = new int[]{0};
-        enqueueDirectCallees(rootLf, 1, seen, elig, queue, orderSeq);
+        enqueueDirectCallees(rootLf, 1, seen, elig, pruneColdBranches, queue);
 
         while (!queue.isEmpty() && members.size() < maxClusterFns) {
             Candidate cand = queue.poll();
@@ -197,11 +286,15 @@ public final class ClusterPlanner {
             if (memberIndexById.containsKey(cid) || !elig.isEligible(cid)) {
                 continue;
             }
+            if (pruneColdBranches && cand.invocations <= 0L) {
+                continue;
+            }
             IrFunction cIr = pack.function(cid);
             if (cIr == null || cIr.kind() != FunctionKind.PLAIN) {
                 continue;
             }
-            if (cIr.totalOpCount() > maxMemberOps) {
+            int memberOps = cIr.totalOpCount();
+            if (memberOps > maxMemberOps || totalOps + memberOps > maxClusterTotalOps) {
                 continue;
             }
             if (SemanticToCfgLowerer.regionHasDirectOpaqueBarrier(cIr.body(), pack)) {
@@ -228,13 +321,14 @@ public final class ClusterPlanner {
             sharedConsts.addAll(probeDelta);
             nonDedupTotal[0] += probeNonDedup;
             totalConstEst = candidateEst;
+            totalOps += memberOps;
 
             int idx = members.size();
             members.add(cid);
             loweredMembers.add(cLf);
             memberIndexById.put(cid, idx);
 
-            enqueueDirectCallees(cLf, cand.depth + 1, seen, elig, queue, orderSeq);
+            enqueueDirectCallees(cLf, cand.depth + 1, seen, elig, pruneColdBranches, queue);
         }
 
         int intraEdges = countIntraClusterEdges(loweredMembers, memberIndexById);
@@ -244,39 +338,39 @@ public final class ClusterPlanner {
         return new ClusterPlan(rootId, members, memberIndexById, loweredMembers, totalConstEst, intraEdges);
     }
 
-    private record Candidate(ResourceId id, int depth, long invocations, int order) {
-        int bucket() {
-            if (depth == 1) {
-                return invocations > 0L ? 0 : 1;
-            }
-            return invocations > 0L ? 2 : 3;
-        }
-    }
+    private record Candidate(ResourceId id, int depth, long invocations) {}
 
     private static final Comparator<Candidate> CANDIDATE_ORDER = (a, b) -> {
-        int cmp = Integer.compare(a.bucket(), b.bucket());
+        int cmp = Long.compare(b.invocations, a.invocations);
         if (cmp != 0) return cmp;
         cmp = Integer.compare(a.depth, b.depth);
         if (cmp != 0) return cmp;
-        cmp = Long.compare(b.invocations, a.invocations);
-        if (cmp != 0) return cmp;
-        return Integer.compare(a.order, b.order);
+        return compareResourceIds(a.id, b.id);
     };
+
+    private static int compareResourceIds(ResourceId a, ResourceId b) {
+        int cmp = a.namespace().compareTo(b.namespace());
+        return cmp != 0 ? cmp : a.path().compareTo(b.path());
+    }
 
     private static void enqueueDirectCallees(
             LoweredFunction lf,
             int depth,
             Set<ResourceId> seen,
             MemberEligibility elig,
-            PriorityQueue<Candidate> queue,
-            int[] orderSeq
+            boolean pruneColdBranches,
+            PriorityQueue<Candidate> queue
     ) {
         for (BasicBlock block : lf.blocks()) {
             for (LoweredInst inst : block.instructions()) {
                 if (inst instanceof LoweredInst.CallInst ci && ci.target() instanceof Callee.Direct d) {
                     ResourceId target = d.target();
+                    long inv = elig.invocationCount(target);
+                    if (pruneColdBranches && inv <= 0L) {
+                        continue;
+                    }
                     if (seen.add(target)) {
-                        queue.add(new Candidate(target, depth, elig.invocationCount(target), orderSeq[0]++));
+                        queue.add(new Candidate(target, depth, inv));
                     }
                 }
             }

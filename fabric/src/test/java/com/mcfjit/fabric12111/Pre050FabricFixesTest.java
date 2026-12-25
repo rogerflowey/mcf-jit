@@ -1868,8 +1868,10 @@ class Pre050FabricFixesTest {
         assertTrue(PredicateRuntimeBridge.evalDecodedPredicate(st, env.level, null, 0, 64, 0, customCond));
         assertTrue(hashCalls.get() > 0, "P1-B5: Non-leaf condition MUST track visited in evalDecodedPredicate");
         assertTrue(PredicateRuntimeBridge.isNonRecursiveLeaf(new WeatherCheck(Optional.of(true), Optional.empty())));
-        assertFalse(PredicateRuntimeBridge.isNonRecursiveLeaf(AllOfCondition.allOf(
+        assertTrue(PredicateRuntimeBridge.isNonRecursiveLeaf(AllOfCondition.allOf(
                 () -> new WeatherCheck(Optional.of(true), Optional.empty())).build()));
+        assertFalse(PredicateRuntimeBridge.isNonRecursiveLeaf(AllOfCondition.allOf(
+                () -> customCond).build()));
         assertFalse(PredicateRuntimeBridge.evalPredicateById(null, env.level, null, 0, 64, 0,
                 ResourceId.of("p050", "missing_pred")));
 

@@ -375,8 +375,15 @@ public final class VanillaReferenceInterpreter {
             ResultCallback outer = ctx.callback;
             MockWorld boundLevel = ctx.level;
             ResultCallback chained = (success, result) -> {
-                int valToStore = (cr.mode() == StoreMode.SUCCESS) ? (success ? 1 : 0) : result;
-                commitStoreSink(cr.sink(), cr.numericType(), cr.scale(), valToStore, boundLevel, ctx);
+                if (cr.mode() == StoreMode.COUNT_SUCCESS) {
+                    if (success && cr.sink() instanceof StateLoc.Local l) {
+                        int prev = ctx.locals.get(l.id()) instanceof Integer iv ? iv : 0;
+                        ctx.locals.put(l.id(), prev + 1);
+                    }
+                } else {
+                    int valToStore = (cr.mode() == StoreMode.SUCCESS) ? (success ? 1 : 0) : result;
+                    commitStoreSink(cr.sink(), cr.numericType(), cr.scale(), valToStore, boundLevel, ctx);
+                }
                 if (outer != null) outer.onResult(success, result);
             };
             execRegion(cr.body(), ctx.level, ctx.copySharingLocals(chained), macroArgs, frame);

@@ -107,6 +107,15 @@ public record EffectSummary(
             0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
             false, false, false, false, false, false, false, false, true, false);
 
+    /**
+     * Effect of {@link com.mcfjit.ir.model.StoreMode#COUNT_SUCCESS}: increments
+     * {@code JitExecState.successCount} without touching scoreboards, storage, entities, or blocks,
+     * while setting {@code observableIo = true} so optimizers never hoist, reorder, or eliminate it.
+     */
+    public static final EffectSummary COUNT_SUCCESS = new EffectSummary(
+            0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+            false, false, false, false, false, false, false, false, false, true);
+
     public static final EffectSummary OPAQUE_BARRIER = new EffectSummary(
             StateLoc.CTX_ALL_MASK, 0, ScoreEffect.ALL, StorageEffect.ALL, EntityEffect.ALL,
             true, true, true, false, true, true, true, true, true, true);

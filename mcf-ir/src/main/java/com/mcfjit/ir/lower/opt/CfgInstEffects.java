@@ -44,7 +44,9 @@ final class CfgInstEffects {
                 for (Expr a : ii.args()) acc = acc.merge(EffectAnalyzer.analyzeExprStatic(a, pack));
                 yield acc;
             }
-            case LoweredInst.StoreCommit sc -> sc.sink().writeEffect(pack);
+            case LoweredInst.StoreCommit sc -> sc.mode() == StoreMode.COUNT_SUCCESS
+                    ? EffectSummary.COUNT_SUCCESS
+                    : sc.sink().writeEffect(pack);
             case LoweredInst.SetLastResult ignored -> EffectSummary.PURE;
             case LoweredInst.ReadLastResult ignored -> EffectSummary.PURE;
             case LoweredInst.WriteLastResult wlr -> EffectAnalyzer.analyzeExprStatic(wlr.success(), pack)
