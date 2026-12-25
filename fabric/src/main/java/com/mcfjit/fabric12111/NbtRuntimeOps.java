@@ -43,15 +43,9 @@ import net.minecraft.world.LockCode;
 import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.BaseCommandBlock;
-import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
-import net.minecraft.world.level.block.entity.BarrelBlockEntity;
 import net.minecraft.world.level.block.entity.BaseContainerBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
-import net.minecraft.world.level.block.entity.BrewingStandBlockEntity;
-import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.entity.CommandBlockEntity;
-import net.minecraft.world.level.block.entity.DispenserBlockEntity;
-import net.minecraft.world.level.block.entity.HopperBlockEntity;
 import net.minecraft.world.level.block.entity.RandomizableContainerBlockEntity;
 import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
@@ -85,8 +79,8 @@ public final class NbtRuntimeOps {
 
     /**
      * Restricts direct {@link BlockEntity} NBT lenses to strict Vanilla {@code net.minecraft.*}
-     * classes so third-party modded subclasses (e.g. Iron Chests extending {@link ChestBlockEntity})
-     * always fail closed to standard Vanilla {@code saveAdditional}/{@code loadWithComponents}.
+     * classes so third-party modded subclasses (e.g. Iron Chests) always fail closed to standard
+     * Vanilla {@code saveAdditional}/{@code loadWithComponents}.
      */
     static boolean isVanillaBlockEntity(BlockEntity be) {
         if (be == null) return false;
@@ -94,6 +88,56 @@ public final class NbtRuntimeOps {
         return cls.getName().startsWith("net.minecraft.")
                 || (!TEST_TRUSTED_VANILLA_BLOCK_ENTITIES.isEmpty()
                         && TEST_TRUSTED_VANILLA_BLOCK_ENTITIES.contains(cls));
+    }
+
+    private static BlockEntity resolveLoadedBlockEntity(
+            ServerLevel level, double bx, double by, double bz
+    ) {
+        BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
+        pos.set(Mth.floor(bx), Mth.floor(by), Mth.floor(bz));
+        if (!BlockRuntimeOps.isPosLoaded(level, pos)) {
+            return null;
+        }
+        return level.getBlockEntity(pos);
+    }
+
+    private static BlockEntity resolveLoadedBlockEntity(
+            ServerLevel level, double x, double y, double z, CoordExpr bp
+    ) {
+        double bx = bp.x().kind() == CoordExpr.CoordKind.RELATIVE ? x + bp.x().value() : bp.x().value();
+        double by = bp.y().kind() == CoordExpr.CoordKind.RELATIVE ? y + bp.y().value() : bp.y().value();
+        double bz = bp.z().kind() == CoordExpr.CoordKind.RELATIVE ? z + bp.z().value() : bp.z().value();
+        return resolveLoadedBlockEntity(level, bx, by, bz);
+    }
+
+    /**
+     * Unified BlockEntity carrier pre-check: validates strict Vanilla {@code BlockEntity} identity
+     * and extracts the leading static top-level {@link CompiledPath.PathSegment.FieldKey}, or
+     * returns {@code null} when the path is empty, dynamic, or starts with a non-field segment.
+     */
+    private static String staticFirstFieldKeyForVanillaBlockEntity(BlockEntity be, CompiledPath path) {
+        if (!isVanillaBlockEntity(be) || path == null || path.isEmpty() || path.hasDynamicSegments()) {
+            return null;
+        }
+        return (path.segments().get(0) instanceof CompiledPath.PathSegment.FieldKey fk) ? fk.key() : null;
+    }
+
+    private static boolean isStandardContainerItemsCarrier(BlockEntity be) {
+        return EntityNbtFilterBridge.containerSavesEmptyItems(be) || be instanceof ShulkerBoxBlockEntity;
+    }
+
+    /**
+     * Extracts the unsigned slot index from a {@code Items[{Slot:<byte>}]} path segment at index 1,
+     * or returns {@code -1} if {@code segs} does not match a single-byte {@code Slot} filter.
+     */
+    private static int extractSingleSlotFilterIndex(List<CompiledPath.PathSegment> segs) {
+        if (segs.size() >= 2
+                && segs.get(1) instanceof CompiledPath.PathSegment.FilteredList fl
+                && fl.filter().size() == 1
+                && fl.filter().get("Slot") instanceof NbtValue.NbtByte sb) {
+            return sb.value() & 0xFF;
+        }
+        return -1;
     }
 
     /**
@@ -377,14 +421,9 @@ public final class NbtRuntimeOps {
             StateLoc.BlockPath bp, NumericType numType, double scale, int val,
             Object[] macroArgs, List<String> paramNames
     ) {
-        double bx = bp.pos().x().kind() == CoordExpr.CoordKind.RELATIVE ? x + bp.pos().x().value() : bp.pos().x().value();
-        double by = bp.pos().y().kind() == CoordExpr.CoordKind.RELATIVE ? y + bp.pos().y().value() : bp.pos().y().value();
-        double bz = bp.pos().z().kind() == CoordExpr.CoordKind.RELATIVE ? z + bp.pos().z().value() : bp.pos().z().value();
-        BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
-        pos.set(Mth.floor(bx), Mth.floor(by), Mth.floor(bz));
-        if (!BlockRuntimeOps.isPosLoaded(level, pos)) return;
-        BlockEntity be = level.getBlockEntity(pos);
+        BlockEntity be = resolveLoadedBlockEntity(level, x, y, z, bp.pos());
         if (be == null) return;
+        BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
         Tag boxed = irNbtToMcTag(numType.boxScaled(val, scale));
         int fastWrite = tryFastWriteBlockEntityNbtPath(
                 level, pos, be, bp.path(), StorageOpKind.SET, boxed, null, 0, true, macroArgs, paramNames);
@@ -437,23 +476,7 @@ public final class NbtRuntimeOps {
             CompoundTag partial = saveEntityForCompiledPath(e, path, macroArgs, params);
             found = readUniqueMcTagPath(level, partial, path, macroArgs, params);
         }
-        if (found == null || found instanceof EndTag) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        if (hasScale) {
-            if (!(found instanceof NumericTag nt)) {
-                state.lastSuccess = false;
-                state.lastResult = 0;
-                return;
-            }
-            state.lastSuccess = true;
-            state.lastResult = Mth.floor(tagDouble(nt) * scale);
-            return;
-        }
-        state.lastSuccess = true;
-        state.lastResult = mcTagDataGetResult(found, 1.0);
+        finishDataGetFromTag(state, found, hasScale, scale);
     }
 
     @SuppressWarnings("unchecked")
@@ -565,14 +588,7 @@ public final class NbtRuntimeOps {
             JitExecState state, ServerLevel level, double bx, double by, double bz,
             Object pathObj, boolean hasScale, double scale
     ) {
-        BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
-        pos.set(Mth.floor(bx), Mth.floor(by), Mth.floor(bz));
-        if (!BlockRuntimeOps.isPosLoaded(level, pos)) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        BlockEntity be = level.getBlockEntity(pos);
+        BlockEntity be = resolveLoadedBlockEntity(level, bx, by, bz);
         if (be == null) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -598,23 +614,7 @@ public final class NbtRuntimeOps {
             CompoundTag tag = EntityNbtFilterBridge.saveBlockEntityFilteredSingle(be, level.registryAccess(), topKey);
             found = readUniqueMcTagPath(level, tag, path, null, List.of());
         }
-        if (found == null || found instanceof EndTag) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        if (hasScale) {
-            if (!(found instanceof NumericTag nt)) {
-                state.lastSuccess = false;
-                state.lastResult = 0;
-                return;
-            }
-            state.lastSuccess = true;
-            state.lastResult = Mth.floor(tagDouble(nt) * scale);
-            return;
-        }
-        state.lastSuccess = true;
-        state.lastResult = mcTagDataGetResult(found, 1.0);
+        finishDataGetFromTag(state, found, hasScale, scale);
     }
 
     @SuppressWarnings("unchecked")
@@ -626,19 +626,13 @@ public final class NbtRuntimeOps {
         int ix = Mth.floor(bx);
         int iy = Mth.floor(by);
         int iz = Mth.floor(bz);
-        BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
-        pos.set(ix, iy, iz);
-        if (!BlockRuntimeOps.isPosLoaded(level, pos)) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        BlockEntity be = level.getBlockEntity(pos);
+        BlockEntity be = resolveLoadedBlockEntity(level, bx, by, bz);
         if (be == null) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return;
         }
+        BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
         Tag singleLiteral = null;
         boolean singleOwned = false;
         List<Tag> vals = null;
@@ -687,19 +681,13 @@ public final class NbtRuntimeOps {
     public static void blockDataRemove(
             JitExecState state, ServerLevel level, double bx, double by, double bz, Object pathObj
     ) {
-        BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
-        pos.set(Mth.floor(bx), Mth.floor(by), Mth.floor(bz));
-        if (!BlockRuntimeOps.isPosLoaded(level, pos)) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        BlockEntity be = level.getBlockEntity(pos);
+        BlockEntity be = resolveLoadedBlockEntity(level, bx, by, bz);
         if (be == null) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return;
         }
+        BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
         CompiledPath bPath = (CompiledPath) pathObj;
         int fastRemove = tryFastWriteBlockEntityNbtPath(
                 level, pos, be, bPath, StorageOpKind.REMOVE, null, null, 0, false, null, List.of());
@@ -807,9 +795,7 @@ public final class NbtRuntimeOps {
     }
 
     static void preserveEntityFastReadSideEffects(Entity e) {
-        if (e instanceof AbstractVillager v && v.level() != null && !v.level().isClientSide()) {
-            v.getOffers();
-        }
+        EntityNbtFilterBridge.preserveEmptyFilterSideEffects(e);
     }
 
     static boolean isDirectEntityDataPath(
@@ -937,47 +923,31 @@ public final class NbtRuntimeOps {
             if (!EntityNbtFilterBridge.usesVanillaSaveWithoutId(e)) {
                 return null;
             }
-            Boolean res = switch (fk.key()) {
-                //? if >=1.21.5 {
-                case "Pos", "Rotation", "Motion", "OnGround", "Invulnerable", "Fire", "Air",
-                     "PortalCooldown", "UUID", "fall_distance" -> Boolean.TRUE;
-                //? } else {
-                //case "Pos", "Rotation", "Motion", "OnGround", "Invulnerable", "Fire", "Air",
-                //     "PortalCooldown", "UUID", "FallDistance" -> Boolean.TRUE;
-                //? }
-                case "NoGravity" -> e.isNoGravity();
-                case "Silent" -> e.isSilent();
-                case "Glowing" -> e.hasGlowingTag();
-                case "CustomNameVisible" -> e.isCustomNameVisible();
-                case "CustomName" -> e.getCustomName() != null;
-                case "TicksFrozen" -> e.getTicksFrozen() > 0;
-                case "Tags" -> !e.getTags().isEmpty();
-                case "Health", "HurtTime", "DeathTime", "HurtByTimestamp", "AbsorptionAmount", "FallFlying" ->
-                        (e instanceof LivingEntity) ? Boolean.TRUE : null;
-                case "NoAI" -> (e instanceof Mob m) ? m.isNoAi() : null;
-                case "LeftHanded", "CanPickUpLoot", "PersistenceRequired" ->
-                        (e instanceof Mob) ? Boolean.TRUE : null;
-                case "Age" -> (e instanceof AgeableMob || e instanceof ItemEntity) ? Boolean.TRUE : null;
-                case "Sitting" -> (e instanceof TamableAnimal) ? Boolean.TRUE : null;
-                case "Owner" -> {
-                    if (e instanceof TamableAnimal ta) {
-                        //? if >=1.21.5 {
-                        yield ta.getOwnerReference() != null;
-                        //? } else {
-                        //yield ta.getOwnerUUID() != null;
-                        //? }
+            String key = fk.key();
+            Boolean res = EntityNbtFilterBridge.checkDirectBaseKeyExists(e, key);
+            if (res == null) {
+                res = switch (key) {
+                    //? if >=1.21.5 {
+                    case "fall_distance" -> Boolean.TRUE;
+                    //? } else {
+                    //case "FallDistance" -> Boolean.TRUE;
+                    //? }
+                    case "Owner" -> {
+                        if (e instanceof TamableAnimal ta) {
+                            //? if >=1.21.5 {
+                            yield ta.getOwnerReference() != null;
+                            //? } else {
+                            //yield ta.getOwnerUUID() != null;
+                            //? }
+                        }
+                        yield null;
                     }
-                    yield null;
-                }
-                case "SelectedItemSlot" -> (e instanceof Player);
-                case "SelectedItem" -> (e instanceof Player p) ? !p.getMainHandItem().isEmpty() : Boolean.FALSE;
-                case "Item" -> (e instanceof ItemEntity ie) ? !ie.getItem().isEmpty() : null;
-                case "playerGameType" -> (e instanceof ServerPlayer);
-                case "interpolation_duration", "teleport_duration", "view_range",
-                     "shadow_radius", "shadow_strength", "width", "height",
-                     "glow_color_override", "billboard" -> (e instanceof Display) ? Boolean.TRUE : null;
-                default -> null;
-            };
+                    case "interpolation_duration", "teleport_duration", "view_range",
+                         "shadow_radius", "shadow_strength", "width", "height",
+                         "glow_color_override", "billboard" -> (e instanceof Display) ? Boolean.TRUE : null;
+                    default -> null;
+                };
+            }
             if (res != null) {
                 preserveEntityFastReadSideEffects(e);
             }
@@ -1053,14 +1023,11 @@ public final class NbtRuntimeOps {
     }
 
     static boolean isDefinitivelyAbsentBlockEntityPath(BlockEntity be, CompiledPath path) {
-        if (!isVanillaBlockEntity(be) || path == null || path.isEmpty() || path.hasDynamicSegments()) {
+        String top = staticFirstFieldKeyForVanillaBlockEntity(be, path);
+        if (top == null) {
             return false;
         }
         List<CompiledPath.PathSegment> segs = path.segments();
-        if (!(segs.get(0) instanceof CompiledPath.PathSegment.FieldKey fk)) {
-            return false;
-        }
-        String top = fk.key();
         if (be instanceof BaseContainerBlockEntity bcb) {
             if (LockCode.TAG_LOCK.equals(top) && EntityNbtFilterBridge.isContainerUnlocked(bcb)) {
                 return true;
@@ -1068,7 +1035,7 @@ public final class NbtRuntimeOps {
             if ("CustomName".equals(top) && bcb.getCustomName() == null) {
                 return true;
             }
-            if ("Items".equals(top) && (containerSavesEmptyItems(be) || be instanceof ShulkerBoxBlockEntity)) {
+            if ("Items".equals(top) && isStandardContainerItemsCarrier(be)) {
                 if (be instanceof RandomizableContainer rc && rc.getLootTable() != null) {
                     return true;
                 }
@@ -1094,10 +1061,9 @@ public final class NbtRuntimeOps {
                 if (loot != null) {
                     return true;
                 }
-                if (segs.size() >= 2 && segs.get(1) instanceof CompiledPath.PathSegment.FilteredList fl
-                        && fl.filter().size() == 1 && fl.filter().get("Slot") instanceof NbtValue.NbtByte sb) {
-                    int slot = sb.value() & 0xFF;
-                    if (slot < 0 || slot >= rc.getContainerSize()) {
+                int slot = extractSingleSlotFilterIndex(segs);
+                if (slot >= 0) {
+                    if (slot >= rc.getContainerSize()) {
                         return true;
                     }
                     ItemStack stack = rc.getItem(slot);
@@ -1119,14 +1085,11 @@ public final class NbtRuntimeOps {
     }
 
     static Tag tryFastReadBlockEntityNbtPath(ServerLevel level, BlockEntity be, CompiledPath path, boolean copyMutable) {
-        if (!isVanillaBlockEntity(be) || path == null || path.isEmpty() || path.hasDynamicSegments()) {
+        String top = staticFirstFieldKeyForVanillaBlockEntity(be, path);
+        if (top == null) {
             return null;
         }
         List<CompiledPath.PathSegment> segs = path.segments();
-        if (!(segs.get(0) instanceof CompiledPath.PathSegment.FieldKey fk)) {
-            return null;
-        }
-        String top = fk.key();
         if (be instanceof RandomizableContainer rc) {
             if ("LootTable".equals(top) && segs.size() == 1) {
                 String lootId = TurboItemNbtCompat.getContainerLootTableId(rc);
@@ -1158,15 +1121,6 @@ public final class NbtRuntimeOps {
             return ByteTag.valueOf(sbe.isWaxed());
         }
         return null;
-    }
-
-    private static boolean containerSavesEmptyItems(BlockEntity be) {
-        return be instanceof ChestBlockEntity
-                || be instanceof BarrelBlockEntity
-                || be instanceof DispenserBlockEntity
-                || be instanceof HopperBlockEntity
-                || be instanceof AbstractFurnaceBlockEntity
-                || be instanceof BrewingStandBlockEntity;
     }
 
     static Integer tryFastBlockDataExists(BlockEntity be, CompiledPath path) {
@@ -1239,13 +1193,13 @@ public final class NbtRuntimeOps {
                     return 1;
                 }
             }
-            if ("Items".equals(top) && (containerSavesEmptyItems(be) || be instanceof ShulkerBoxBlockEntity)) {
+            if ("Items".equals(top) && isStandardContainerItemsCarrier(be)) {
                 if (be instanceof RandomizableContainer rc && rc.getLootTable() != null) {
                     return 0;
                 }
                 if (bcb.isEmpty()) {
                     if (segs.size() == 1) {
-                        return containerSavesEmptyItems(be) ? 1 : 0;
+                        return EntityNbtFilterBridge.containerSavesEmptyItems(be) ? 1 : 0;
                     }
                     return 0;
                 }
@@ -1263,7 +1217,7 @@ public final class NbtRuntimeOps {
                     return 0;
                 }
                 if (segs.size() == 1) {
-                    if (containerSavesEmptyItems(be)) {
+                    if (EntityNbtFilterBridge.containerSavesEmptyItems(be)) {
                         return 1;
                     }
                     if (be instanceof ShulkerBoxBlockEntity) {
@@ -1276,10 +1230,9 @@ public final class NbtRuntimeOps {
                     }
                     return null;
                 }
-                if (segs.size() >= 2 && segs.get(1) instanceof CompiledPath.PathSegment.FilteredList fl
-                        && fl.filter().size() == 1 && fl.filter().get("Slot") instanceof NbtValue.NbtByte sb) {
-                    int slot = sb.value() & 0xFF;
-                    if (slot < 0 || slot >= rc.getContainerSize()) {
+                int slot = extractSingleSlotFilterIndex(segs);
+                if (slot >= 0) {
+                    if (slot >= rc.getContainerSize()) {
                         return 0;
                     }
                     ItemStack stack = rc.getItem(slot);
@@ -1727,14 +1680,11 @@ public final class NbtRuntimeOps {
     private static boolean tryFastReadBlockEntityScalarResult(
             JitExecState state, ServerLevel level, BlockEntity be, CompiledPath path, boolean hasScale, double scale
     ) {
-        if (!isVanillaBlockEntity(be) || path == null || path.isEmpty() || path.hasDynamicSegments()) {
+        String top = staticFirstFieldKeyForVanillaBlockEntity(be, path);
+        if (top == null) {
             return false;
         }
         List<CompiledPath.PathSegment> segs = path.segments();
-        if (!(segs.get(0) instanceof CompiledPath.PathSegment.FieldKey fk)) {
-            return false;
-        }
-        String top = fk.key();
         if (be instanceof CommandBlockEntity cbe && segs.size() == 1) {
             BaseCommandBlock cb = cbe.getCommandBlock();
             return switch (top) {
@@ -2176,14 +2126,11 @@ public final class NbtRuntimeOps {
             Tag singleLiteral, List<Tag> vals, int insertIdx, boolean ownedValue,
             Object[] macroArgs, List<String> paramNames
     ) {
-        if (!isVanillaBlockEntity(be) || path == null || path.isEmpty() || path.hasDynamicSegments()) {
+        String top = staticFirstFieldKeyForVanillaBlockEntity(be, path);
+        if (top == null) {
             return -1;
         }
         List<CompiledPath.PathSegment> segs = path.segments();
-        if (!(segs.get(0) instanceof CompiledPath.PathSegment.FieldKey fk)) {
-            return -1;
-        }
-        String top = fk.key();
 
         // Carrier 0: BaseContainerBlockEntity direct lock, CustomName, and empty Items fast paths
         if (be instanceof BaseContainerBlockEntity bcb) {
@@ -2234,7 +2181,7 @@ public final class NbtRuntimeOps {
                 }
                 //? }
             }
-            if ("Items".equals(top) && (containerSavesEmptyItems(be) || be instanceof ShulkerBoxBlockEntity)) {
+            if ("Items".equals(top) && isStandardContainerItemsCarrier(be)) {
                 boolean hasLootTable = be instanceof RandomizableContainer rc && rc.getLootTable() != null;
                 if (hasLootTable) {
                     if (op == StorageOpKind.REMOVE) {
@@ -2266,11 +2213,9 @@ public final class NbtRuntimeOps {
         // Carrier 1: RandomizableContainerBlockEntity single-slot direct update
         if (be instanceof RandomizableContainer rc && be instanceof RandomizableContainerBlockEntity
                 && "Items".equals(top) && rc.getLootTable() == null) {
-            if (segs.size() >= 2
-                    && segs.get(1) instanceof CompiledPath.PathSegment.FilteredList fl
-                    && fl.filter().size() == 1 && fl.filter().get("Slot") instanceof NbtValue.NbtByte sb) {
-                int slot = sb.value() & 0xFF;
-                if (slot < 0 || slot >= rc.getContainerSize()) {
+            int slot = extractSingleSlotFilterIndex(segs);
+            if (slot >= 0) {
+                if (slot >= rc.getContainerSize()) {
                     return op == StorageOpKind.REMOVE ? 0 : -1;
                 }
                 ItemStack curStack = rc.getItem(slot);
@@ -2386,95 +2331,43 @@ public final class NbtRuntimeOps {
             return (copyMutable && !isImmutableTag(found)) ? found.copy() : found;
         }
         if (segs.size() == 1) {
-            Tag direct = switch (k) {
-                case "Pos" -> {
-                    Entity veh = e.getVehicle();
-                    ListTag lt = new ListTag();
-                    lt.add(DoubleTag.valueOf(veh != null ? veh.getX() : e.getX()));
-                    lt.add(DoubleTag.valueOf(e.getY()));
-                    lt.add(DoubleTag.valueOf(veh != null ? veh.getZ() : e.getZ()));
-                    yield lt;
-                }
-                case "Rotation" -> {
-                    ListTag lt = new ListTag();
-                    lt.add(FloatTag.valueOf(e.getYRot()));
-                    lt.add(FloatTag.valueOf(e.getXRot()));
-                    yield lt;
-                }
-                case "Motion" -> {
-                    Vec3 m = e.getDeltaMovement();
-                    ListTag lt = new ListTag();
-                    lt.add(DoubleTag.valueOf(m.x));
-                    lt.add(DoubleTag.valueOf(m.y));
-                    lt.add(DoubleTag.valueOf(m.z));
-                    yield lt;
-                }
-                case "OnGround" -> ByteTag.valueOf(e.onGround());
-                case "Invulnerable" -> ByteTag.valueOf(e.isInvulnerable());
-                case "NoGravity" -> e.isNoGravity() ? ByteTag.ONE : null;
-                case "Silent" -> e.isSilent() ? ByteTag.ONE : null;
-                case "Glowing" -> e.hasGlowingTag() ? ByteTag.ONE : null;
-                case "CustomNameVisible" -> e.isCustomNameVisible() ? ByteTag.ONE : null;
-                case "Fire" -> ShortTag.valueOf((short) e.getRemainingFireTicks());
-                case "Air" -> ShortTag.valueOf((short) e.getAirSupply());
-                case "PortalCooldown" -> IntTag.valueOf(e.getPortalCooldown());
-                case "TicksFrozen" -> e.getTicksFrozen() > 0 ? IntTag.valueOf(e.getTicksFrozen()) : null;
-                //? if >=1.21.5 {
-                case "fall_distance" -> DoubleTag.valueOf(e.fallDistance);
-                //? } else {
-                //case "FallDistance" -> FloatTag.valueOf(e.fallDistance);
-                //? }
-                case "UUID" -> new IntArrayTag(UUIDUtil.uuidToIntArray(e.getUUID()));
-                case "Tags" -> {
-                    Set<String> tags = e.getTags();
-                    if (tags.isEmpty()) yield null;
-                    ListTag lt = new ListTag();
-                    for (String t : tags) lt.add(StringTag.valueOf(t));
-                    yield lt;
-                }
-                case "Health" -> (e instanceof LivingEntity le) ? FloatTag.valueOf(le.getHealth()) : null;
-                case "HurtTime" -> (e instanceof LivingEntity le) ? ShortTag.valueOf((short) le.hurtTime) : null;
-                case "DeathTime" -> (e instanceof LivingEntity le) ? ShortTag.valueOf((short) le.deathTime) : null;
-                case "HurtByTimestamp" -> (e instanceof LivingEntity le) ? IntTag.valueOf(le.getLastHurtByMobTimestamp()) : null;
-                case "AbsorptionAmount" -> (e instanceof LivingEntity le) ? FloatTag.valueOf(le.getAbsorptionAmount()) : null;
-                case "FallFlying" -> (e instanceof LivingEntity le) ? ByteTag.valueOf(le.isFallFlying()) : null;
-                case "NoAI" -> (e instanceof Mob m && m.isNoAi()) ? ByteTag.ONE : null;
-                case "LeftHanded" -> (e instanceof Mob m) ? ByteTag.valueOf(m.isLeftHanded()) : null;
-                case "CanPickUpLoot" -> (e instanceof Mob m) ? ByteTag.valueOf(m.canPickUpLoot()) : null;
-                case "PersistenceRequired" -> (e instanceof Mob m) ? ByteTag.valueOf(m.isPersistenceRequired()) : null;
-                case "Age" -> (e instanceof AgeableMob am) ? IntTag.valueOf(am.getAge())
-                        : ((e instanceof ItemEntity ie) ? ShortTag.valueOf((short) ie.getAge()) : null);
-                case "Sitting" -> (e instanceof TamableAnimal ta) ? ByteTag.valueOf(ta.isOrderedToSit()) : null;
-                case "Owner" -> {
-                    if (e instanceof TamableAnimal ta) {
-                        //? if >=1.21.5 {
-                        var ref = ta.getOwnerReference();
-                        UUID ownerUuid = ref != null ? ref.getUUID() : null;
-                        //? } else {
-                        //UUID ownerUuid = ta.getOwnerUUID();
-                        //? }
-                        yield ownerUuid != null ? new IntArrayTag(UUIDUtil.uuidToIntArray(ownerUuid)) : null;
+            Tag direct = EntityNbtFilterBridge.readDirectBaseKeyTag(e, k);
+            if (direct == null) {
+                direct = switch (k) {
+                    //? if >=1.21.5 {
+                    case "fall_distance" -> DoubleTag.valueOf(e.fallDistance);
+                    //? } else {
+                    //case "FallDistance" -> FloatTag.valueOf(e.fallDistance);
+                    //? }
+                    case "Owner" -> {
+                        if (e instanceof TamableAnimal ta) {
+                            //? if >=1.21.5 {
+                            var ref = ta.getOwnerReference();
+                            UUID ownerUuid = ref != null ? ref.getUUID() : null;
+                            //? } else {
+                            //UUID ownerUuid = ta.getOwnerUUID();
+                            //? }
+                            yield ownerUuid != null ? new IntArrayTag(UUIDUtil.uuidToIntArray(ownerUuid)) : null;
+                        }
+                        yield null;
                     }
-                    yield null;
-                }
-                case "interpolation_duration" -> (e instanceof Display d) ? IntTag.valueOf(((InvokerDisplay) d).mcfjit$getTransformationInterpolationDuration()) : null;
-                case "teleport_duration" -> (e instanceof Display d) ? IntTag.valueOf(((InvokerDisplay) d).mcfjit$getPosRotInterpolationDuration()) : null;
-                case "view_range" -> (e instanceof Display d) ? FloatTag.valueOf(((InvokerDisplay) d).mcfjit$getViewRange()) : null;
-                case "shadow_radius" -> (e instanceof Display d) ? FloatTag.valueOf(((InvokerDisplay) d).mcfjit$getShadowRadius()) : null;
-                case "shadow_strength" -> (e instanceof Display d) ? FloatTag.valueOf(((InvokerDisplay) d).mcfjit$getShadowStrength()) : null;
-                case "width" -> (e instanceof Display d) ? FloatTag.valueOf(((InvokerDisplay) d).mcfjit$getWidth()) : null;
-                case "height" -> (e instanceof Display d) ? FloatTag.valueOf(((InvokerDisplay) d).mcfjit$getHeight()) : null;
-                case "glow_color_override" -> (e instanceof Display d) ? IntTag.valueOf(((InvokerDisplay) d).mcfjit$getGlowColorOverride()) : null;
-                case "billboard" -> (e instanceof Display d) ? StringTag.valueOf(((InvokerDisplay) d).mcfjit$getBillboardConstraints().getSerializedName()) : null;
-                //? if >=1.21.5 {
-                case "SelectedItemSlot" -> (e instanceof Player p) ? IntTag.valueOf(p.getInventory().getSelectedSlot()) : null;
-                case "playerGameType" -> (e instanceof ServerPlayer sp && sp.gameMode() != null) ? IntTag.valueOf(sp.gameMode().getId()) : null;
-                //? } else {
-                //case "SelectedItemSlot" -> (e instanceof Player p) ? IntTag.valueOf(p.getInventory().selected) : null;
-                //case "playerGameType" -> (e instanceof ServerPlayer sp && sp.gameMode != null) ? IntTag.valueOf(sp.gameMode.getGameModeForPlayer().getId()) : null;
-                //? }
-                default -> null;
-            };
+                    case "interpolation_duration" -> (e instanceof Display d) ? IntTag.valueOf(((InvokerDisplay) d).mcfjit$getTransformationInterpolationDuration()) : null;
+                    case "teleport_duration" -> (e instanceof Display d) ? IntTag.valueOf(((InvokerDisplay) d).mcfjit$getPosRotInterpolationDuration()) : null;
+                    case "view_range" -> (e instanceof Display d) ? FloatTag.valueOf(((InvokerDisplay) d).mcfjit$getViewRange()) : null;
+                    case "shadow_radius" -> (e instanceof Display d) ? FloatTag.valueOf(((InvokerDisplay) d).mcfjit$getShadowRadius()) : null;
+                    case "shadow_strength" -> (e instanceof Display d) ? FloatTag.valueOf(((InvokerDisplay) d).mcfjit$getShadowStrength()) : null;
+                    case "width" -> (e instanceof Display d) ? FloatTag.valueOf(((InvokerDisplay) d).mcfjit$getWidth()) : null;
+                    case "height" -> (e instanceof Display d) ? FloatTag.valueOf(((InvokerDisplay) d).mcfjit$getHeight()) : null;
+                    case "glow_color_override" -> (e instanceof Display d) ? IntTag.valueOf(((InvokerDisplay) d).mcfjit$getGlowColorOverride()) : null;
+                    case "billboard" -> (e instanceof Display d) ? StringTag.valueOf(((InvokerDisplay) d).mcfjit$getBillboardConstraints().getSerializedName()) : null;
+                    //? if >=1.21.5 {
+                    case "playerGameType" -> (e instanceof ServerPlayer sp && sp.gameMode() != null) ? IntTag.valueOf(sp.gameMode().getId()) : null;
+                    //? } else {
+                    //case "playerGameType" -> (e instanceof ServerPlayer sp && sp.gameMode != null) ? IntTag.valueOf(sp.gameMode.getGameModeForPlayer().getId()) : null;
+                    //? }
+                    default -> null;
+                };
+            }
             if (direct != null) {
                 preserveEntityFastReadSideEffects(e);
             }
@@ -4149,14 +4042,7 @@ public final class NbtRuntimeOps {
                 yield readAllMcTagPath(level, partial, fe.path(), macroArgs, paramNames);
             }
             case NbtValueExpr.FromBlock fb -> {
-                CoordExpr bp = fb.pos();
-                double bx = bp.x().kind() == CoordExpr.CoordKind.RELATIVE ? x + bp.x().value() : bp.x().value();
-                double by = bp.y().kind() == CoordExpr.CoordKind.RELATIVE ? y + bp.y().value() : bp.y().value();
-                double bz = bp.z().kind() == CoordExpr.CoordKind.RELATIVE ? z + bp.z().value() : bp.z().value();
-                BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
-                pos.set(Mth.floor(bx), Mth.floor(by), Mth.floor(bz));
-                if (!BlockRuntimeOps.isPosLoaded(level, pos)) yield List.of();
-                BlockEntity be = level.getBlockEntity(pos);
+                BlockEntity be = resolveLoadedBlockEntity(level, x, y, z, fb.pos());
                 if (be == null) yield List.of();
                 yield readBlockEntityPathAll(level, be, fb.path(), copyMutable, macroArgs, paramNames);
             }
@@ -4248,14 +4134,7 @@ public final class NbtRuntimeOps {
                 yield readMcTagPath(level, partial, fe.path(), macroArgs, paramNames);
             }
             case NbtValueExpr.FromBlock fb -> {
-                CoordExpr bp = fb.pos();
-                double bx = bp.x().kind() == CoordExpr.CoordKind.RELATIVE ? x + bp.x().value() : bp.x().value();
-                double by = bp.y().kind() == CoordExpr.CoordKind.RELATIVE ? y + bp.y().value() : bp.y().value();
-                double bz = bp.z().kind() == CoordExpr.CoordKind.RELATIVE ? z + bp.z().value() : bp.z().value();
-                BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
-                pos.set(Mth.floor(bx), Mth.floor(by), Mth.floor(bz));
-                if (!BlockRuntimeOps.isPosLoaded(level, pos)) yield null;
-                BlockEntity be = level.getBlockEntity(pos);
+                BlockEntity be = resolveLoadedBlockEntity(level, x, y, z, fb.pos());
                 if (be == null) yield null;
                 yield readBlockEntityPathSingle(level, be, fb.path(), copyMutable, macroArgs, paramNames);
             }

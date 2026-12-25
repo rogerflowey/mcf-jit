@@ -15,20 +15,15 @@ import com.mcfjit.turbo.api.EntityIndexAccess;
 import com.mcfjit.turbo.api.EntityIndexRegistry;
 import com.mcfjit.turbo.entity.ObservingTagSet;
 import com.mcfjit.turbo.entity.ServerLevelEntityIndex;
-import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import com.mojang.brigadier.StringReader;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
-import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.core.Holder;
 import net.minecraft.core.SectionPos;
-import net.minecraft.core.UUIDUtil;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.core.registries.Registries;
-import net.minecraft.nbt.*;
 import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -65,11 +60,15 @@ public final class SelectorRuntimeOps {
     private static final String[] EMPTY_STRINGS = new String[0];
     private static final ScoreRange[] EMPTY_SCORE_RANGES = new ScoreRange[0];
     private static final Objective[] NO_OBJECTIVES = new Objective[0];
-    private static final FastNbtFilter[] EMPTY_NBT_FILTERS = new FastNbtFilter[0];
     private static final PredicateRuntimeBridge.SelectorPredicateFilter[] EMPTY_PRED_FILTERS =
             new PredicateRuntimeBridge.SelectorPredicateFilter[0];
     @SuppressWarnings("unchecked")
     private static final TagKey<EntityType<?>>[] EMPTY_TYPE_TAGS = new TagKey[0];
+
+    private static final int MODE_COLLECT = 0;
+    private static final int MODE_TOPK = 1;
+    private static final int MODE_COUNT = 2;
+    private static final int MODE_SINGLE = 3;
 
     /**
      * Exact binary floating-point epsilon (1/16 block) added to {@code distance=..R} spatial AABB
@@ -98,9 +97,12 @@ public final class SelectorRuntimeOps {
 
     private static final ThreadLocal<MutableCssView> TL_SELECTOR_CSS_VIEW =
             ThreadLocal.withInitial(MutableCssView::new);
+    private static final ThreadLocal<Entity[]> TL_SINGLE_OUT =
+            ThreadLocal.withInitial(() -> new Entity[1]);
 
     static void clearThreadLocals() {
         TL_SELECTOR_CSS_VIEW.remove();
+        TL_SINGLE_OUT.remove();
     }
 
     /**
@@ -161,24 +163,18 @@ public final class SelectorRuntimeOps {
         }
     }
 
-    private record FastNbtFilter(boolean negated, Predicate<Entity> predicate) {}
-
     /** Link-time bound {@link com.mcfjit.ir.model.ScoreHolder.Selected} stored directly in hidden-class {@code classData}. */
     record LinkedSelectedScoreHolder(CompiledSelector compiled) {}
 
     /**
-     * Link-time bound {@link ScoreSlot} with optional precompiled {@link CompiledSelector} and a
-     * 1-slot generation-validated {@link Objective} cache for zero-hash {@code scoreOpComplex}.
+     * Link-time bound {@link ScoreSlot} with optional precompiled {@link CompiledSelector} and an
+     * atomic immutable generation-validated {@link ScoreRuntimeOps.ObjectiveBinding} snapshot for
+     * lock-free zero-hash {@code scoreOpComplex}.
      */
     static final class LinkedScoreSlot {
         private final ScoreSlot raw;
         private final CompiledSelector compiled;
-        volatile ServerScoreboard cachedBoard;
-        volatile long cachedObjGen;
-        volatile Objective cachedObj;
-        volatile boolean cachedTracked;
-        volatile boolean cachedReadOnly;
-        volatile boolean cachedAbsent;
+        volatile ScoreRuntimeOps.ObjectiveBinding binding;
 
         LinkedScoreSlot(ScoreSlot raw, CompiledSelector compiled) {
             this.raw = raw;
@@ -251,7 +247,7 @@ public final class SelectorRuntimeOps {
         final boolean hasDeltaBox;
         final double boxMinX, boxMinY, boxMinZ;
         final double boxMaxX, boxMaxY, boxMaxZ;
-        final List<FastNbtFilter> nbtFilters;
+        final List<SelectorCompiler.FastNbtFilter> nbtFilters;
         final List<PredicateRuntimeBridge.SelectorPredicateFilter> predicateFilters;
         final EntitySelector vanillaSelector;
         // Pre-flattened primitive & array fields for zero-allocation hot matching
@@ -266,7 +262,7 @@ public final class SelectorRuntimeOps {
         final String[] excludedTeamsArr;
         final String[] scoreFilterObjs;
         final ScoreRange[] scoreFilterRanges;
-        final FastNbtFilter[] nbtFiltersArr;
+        final SelectorCompiler.FastNbtFilter[] nbtFiltersArr;
         final PredicateRuntimeBridge.SelectorPredicateFilter[] predicateFiltersArr;
         final boolean hasMinDist;
         final double minDistSq;
@@ -514,7 +510,7 @@ public final class SelectorRuntimeOps {
                          boolean hasSelX, double selX, boolean hasSelY, double selY, boolean hasSelZ, double selZ,
                          boolean hasDeltaBox, double boxMinX, double boxMinY, double boxMinZ,
                          double boxMaxX, double boxMaxY, double boxMaxZ,
-                         List<FastNbtFilter> nbtFilters,
+                         List<SelectorCompiler.FastNbtFilter> nbtFilters,
                          List<PredicateRuntimeBridge.SelectorPredicateFilter> predicateFilters,
                          EntitySelector vanillaSelector) {
             this.plan = plan;
@@ -619,8 +615,8 @@ public final class SelectorRuntimeOps {
                 }
             }
             this.nbtFiltersArr = nbtFilters.isEmpty()
-                    ? EMPTY_NBT_FILTERS
-                    : nbtFilters.toArray(EMPTY_NBT_FILTERS);
+                    ? SelectorCompiler.EMPTY_NBT_FILTERS
+                    : nbtFilters.toArray(SelectorCompiler.EMPTY_NBT_FILTERS);
             this.predicateFiltersArr = predicateFilters.isEmpty()
                     ? EMPTY_PRED_FILTERS
                     : predicateFilters.toArray(EMPTY_PRED_FILTERS);
@@ -716,7 +712,7 @@ public final class SelectorRuntimeOps {
     static CompiledSelector compileSelector(ServerRuntimeCaches caches, SelectorPlan plan) {
         CompiledSelector cached = caches.selectors.get(plan);
         if (cached != null) return cached;
-        return caches.selectors.computeIfAbsent(plan, p -> buildCompiledSelector(caches, p));
+        return caches.selectors.computeIfAbsent(plan, p -> SelectorCompiler.buildCompiledSelector(caches, p));
     }
 
     /**
@@ -750,526 +746,8 @@ public final class SelectorRuntimeOps {
         return compileSelector(level, (SelectorPlan) selectorObj);
     }
 
-    private static int gamemodeBitForName(String name) {
-        return switch (name) {
-            case "survival" -> 1 << 0;
-            case "creative" -> 1 << 1;
-            case "adventure" -> 1 << 2;
-            case "spectator" -> 1 << 3;
-            default -> 0;
-        };
-    }
-
-    private static int gamemodeBitForType(GameType gt) {
-        return switch (gt) {
-            case SURVIVAL -> 1 << 0;
-            case CREATIVE -> 1 << 1;
-            case ADVENTURE -> 1 << 2;
-            case SPECTATOR -> 1 << 3;
-        };
-    }
-
-    private static float[] parseWrappedRotationRange(String v) {
-        try {
-            int dots = v.indexOf("..");
-            float rawMin, rawMax;
-            if (dots < 0) {
-                float f = Float.parseFloat(v);
-                if (!Float.isFinite(f)) return null;
-                rawMin = f;
-                rawMax = f;
-            } else {
-                String lo = v.substring(0, dots).trim();
-                String hi = v.substring(dots + 2).trim();
-                if (lo.isEmpty() && hi.isEmpty()) return null;
-                rawMin = lo.isEmpty() ? 0.0f : Float.parseFloat(lo);
-                rawMax = hi.isEmpty() ? 359.0f : Float.parseFloat(hi);
-                if (!Float.isFinite(rawMin) || !Float.isFinite(rawMax)) return null;
-            }
-            return new float[]{Mth.wrapDegrees(rawMin), Mth.wrapDegrees(rawMax)};
-        } catch (NumberFormatException e) {
-            return null;
-        }
-    }
-
-    private static String parseSelectorStringArg(String raw) {
-        try {
-            StringReader reader = new StringReader(raw);
-            String s = reader.readString();
-            reader.skipWhitespace();
-            return reader.canRead() ? null : s;
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    private static int[] parseNonNegativeIntRange(String v) {
-        try {
-            int dots = v.indexOf("..");
-            int lo, hi;
-            if (dots < 0) {
-                int n = Integer.parseInt(v);
-                if (n < 0) return null;
-                lo = n;
-                hi = n;
-            } else {
-                String loStr = v.substring(0, dots).trim();
-                String hiStr = v.substring(dots + 2).trim();
-                if (loStr.isEmpty() && hiStr.isEmpty()) return null;
-                lo = loStr.isEmpty() ? Integer.MIN_VALUE : Integer.parseInt(loStr);
-                hi = hiStr.isEmpty() ? Integer.MAX_VALUE : Integer.parseInt(hiStr);
-                if ((!loStr.isEmpty() && lo < 0) || (!hiStr.isEmpty() && hi < 0) || lo > hi) return null;
-            }
-            return new int[]{lo, hi};
-        } catch (NumberFormatException e) {
-            return null;
-        }
-    }
-
-    private static CompiledSelector buildCompiledSelector(ServerRuntimeCaches caches, SelectorPlan plan) {
-        String raw = plan.rawSelector();
-        boolean needsVanilla = false;
-        boolean requireNoTags = false;
-        boolean requireAnyTag = false;
-        EntityType<?> positiveType = null;
-        boolean hasPositiveType = false;
-        List<EntityType<?>> excludedTypes = List.of();
-        List<TagKey<EntityType<?>>> positiveTypeTags = List.of();
-        List<TagKey<EntityType<?>>> excludedTypeTags = List.of();
-        boolean hasPositiveName = false;
-        String positiveName = null;
-        List<String> excludedNames = List.of();
-        boolean hasGamemodeFilter = false;
-        boolean hasPositiveGamemode = false;
-        boolean hasNegatedGamemode = false;
-        int gamemodeAllowedMask = 0xF;
-        boolean hasLevelFilter = false;
-        int levelMin = 0;
-        int levelMax = Integer.MAX_VALUE;
-        boolean hasPositiveTeam = false;
-        String positiveTeam = null;
-        boolean requireAnyTeam = false;
-        List<String> excludedTeams = List.of();
-        boolean hasRotX = false;
-        float rotXMin = 0f, rotXMax = 0f;
-        boolean hasRotY = false;
-        float rotYMin = 0f, rotYMax = 0f;
-        boolean hasSelX = false, hasSelY = false, hasSelZ = false;
-        double selX = 0.0, selY = 0.0, selZ = 0.0;
-        boolean hasDx = false, hasDy = false, hasDz = false;
-        double dx = 0.0, dy = 0.0, dz = 0.0;
-        List<FastNbtFilter> nbtFilters = List.of();
-        List<PredicateRuntimeBridge.SelectorPredicateFilter> predicateFilters = List.of();
-
-        if (raw.startsWith("@") && raw.length() > 2 && raw.charAt(2) == '[') {
-            String inner = raw.substring(3, raw.length() - 1);
-            int depth = 0;
-            boolean inStr = false;
-            char strQuote = 0;
-            int start = 0;
-            for (int i = 0; i <= inner.length(); i++) {
-                char c = i < inner.length() ? inner.charAt(i) : ',';
-                if (inStr) {
-                    if (c == '\\' && i + 1 < inner.length()) { i++; continue; }
-                    if (c == strQuote) inStr = false;
-                    continue;
-                }
-                if (c == '"' || c == '\'') { inStr = true; strQuote = c; continue; }
-                if (c == '{' || c == '[') depth++;
-                else if (c == '}' || c == ']') depth--;
-                else if (c == ',' && depth == 0) {
-                    String part = inner.substring(start, i).trim();
-                    int eq = part.indexOf('=');
-                    if (eq > 0) {
-                        String k = part.substring(0, eq).trim();
-                        String v = part.substring(eq + 1).trim();
-                        switch (k) {
-                            case "type" -> {
-                                if (plan.base() == SelectorPlan.SelectorBase.ALL_PLAYERS
-                                        || plan.base() == SelectorPlan.SelectorBase.NEAREST_PLAYER
-                                        || plan.base() == SelectorPlan.SelectorBase.RANDOM_PLAYER) {
-                                    needsVanilla = true;
-                                } else if (v.startsWith("!#")) {
-                                    if (hasPositiveType) {
-                                        needsVanilla = true;
-                                    } else {
-                                        var tid = caches.parseMcIdCached(v.substring(2).trim());
-                                        if (tid == null) {
-                                            needsVanilla = true;
-                                        } else {
-                                            if (excludedTypeTags.isEmpty()) excludedTypeTags = new ArrayList<>(2);
-                                            excludedTypeTags.add(TagKey.create(Registries.ENTITY_TYPE, tid));
-                                        }
-                                    }
-                                } else if (v.startsWith("#")) {
-                                    if (hasPositiveType) {
-                                        needsVanilla = true;
-                                    } else {
-                                        var tid = caches.parseMcIdCached(v.substring(1).trim());
-                                        if (tid == null) {
-                                            needsVanilla = true;
-                                        } else {
-                                            if (positiveTypeTags.isEmpty()) positiveTypeTags = new ArrayList<>(2);
-                                            positiveTypeTags.add(TagKey.create(Registries.ENTITY_TYPE, tid));
-                                        }
-                                    }
-                                } else if (v.startsWith("!")) {
-                                    if (hasPositiveType) {
-                                        needsVanilla = true;
-                                    } else {
-                                        String norm = SelectorPlan.normalizeEntityType(v.substring(1).trim());
-                                        var tid = caches.parseMcIdCached(norm);
-                                        EntityType<?> et = tid != null ? BuiltInRegistries.ENTITY_TYPE.getOptional(tid).orElse(null) : null;
-                                        if (et == null) {
-                                            needsVanilla = true;
-                                        } else {
-                                            if (excludedTypes.isEmpty()) excludedTypes = new ArrayList<>(2);
-                                            excludedTypes.add(et);
-                                        }
-                                    }
-                                } else {
-                                    if (hasPositiveType || !excludedTypes.isEmpty()
-                                            || !positiveTypeTags.isEmpty() || !excludedTypeTags.isEmpty()) {
-                                        needsVanilla = true;
-                                    } else {
-                                        hasPositiveType = true;
-                                        String norm = SelectorPlan.normalizeEntityType(v);
-                                        var tid = caches.parseMcIdCached(norm);
-                                        positiveType = tid != null ? BuiltInRegistries.ENTITY_TYPE.getOptional(tid).orElse(null) : null;
-                                        if (positiveType == null) {
-                                            needsVanilla = true;
-                                        }
-                                    }
-                                }
-                            }
-                            case "tag" -> {
-                                if (v.isEmpty()) requireNoTags = true;
-                                else if (v.equals("!")) requireAnyTag = true;
-                            }
-                            case "distance", "limit", "sort", "scores" -> {}
-                            case "name" -> {
-                                boolean neg = v.startsWith("!");
-                                String body = neg ? v.substring(1).trim() : v;
-                                String parsed = parseSelectorStringArg(body);
-                                if (parsed == null) {
-                                    needsVanilla = true;
-                                } else if (neg) {
-                                    if (hasPositiveName) needsVanilla = true;
-                                    else {
-                                        if (excludedNames.isEmpty()) excludedNames = new ArrayList<>(2);
-                                        excludedNames.add(parsed);
-                                    }
-                                } else {
-                                    if (hasPositiveName || !excludedNames.isEmpty()) needsVanilla = true;
-                                    else {
-                                        hasPositiveName = true;
-                                        positiveName = parsed;
-                                    }
-                                }
-                            }
-                            case "gamemode" -> {
-                                boolean neg = v.startsWith("!");
-                                String gmName = neg ? v.substring(1).trim() : v;
-                                int bit = gamemodeBitForName(gmName);
-                                if (bit == 0) {
-                                    needsVanilla = true;
-                                } else if (neg) {
-                                    if (hasPositiveGamemode) needsVanilla = true;
-                                    else {
-                                        hasGamemodeFilter = true;
-                                        hasNegatedGamemode = true;
-                                        gamemodeAllowedMask &= ~bit;
-                                    }
-                                } else {
-                                    if (hasPositiveGamemode || hasNegatedGamemode) needsVanilla = true;
-                                    else {
-                                        hasGamemodeFilter = true;
-                                        hasPositiveGamemode = true;
-                                        gamemodeAllowedMask = bit;
-                                    }
-                                }
-                            }
-                            case "level" -> {
-                                if (hasLevelFilter) {
-                                    needsVanilla = true;
-                                } else {
-                                    int[] mm = parseNonNegativeIntRange(v);
-                                    if (mm == null) needsVanilla = true;
-                                    else {
-                                        hasLevelFilter = true;
-                                        levelMin = mm[0];
-                                        levelMax = mm[1];
-                                    }
-                                }
-                            }
-                            case "team" -> {
-                                if (v.isEmpty()) {
-                                    if (hasPositiveTeam || requireAnyTeam || !excludedTeams.isEmpty()) needsVanilla = true;
-                                    else { hasPositiveTeam = true; positiveTeam = ""; }
-                                } else if (v.equals("!")) {
-                                    if (hasPositiveTeam) needsVanilla = true;
-                                    else requireAnyTeam = true;
-                                } else if (v.startsWith("!")) {
-                                    if (hasPositiveTeam) needsVanilla = true;
-                                    else {
-                                        String tname = parseSelectorStringArg(v.substring(1).trim());
-                                        if (tname == null) needsVanilla = true;
-                                        else {
-                                            if (excludedTeams.isEmpty()) excludedTeams = new ArrayList<>(2);
-                                            excludedTeams.add(tname);
-                                        }
-                                    }
-                                } else {
-                                    if (hasPositiveTeam || requireAnyTeam || !excludedTeams.isEmpty()) needsVanilla = true;
-                                    else {
-                                        String tname = parseSelectorStringArg(v);
-                                        if (tname == null) needsVanilla = true;
-                                        else { hasPositiveTeam = true; positiveTeam = tname; }
-                                    }
-                                }
-                            }
-                            case "x_rotation" -> {
-                                if (hasRotX) needsVanilla = true;
-                                else {
-                                    float[] mm = parseWrappedRotationRange(v);
-                                    if (mm == null) needsVanilla = true;
-                                    else { hasRotX = true; rotXMin = mm[0]; rotXMax = mm[1]; }
-                                }
-                            }
-                            case "y_rotation" -> {
-                                if (hasRotY) needsVanilla = true;
-                                else {
-                                    float[] mm = parseWrappedRotationRange(v);
-                                    if (mm == null) needsVanilla = true;
-                                    else { hasRotY = true; rotYMin = mm[0]; rotYMax = mm[1]; }
-                                }
-                            }
-                            case "x" -> {
-                                if (hasSelX) needsVanilla = true;
-                                else {
-                                    try { selX = Double.parseDouble(v); if (Double.isFinite(selX)) hasSelX = true; else needsVanilla = true; }
-                                    catch (NumberFormatException e) { needsVanilla = true; }
-                                }
-                            }
-                            case "y" -> {
-                                if (hasSelY) needsVanilla = true;
-                                else {
-                                    try { selY = Double.parseDouble(v); if (Double.isFinite(selY)) hasSelY = true; else needsVanilla = true; }
-                                    catch (NumberFormatException e) { needsVanilla = true; }
-                                }
-                            }
-                            case "z" -> {
-                                if (hasSelZ) needsVanilla = true;
-                                else {
-                                    try { selZ = Double.parseDouble(v); if (Double.isFinite(selZ)) hasSelZ = true; else needsVanilla = true; }
-                                    catch (NumberFormatException e) { needsVanilla = true; }
-                                }
-                            }
-                            case "dx" -> {
-                                if (hasDx) needsVanilla = true;
-                                else {
-                                    try { dx = Double.parseDouble(v); if (Double.isFinite(dx)) hasDx = true; else needsVanilla = true; }
-                                    catch (NumberFormatException e) { needsVanilla = true; }
-                                }
-                            }
-                            case "dy" -> {
-                                if (hasDy) needsVanilla = true;
-                                else {
-                                    try { dy = Double.parseDouble(v); if (Double.isFinite(dy)) hasDy = true; else needsVanilla = true; }
-                                    catch (NumberFormatException e) { needsVanilla = true; }
-                                }
-                            }
-                            case "dz" -> {
-                                if (hasDz) needsVanilla = true;
-                                else {
-                                    try { dz = Double.parseDouble(v); if (Double.isFinite(dz)) hasDz = true; else needsVanilla = true; }
-                                    catch (NumberFormatException e) { needsVanilla = true; }
-                                }
-                            }
-                            case "nbt" -> {
-                                FastNbtFilter f = tryCompileFastNbtFilter(v);
-                                if (f != null) {
-                                    if (nbtFilters.isEmpty()) nbtFilters = new ArrayList<>(2);
-                                    nbtFilters.add(f);
-                                } else {
-                                    needsVanilla = true;
-                                }
-                            }
-                            case "predicate" -> {
-                                PredicateRuntimeBridge.SelectorPredicateFilter pf =
-                                        PredicateRuntimeBridge.tryParseSelectorPredicate(v);
-                                if (pf != null) {
-                                    if (predicateFilters.isEmpty()) predicateFilters = new ArrayList<>(2);
-                                    predicateFilters.add(pf);
-                                } else {
-                                    needsVanilla = true;
-                                }
-                            }
-                            default -> needsVanilla = true;
-                        }
-                    }
-                    start = i + 1;
-                }
-            }
-        }
-
-        if (needsVanilla) {
-            try {
-                EntitySelectorParser parser = new EntitySelectorParser(new StringReader(raw), true);
-                EntitySelector es = parser.parse();
-                return new CompiledSelector(plan, false, es.isWorldLimited(), null, List.of(),
-                        List.of(), List.of(), false, false,
-                        false, null, List.of(),
-                        false, 0xF,
-                        false, 0, Integer.MAX_VALUE,
-                        false, null, false, List.of(),
-                        false, 0f, 0f, false, 0f, 0f,
-                        false, 0, false, 0, false, 0,
-                        false, 0, 0, 0, 0, 0, 0,
-                        List.of(), List.of(), es);
-            } catch (Exception e) {
-                return new CompiledSelector(plan, false, false, null, List.of(),
-                        List.of(), List.of(), false, false,
-                        false, null, List.of(),
-                        false, 0xF,
-                        false, 0, Integer.MAX_VALUE,
-                        false, null, false, List.of(),
-                        false, 0f, 0f, false, 0f, 0f,
-                        false, 0, false, 0, false, 0,
-                        false, 0, 0, 0, 0, 0, 0,
-                        List.of(), List.of(), null);
-            }
-        }
-
-        boolean hasDeltaBox = hasDx || hasDy || hasDz;
-        double bMinX = hasDeltaBox ? (dx < 0.0 ? dx : 0.0) : 0.0;
-        double bMinY = hasDeltaBox ? (dy < 0.0 ? dy : 0.0) : 0.0;
-        double bMinZ = hasDeltaBox ? (dz < 0.0 ? dz : 0.0) : 0.0;
-        double bMaxX = hasDeltaBox ? ((dx < 0.0 ? 0.0 : dx) + 1.0) : 0.0;
-        double bMaxY = hasDeltaBox ? ((dy < 0.0 ? 0.0 : dy) + 1.0) : 0.0;
-        double bMaxZ = hasDeltaBox ? ((dz < 0.0 ? 0.0 : dz) + 1.0) : 0.0;
-
-        boolean worldLimited = plan.minDistance() != null || plan.maxDistance() != null
-                || hasSelX || hasSelY || hasSelZ || hasDeltaBox;
-        return new CompiledSelector(plan, true, worldLimited, positiveType,
-                excludedTypes.isEmpty() ? List.of() : List.copyOf(excludedTypes),
-                positiveTypeTags.isEmpty() ? List.of() : List.copyOf(positiveTypeTags),
-                excludedTypeTags.isEmpty() ? List.of() : List.copyOf(excludedTypeTags),
-                requireNoTags, requireAnyTag,
-                hasPositiveName, positiveName, excludedNames.isEmpty() ? List.of() : List.copyOf(excludedNames),
-                hasGamemodeFilter, gamemodeAllowedMask,
-                hasLevelFilter, levelMin, levelMax,
-                hasPositiveTeam, positiveTeam, requireAnyTeam, excludedTeams.isEmpty() ? List.of() : List.copyOf(excludedTeams),
-                hasRotX, rotXMin, rotXMax, hasRotY, rotYMin, rotYMax,
-                hasSelX, selX, hasSelY, selY, hasSelZ, selZ,
-                hasDeltaBox, bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ,
-                nbtFilters, predicateFilters, null);
-    }
-
     static Predicate<Entity> compileFastNbtPredicate(String snbt) {
-        String trimmed = snbt == null ? "" : snbt.trim();
-        if (!trimmed.startsWith("{")) return e -> false;
-        FastNbtFilter filter = tryCompileFastNbtFilter(trimmed);
-        return filter == null ? e -> false : filter.predicate();
-    }
-
-    private static FastNbtFilter tryCompileFastNbtFilter(String rawVal) {
-        boolean negated = rawVal.startsWith("!");
-        String snbt = negated ? rawVal.substring(1).trim() : rawVal;
-        if (!snbt.startsWith("{") || !snbt.endsWith("}")) return null;
-        CompoundTag cmp;
-        try {
-            cmp = NbtRuntimeOps.parseCompoundTag(snbt);
-        } catch (Exception e) {
-            return null;
-        }
-        if (cmp.isEmpty()) return new FastNbtFilter(negated, e -> true);
-
-        List<Predicate<Entity>> checks = new ArrayList<>(cmp.size());
-        CompoundTag filteredRemainder = null;
-        for (String key : NbtRuntimeOps.compoundKeys(cmp)) {
-            Tag expected = cmp.get(key);
-            if (expected == null) return null;
-            Predicate<Entity> baseCheck = compileBaseEntityNbtFieldCheck(key, expected);
-            if (baseCheck != null) {
-                checks.add(baseCheck);
-            } else {
-                if (filteredRemainder == null) filteredRemainder = new CompoundTag();
-                filteredRemainder.put(key, expected);
-            }
-        }
-        if (filteredRemainder != null && !filteredRemainder.isEmpty()) {
-            final CompoundTag rem = filteredRemainder;
-            if (rem.size() == 1) {
-                final String singleKey = NbtRuntimeOps.compoundKeys(rem).iterator().next();
-                checks.add(e -> EntityNbtFilterBridge.matchesNbtPredicateSingle(e, rem, singleKey));
-            } else {
-                final Set<String> wantedKeys = Set.copyOf(NbtRuntimeOps.compoundKeys(rem));
-                checks.add(e -> EntityNbtFilterBridge.matchesNbtPredicateMulti(e, rem, wantedKeys));
-            }
-        }
-        Predicate<Entity> combined = checks.size() == 1 ? checks.get(0) : e -> {
-            for (int i = 0; i < checks.size(); i++) {
-                if (!checks.get(i).test(e)) return false;
-            }
-            return true;
-        };
-        return new FastNbtFilter(negated, combined);
-    }
-
-    private static Predicate<Entity> compileBaseEntityNbtFieldCheck(String key, Tag expected) {
-        return switch (key) {
-            case "OnGround" -> {
-                if (!(expected instanceof ByteTag bt)) yield e -> false;
-                byte bv = NbtRuntimeOps.tagByte(bt);
-                if (bv == 1) yield Entity::onGround;
-                if (bv == 0) yield e -> !e.onGround();
-                yield e -> false;
-            }
-            case "Invulnerable" -> {
-                if (!(expected instanceof ByteTag bt)) yield e -> false;
-                byte bv = NbtRuntimeOps.tagByte(bt);
-                if (bv == 1) yield Entity::isInvulnerable;
-                if (bv == 0) yield e -> !e.isInvulnerable();
-                yield e -> false;
-            }
-            case "NoGravity" -> (expected instanceof ByteTag bt && NbtRuntimeOps.tagByte(bt) == 1) ? Entity::isNoGravity : e -> false;
-            case "Silent" -> (expected instanceof ByteTag bt && NbtRuntimeOps.tagByte(bt) == 1) ? Entity::isSilent : e -> false;
-            case "Glowing" -> (expected instanceof ByteTag bt && NbtRuntimeOps.tagByte(bt) == 1) ? Entity::hasGlowingTag : e -> false;
-            case "Fire" -> {
-                if (!(expected instanceof ShortTag st)) yield e -> false;
-                short want = NbtRuntimeOps.tagShort(st);
-                yield e -> (short) e.getRemainingFireTicks() == want;
-            }
-            case "Air" -> {
-                if (!(expected instanceof ShortTag st)) yield e -> false;
-                short want = NbtRuntimeOps.tagShort(st);
-                yield e -> (short) e.getAirSupply() == want;
-            }
-            case "UUID" -> {
-                if (!(expected instanceof IntArrayTag ia) || ia.getAsIntArray().length != 4) yield e -> false;
-                UUID wantUuid = UUIDUtil.uuidFromIntArray(ia.getAsIntArray());
-                yield e -> wantUuid.equals(e.getUUID());
-            }
-            case "Tags" -> {
-                if (!(expected instanceof ListTag lt) || lt.isEmpty()) yield null;
-                Set<String> reqSet = new LinkedHashSet<>(lt.size());
-                for (int i = 0; i < lt.size(); i++) {
-                    if (!(lt.get(i) instanceof StringTag st)) yield null;
-                    reqSet.add(NbtRuntimeOps.tagString(st));
-                }
-                String[] reqTags = reqSet.toArray(String[]::new);
-                yield e -> {
-                    Set<String> tags = e.getTags();
-                    if (tags.size() < reqTags.length) return false;
-                    for (String req : reqTags) {
-                        if (!tags.contains(req)) return false;
-                    }
-                    return true;
-                };
-            }
-            default -> null;
-        };
+        return SelectorCompiler.compileFastNbtPredicate(snbt);
     }
 
     @SuppressWarnings("rawtypes")
@@ -1470,59 +948,45 @@ public final class SelectorRuntimeOps {
         return true;
     }
 
-    /**
-     * Drives {@code collectMatchingEntitiesInLevel} from a score/team {@link HolderBucketIndex},
-     * preserving exact Vanilla {@code onTrackingStart} order when {@code sort == ARBITRARY}.
-     * Returns {@code false} ONLY if a mocked stub {@code ServerLevel} throws NPE on {@code getEntity(UUID)}.
-     */
-    private static boolean tryDriveCollectFromHolderBucket(
-            ServerLevel searchLevel,
-            EntityIndexAccess idx,
-            HolderBucketIndex bucket,
-            boolean isTeamDriver,
-            double x, double y, double z,
-            CompiledSelector cs,
-            ServerScoreboard sb,
-            Objective[] hoistedObjs,
-            List<Entity> out,
-            int collectCap
-    ) {
-        boolean needTrackingOrder = cs.plan.sort() == SelectorPlan.SelectorSort.ARBITRARY && idx != null;
-        int remaining = collectCap - out.size();
-        if (remaining <= 0) return true;
+    private static final class HolderDriveAcc {
+        final int mode;
+        final EntityIndexAccess idx;
+        final SelectorCollectors.LazyEntityList out;
+        final SelectorCollectors.TopKCollector topK;
+        final SelectorCollectors.SingleEntityStream stream;
+        final int cap;
+        final boolean needOrder;
+        int found;
+        Entity firstMatch;
+        ArrayList<Entity> orderedMatches;
+        long minOrderSeq = Long.MAX_VALUE;
 
-        Entity firstMatch = null;
-        ArrayList<Entity> orderedMatches = null;
-        boolean stubLevel = searchLevel.getClass() != ServerLevel.class;
-        boolean hasNonUuid = bucket.hasNonUuid();
-        boolean reqAlive = cs.requiresAlive;
+        HolderDriveAcc(
+                int mode,
+                EntityIndexAccess idx,
+                SelectorCollectors.LazyEntityList out,
+                SelectorCollectors.TopKCollector topK,
+                SelectorCollectors.SingleEntityStream stream,
+                int cap,
+                boolean needOrder
+        ) {
+            this.mode = mode;
+            this.idx = idx;
+            this.out = out;
+            this.topK = topK;
+            this.stream = stream;
+            this.cap = cap;
+            this.needOrder = needOrder;
+        }
 
-        Set<UUID> uuids = bucket.entityUuids();
-        if (uuids != null && !uuids.isEmpty()) {
-            boolean probedStub = !stubLevel;
-            for (UUID uuid : uuids) {
-                Entity e;
-                if (!probedStub) {
-                    try {
-                        e = searchLevel.getEntity(uuid);
-                    } catch (NullPointerException npe) {
-                        return false;
-                    }
-                    probedStub = true;
-                } else {
-                    e = searchLevel.getEntity(uuid);
-                }
-                if (e == null) continue;
-                if (hasNonUuid
-                        && (e instanceof ServerPlayer
-                                || (idx != null && ServerLevelEntityIndex.overridesNonPlayerScoreboardName(e.getClass())))) {
-                    continue;
-                }
-                if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                    if (!needTrackingOrder) {
+        boolean accept(Entity e) {
+            return switch (mode) {
+                case MODE_COLLECT -> {
+                    if (!needOrder) {
                         out.add(e);
-                        if (out.size() >= collectCap) return true;
-                    } else if (firstMatch == null) {
+                        yield out.size() >= cap;
+                    }
+                    if (firstMatch == null) {
                         firstMatch = e;
                     } else {
                         if (orderedMatches == null) {
@@ -1531,101 +995,38 @@ public final class SelectorRuntimeOps {
                         }
                         orderedMatches.add(e);
                     }
+                    yield false;
                 }
-            }
-        }
-
-        if (hasNonUuid) {
-            List<ServerPlayer> players = searchLevel.players();
-            for (int i = 0, n = players.size(); i < n; i++) {
-                ServerPlayer p = players.get(i);
-                String pName = p.getScoreboardName();
-                if (!bucket.containsNonUuid(pName) && !bucket.containsEntityUuid(p.getUUID())) continue;
-                if ((!reqAlive || p.isAlive()) && matchesFast(searchLevel, p, x, y, z, cs, sb, hoistedObjs)) {
-                    if (!needTrackingOrder) {
-                        out.add(p);
-                        if (out.size() >= collectCap) return true;
-                    } else if (firstMatch == null) {
-                        firstMatch = p;
-                    } else {
-                        if (orderedMatches == null) {
-                            orderedMatches = new ArrayList<>(8);
-                            orderedMatches.add(firstMatch);
-                        }
-                        orderedMatches.add(p);
-                    }
+                case MODE_TOPK -> {
+                    topK.offer(e);
+                    yield false;
                 }
-            }
-            if (idx != null) {
-                Collection<Entity> customNames = idx.customScoreboardNameEntities();
-                if (!customNames.isEmpty()) {
-                    for (Entity e : customNames) {
-                        if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                            if (!needTrackingOrder) {
-                                out.add(e);
-                                if (out.size() >= collectCap) return true;
-                            } else if (firstMatch == null) {
-                                firstMatch = e;
-                            } else {
-                                if (orderedMatches == null) {
-                                    orderedMatches = new ArrayList<>(8);
-                                    orderedMatches.add(firstMatch);
-                                }
-                                orderedMatches.add(e);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (isTeamDriver && idx != null) {
-            Collection<Entity> customTeam = idx.customTeamEntities();
-            if (!customTeam.isEmpty()) {
-                for (Entity e : customTeam) {
-                    if (bucket.containsEntityUuid(e.getUUID())) continue;
-                    if (hasNonUuid
-                            && (e instanceof ServerPlayer
-                                    || ServerLevelEntityIndex.overridesNonPlayerScoreboardName(e.getClass()))) {
-                        continue;
-                    }
-                    if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                        if (!needTrackingOrder) {
-                            out.add(e);
-                            if (out.size() >= collectCap) return true;
-                        } else if (firstMatch == null) {
+                case MODE_COUNT -> ++found >= cap;
+                case MODE_SINGLE -> {
+                    if (needOrder) {
+                        long seq = idx.trackingOrder(e);
+                        if (firstMatch == null || seq < minOrderSeq) {
                             firstMatch = e;
-                        } else {
-                            if (orderedMatches == null) {
-                                orderedMatches = new ArrayList<>(8);
-                                orderedMatches.add(firstMatch);
-                            }
-                            orderedMatches.add(e);
+                            minOrderSeq = seq;
                         }
+                        yield false;
                     }
+                    yield stream.offer(e);
                 }
-            }
+                default -> false;
+            };
         }
-
-        if (needTrackingOrder) {
-            if (orderedMatches != null) {
-                orderedMatches.sort((a, b) -> Long.compare(idx.trackingOrder(a), idx.trackingOrder(b)));
-                int take = Math.min(remaining, orderedMatches.size());
-                for (int i = 0; i < take; i++) {
-                    out.add(orderedMatches.get(i));
-                }
-            } else if (firstMatch != null) {
-                out.add(firstMatch);
-            }
-        }
-        return true;
     }
 
     /**
-     * Drives {@code countMatchingEntitiesInLevel} from a score/team {@link HolderBucketIndex}
-     * with zero sorting and zero collection allocations. Returns {@code -1} ONLY on stub NPE.
+     * Unified reverse-index holder driver for Collect / TopK / Count / Single, scanning UUID
+     * holders, online players, custom-scoreboard-name entities, and custom-team entities while
+     * preserving exact Vanilla {@code onTrackingStart} order for {@code sort=arbitrary}.
+     * Returns {@code -1} ONLY if a mocked stub {@code ServerLevel} throws NPE on {@code getEntity(UUID)};
+     * otherwise returns {@code found} for {@link #MODE_COUNT} or {@code 0} for other modes.
      */
-    private static int tryDriveCountFromHolderBucket(
+    private static int tryDriveFromHolderBucket(
+            int mode,
             ServerLevel searchLevel,
             EntityIndexAccess idx,
             HolderBucketIndex bucket,
@@ -1634,12 +1035,28 @@ public final class SelectorRuntimeOps {
             CompiledSelector cs,
             ServerScoreboard sb,
             Objective[] hoistedObjs,
-            int remainingCap
+            @Nullable SelectorCollectors.LazyEntityList out,
+            @Nullable SelectorCollectors.TopKCollector topK,
+            @Nullable SelectorCollectors.SingleEntityStream stream,
+            int cap
     ) {
-        int found = 0;
+        int remaining = 0;
+        if (mode == MODE_COLLECT) {
+            remaining = cap - out.size();
+            if (remaining <= 0) return 0;
+        }
+        boolean needOrder = (mode == MODE_COLLECT || mode == MODE_SINGLE)
+                && cs.plan.sort() == SelectorPlan.SelectorSort.ARBITRARY
+                && idx != null;
+        if (mode == MODE_TOPK) {
+            topK.setUnorderedIndex(idx);
+        }
+
+        HolderDriveAcc acc = new HolderDriveAcc(mode, idx, out, topK, stream, cap, needOrder);
         boolean stubLevel = searchLevel.getClass() != ServerLevel.class;
         boolean hasNonUuid = bucket.hasNonUuid();
         boolean reqAlive = cs.requiresAlive;
+
         Set<UUID> uuids = bucket.entityUuids();
         if (uuids != null && !uuids.isEmpty()) {
             boolean probedStub = !stubLevel;
@@ -1649,6 +1066,7 @@ public final class SelectorRuntimeOps {
                     try {
                         e = searchLevel.getEntity(uuid);
                     } catch (NullPointerException npe) {
+                        if (mode == MODE_TOPK) topK.setUnorderedIndex(null);
                         return -1;
                     }
                     probedStub = true;
@@ -1662,10 +1080,14 @@ public final class SelectorRuntimeOps {
                     continue;
                 }
                 if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                    if (++found >= remainingCap) return found;
+                    if (acc.accept(e)) {
+                        if (mode == MODE_TOPK) topK.setUnorderedIndex(null);
+                        return mode == MODE_COUNT ? acc.found : 0;
+                    }
                 }
             }
         }
+
         if (hasNonUuid) {
             List<ServerPlayer> players = searchLevel.players();
             for (int i = 0, n = players.size(); i < n; i++) {
@@ -1673,7 +1095,10 @@ public final class SelectorRuntimeOps {
                 String pName = p.getScoreboardName();
                 if (!bucket.containsNonUuid(pName) && !bucket.containsEntityUuid(p.getUUID())) continue;
                 if ((!reqAlive || p.isAlive()) && matchesFast(searchLevel, p, x, y, z, cs, sb, hoistedObjs)) {
-                    if (++found >= remainingCap) return found;
+                    if (acc.accept(p)) {
+                        if (mode == MODE_TOPK) topK.setUnorderedIndex(null);
+                        return mode == MODE_COUNT ? acc.found : 0;
+                    }
                 }
             }
             if (idx != null) {
@@ -1681,12 +1106,16 @@ public final class SelectorRuntimeOps {
                 if (!customNames.isEmpty()) {
                     for (Entity e : customNames) {
                         if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                            if (++found >= remainingCap) return found;
+                            if (acc.accept(e)) {
+                                if (mode == MODE_TOPK) topK.setUnorderedIndex(null);
+                                return mode == MODE_COUNT ? acc.found : 0;
+                            }
                         }
                     }
                 }
             }
         }
+
         if (isTeamDriver && idx != null) {
             Collection<Entity> customTeam = idx.customTeamEntities();
             if (!customTeam.isEmpty()) {
@@ -1698,136 +1127,31 @@ public final class SelectorRuntimeOps {
                         continue;
                     }
                     if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                        if (++found >= remainingCap) return found;
+                        if (acc.accept(e)) {
+                            if (mode == MODE_TOPK) topK.setUnorderedIndex(null);
+                            return mode == MODE_COUNT ? acc.found : 0;
+                        }
                     }
                 }
             }
         }
-        return found;
-    }
 
-    /**
-     * Drives {@code selectSingleEntityInLevel} from a score/team {@link HolderBucketIndex},
-     * streaming zero-allocation minimum-{@code trackingOrder} for {@code ARBITRARY} or direct
-     * {@link SingleEntityStream} offering for {@code NEAREST}/{@code FURTHEST}/{@code RANDOM}.
-     */
-    private static boolean tryDriveSingleFromHolderBucket(
-            ServerLevel searchLevel,
-            EntityIndexAccess idx,
-            HolderBucketIndex bucket,
-            boolean isTeamDriver,
-            double x, double y, double z,
-            CompiledSelector cs,
-            ServerScoreboard sb,
-            Objective[] hoistedObjs,
-            SingleEntityStream stream
-    ) {
-        boolean needMinTrackingOrder = cs.plan.sort() == SelectorPlan.SelectorSort.ARBITRARY && idx != null;
-        Entity minOrderBest = null;
-        long minOrderSeq = Long.MAX_VALUE;
-        boolean stubLevel = searchLevel.getClass() != ServerLevel.class;
-        boolean hasNonUuid = bucket.hasNonUuid();
-        boolean reqAlive = cs.requiresAlive;
-
-        Set<UUID> uuids = bucket.entityUuids();
-        if (uuids != null && !uuids.isEmpty()) {
-            boolean probedStub = !stubLevel;
-            for (UUID uuid : uuids) {
-                Entity e;
-                if (!probedStub) {
-                    try {
-                        e = searchLevel.getEntity(uuid);
-                    } catch (NullPointerException npe) {
-                        return false;
-                    }
-                    probedStub = true;
-                } else {
-                    e = searchLevel.getEntity(uuid);
+        if (mode == MODE_COLLECT && needOrder) {
+            if (acc.orderedMatches != null) {
+                acc.orderedMatches.sort((a, b) -> Long.compare(idx.trackingOrder(a), idx.trackingOrder(b)));
+                int take = Math.min(remaining, acc.orderedMatches.size());
+                for (int i = 0; i < take; i++) {
+                    out.add(acc.orderedMatches.get(i));
                 }
-                if (e == null) continue;
-                if (hasNonUuid
-                        && (e instanceof ServerPlayer
-                                || (idx != null && ServerLevelEntityIndex.overridesNonPlayerScoreboardName(e.getClass())))) {
-                    continue;
-                }
-                if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                    if (needMinTrackingOrder) {
-                        long seq = idx.trackingOrder(e);
-                        if (minOrderBest == null || seq < minOrderSeq) {
-                            minOrderBest = e;
-                            minOrderSeq = seq;
-                        }
-                    } else if (stream.offer(e)) {
-                        return true;
-                    }
-                }
+            } else if (acc.firstMatch != null) {
+                out.add(acc.firstMatch);
             }
+        } else if (mode == MODE_SINGLE && needOrder && acc.firstMatch != null) {
+            stream.offer(acc.firstMatch);
+        } else if (mode == MODE_TOPK) {
+            topK.setUnorderedIndex(null);
         }
-        if (hasNonUuid) {
-            List<ServerPlayer> players = searchLevel.players();
-            for (int i = 0, n = players.size(); i < n; i++) {
-                ServerPlayer p = players.get(i);
-                String pName = p.getScoreboardName();
-                if (!bucket.containsNonUuid(pName) && !bucket.containsEntityUuid(p.getUUID())) continue;
-                if ((!reqAlive || p.isAlive()) && matchesFast(searchLevel, p, x, y, z, cs, sb, hoistedObjs)) {
-                    if (needMinTrackingOrder) {
-                        long seq = idx.trackingOrder(p);
-                        if (minOrderBest == null || seq < minOrderSeq) {
-                            minOrderBest = p;
-                            minOrderSeq = seq;
-                        }
-                    } else if (stream.offer(p)) {
-                        return true;
-                    }
-                }
-            }
-            if (idx != null) {
-                Collection<Entity> customNames = idx.customScoreboardNameEntities();
-                if (!customNames.isEmpty()) {
-                    for (Entity e : customNames) {
-                        if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                            if (needMinTrackingOrder) {
-                                long seq = idx.trackingOrder(e);
-                                if (minOrderBest == null || seq < minOrderSeq) {
-                                    minOrderBest = e;
-                                    minOrderSeq = seq;
-                                }
-                            } else if (stream.offer(e)) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (isTeamDriver && idx != null) {
-            Collection<Entity> customTeam = idx.customTeamEntities();
-            if (!customTeam.isEmpty()) {
-                for (Entity e : customTeam) {
-                    if (bucket.containsEntityUuid(e.getUUID())) continue;
-                    if (hasNonUuid
-                            && (e instanceof ServerPlayer
-                                    || ServerLevelEntityIndex.overridesNonPlayerScoreboardName(e.getClass()))) {
-                        continue;
-                    }
-                    if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                        if (needMinTrackingOrder) {
-                            long seq = idx.trackingOrder(e);
-                            if (minOrderBest == null || seq < minOrderSeq) {
-                                minOrderBest = e;
-                                minOrderSeq = seq;
-                            }
-                        } else if (stream.offer(e)) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        if (needMinTrackingOrder && minOrderBest != null) {
-            stream.offer(minOrderBest);
-        }
-        return true;
+        return mode == MODE_COUNT ? acc.found : 0;
     }
 
     /**
@@ -1939,578 +1263,6 @@ public final class SelectorRuntimeOps {
         searchLevel.getEntities(typeTest, queryAabb, predicate, out, limit);
     }
 
-    /**
-     * Lazy-allocating match accumulator: avoids allocating an {@link ArrayList} for 0-match
-     * and 1-match selections while presenting a standard {@link List} view to spatial queries.
-     */
-    private static final class LazyEntityList extends AbstractList<Entity> {
-        private Entity first;
-        private ArrayList<Entity> list;
-        private EntityIndexAccess unorderedIdx;
-
-        void markUnordered(EntityIndexAccess idx) {
-            this.unorderedIdx = idx;
-        }
-
-        void sortTailByTrackingOrder(int fromIndex, EntityIndexAccess idx) {
-            if (idx == null || list == null) return;
-            int sz = list.size();
-            if (sz - fromIndex > 1) {
-                list.subList(fromIndex, sz).sort((a, b) -> Long.compare(
-                        trackingOrderOrMax(idx, a), trackingOrderOrMax(idx, b)));
-            }
-        }
-
-        @Override
-        public boolean add(Entity e) {
-            if (list != null) {
-                list.add(e);
-            } else if (first == null) {
-                first = e;
-            } else {
-                ArrayList<Entity> l = new ArrayList<>(4);
-                l.add(first);
-                l.add(e);
-                list = l;
-            }
-            return true;
-        }
-
-        @Override
-        public Entity get(int index) {
-            if (list != null) return list.get(index);
-            if (index == 0 && first != null) return first;
-            throw new IndexOutOfBoundsException(index);
-        }
-
-        void truncateTo(int targetSize) {
-            if (targetSize <= 0) {
-                first = null;
-                list = null;
-            } else if (list != null) {
-                int sz = list.size();
-                if (sz > targetSize) {
-                    list.subList(targetSize, sz).clear();
-                }
-            }
-        }
-
-        @Override
-        public int size() {
-            return list != null ? list.size() : (first != null ? 1 : 0);
-        }
-
-        List<Entity> finish(SelectorPlan plan, int limit, double ox, double oy, double oz) {
-            if (list == null) {
-                return first == null ? List.of() : List.of(first);
-            }
-            return finalizeSelection(list, plan, limit, ox, oy, oz, unorderedIdx);
-        }
-    }
-
-    /**
-     * Bounded streaming Top-K collector for {@code sort=nearest} / {@code sort=furthest} with
-     * {@code 2 <= limit <= TOP_K_MAX_LIMIT}: maintains a compact L1-resident sorted array with a
-     * dynamically shrinking {@code cutoffDistSq} that rejects distant candidates in 1 double compare
-     * without growing a match list or sorting all N matches, while preserving exact lazy
-     * {@code trackingOrder} and cross-level tie-breaking.
-     */
-    private static final class TopKCollector {
-        final int k;
-        final boolean nearest;
-        final double ox, oy, oz;
-        final Entity[] ents;
-        final double[] dists;
-        long[] orders;
-        final int[] levelOrds;
-        final boolean multiLevel;
-        int size;
-        double cutoffDistSq;
-        EntityIndexAccess unorderedIdx;
-        int levelOrd;
-
-        TopKCollector(
-                int k, boolean nearest,
-                double ox, double oy, double oz,
-                double initialMaxDistSq, boolean multiLevel
-        ) {
-            this.k = k;
-            this.nearest = nearest;
-            this.ox = ox;
-            this.oy = oy;
-            this.oz = oz;
-            this.ents = new Entity[k];
-            this.dists = new double[k];
-            this.multiLevel = multiLevel;
-            this.levelOrds = multiLevel ? new int[k] : null;
-            this.cutoffDistSq = nearest ? initialMaxDistSq : -1.0;
-        }
-
-        void beginLevel(int levelOrd) {
-            this.levelOrd = levelOrd;
-            this.unorderedIdx = null;
-        }
-
-        void setUnorderedIndex(@Nullable EntityIndexAccess idx) {
-            this.unorderedIdx = idx;
-        }
-
-        boolean isFull() {
-            return size == k;
-        }
-
-        private long getOrResolveOrder(int idx, EntityIndexAccess uIdx) {
-            if (orders == null) {
-                orders = new long[k];
-                Arrays.fill(orders, -1L);
-            }
-            long o = orders[idx];
-            if (o < 0L) {
-                o = trackingOrderOrMax(uIdx, ents[idx]);
-                orders[idx] = o;
-            }
-            return o;
-        }
-
-        boolean offer(Entity e) {
-            double dx = e.getX() - ox;
-            double dy = e.getY() - oy;
-            double dz = e.getZ() - oz;
-            return offerWithDist(e, dx * dx + dy * dy + dz * dz);
-        }
-
-        boolean offerWithDist(Entity e, double d) {
-            int sz = this.size;
-            EntityIndexAccess uIdx = this.unorderedIdx;
-            long eo = -1L;
-            if (sz == k) {
-                double worstD = dists[k - 1];
-                if (nearest) {
-                    if (d > worstD) return false;
-                    if (d == worstD) {
-                        if (uIdx == null) return false;
-                        if (multiLevel && levelOrd != levelOrds[k - 1]) return false;
-                        eo = trackingOrderOrMax(uIdx, e);
-                        if (eo >= getOrResolveOrder(k - 1, uIdx)) return false;
-                    }
-                } else {
-                    if (d < worstD) return false;
-                    if (d == worstD) {
-                        if (uIdx == null) return false;
-                        if (multiLevel && levelOrd != levelOrds[k - 1]) return false;
-                        eo = trackingOrderOrMax(uIdx, e);
-                        if (eo >= getOrResolveOrder(k - 1, uIdx)) return false;
-                    }
-                }
-                int p = k - 1;
-                while (p > 0) {
-                    double prevD = dists[p - 1];
-                    if (nearest ? (d < prevD) : (d > prevD)) {
-                        ents[p] = ents[p - 1];
-                        dists[p] = prevD;
-                        if (orders != null) orders[p] = orders[p - 1];
-                        if (multiLevel) levelOrds[p] = levelOrds[p - 1];
-                        p--;
-                    } else if (d == prevD && uIdx != null && (!multiLevel || levelOrd == levelOrds[p - 1])) {
-                        if (eo < 0L) eo = trackingOrderOrMax(uIdx, e);
-                        long po = getOrResolveOrder(p - 1, uIdx);
-                        if (eo < po) {
-                            ents[p] = ents[p - 1];
-                            dists[p] = prevD;
-                            orders[p] = po;
-                            if (multiLevel) levelOrds[p] = levelOrds[p - 1];
-                            p--;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                ents[p] = e;
-                dists[p] = d;
-                if (orders != null) orders[p] = eo;
-                if (multiLevel) levelOrds[p] = levelOrd;
-                cutoffDistSq = dists[k - 1];
-                return true;
-            }
-            int p = sz;
-            while (p > 0) {
-                double prevD = dists[p - 1];
-                if (nearest ? (d < prevD) : (d > prevD)) {
-                    ents[p] = ents[p - 1];
-                    dists[p] = prevD;
-                    if (orders != null) orders[p] = orders[p - 1];
-                    if (multiLevel) levelOrds[p] = levelOrds[p - 1];
-                    p--;
-                } else if (d == prevD && uIdx != null && (!multiLevel || levelOrd == levelOrds[p - 1])) {
-                    if (eo < 0L) eo = trackingOrderOrMax(uIdx, e);
-                    long po = getOrResolveOrder(p - 1, uIdx);
-                    if (eo < po) {
-                        ents[p] = ents[p - 1];
-                        dists[p] = prevD;
-                        orders[p] = po;
-                        if (multiLevel) levelOrds[p] = levelOrds[p - 1];
-                        p--;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            ents[p] = e;
-            dists[p] = d;
-            if (orders != null) orders[p] = eo;
-            if (multiLevel) levelOrds[p] = levelOrd;
-            sz++;
-            this.size = sz;
-            if (sz == k) {
-                cutoffDistSq = dists[k - 1];
-            }
-            return true;
-        }
-
-        List<Entity> finish() {
-            int sz = this.size;
-            if (sz == 0) return List.of();
-            if (sz == 1) return List.of(ents[0]);
-            ArrayList<Entity> out = new ArrayList<>(sz);
-            for (int i = 0; i < sz; i++) {
-                out.add(ents[i]);
-            }
-            return out;
-        }
-    }
-
-    private static final class SpatialTopKCollector extends AbstractList<Entity> implements Predicate<Entity> {
-        private final ServerLevel searchLevel;
-        private final double ox, oy, oz;
-        private final CompiledSelector cs;
-        private final ServerScoreboard sb;
-        private final Objective[] hoistedObjs;
-        private final CompiledSelector.TagMaskCache hoistedTm;
-        private final int skipFlags;
-        private final TopKCollector topK;
-        boolean predInvoked;
-
-        SpatialTopKCollector(
-                ServerLevel searchLevel,
-                double ox, double oy, double oz,
-                CompiledSelector cs,
-                ServerScoreboard sb,
-                Objective[] hoistedObjs,
-                @Nullable CompiledSelector.TagMaskCache hoistedTm,
-                TopKCollector topK
-        ) {
-            this.searchLevel = searchLevel;
-            this.ox = ox;
-            this.oy = oy;
-            this.oz = oz;
-            this.cs = cs;
-            this.sb = sb;
-            this.hoistedObjs = hoistedObjs;
-            this.hoistedTm = hoistedTm != null ? hoistedTm : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
-            this.skipFlags = cs.positiveType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE;
-            this.topK = topK;
-        }
-
-        @Override
-        public boolean test(Entity e) {
-            predInvoked = true;
-            if (topK.isFull()) {
-                double dx = e.getX() - ox;
-                double dy = e.getY() - oy;
-                double dz = e.getZ() - oz;
-                double d = dx * dx + dy * dy + dz * dz;
-                if (topK.nearest ? (d >= topK.cutoffDistSq) : (d <= topK.cutoffDistSq)) {
-                    return false;
-                }
-                if (e.isAlive()
-                        && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                    topK.offerWithDist(e, d);
-                }
-                return false;
-            }
-            if (e.isAlive()
-                    && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                topK.offer(e);
-            }
-            return false;
-        }
-
-        @Override
-        public boolean add(Entity e) {
-            return true;
-        }
-
-        @Override
-        public Entity get(int index) {
-            throw new IndexOutOfBoundsException(index);
-        }
-
-        @Override
-        public int size() {
-            return 0;
-        }
-    }
-
-    private static final class SpatialMatchPredicate implements Predicate<Entity> {
-        private final ServerLevel searchLevel;
-        private final double ox, oy, oz;
-        private final CompiledSelector cs;
-        private final ServerScoreboard sb;
-        private final Objective[] hoistedObjs;
-        private final CompiledSelector.TagMaskCache hoistedTm;
-        private final int skipFlags;
-        boolean predInvoked;
-
-        SpatialMatchPredicate(
-                ServerLevel searchLevel,
-                double ox, double oy, double oz,
-                CompiledSelector cs,
-                ServerScoreboard sb,
-                Objective[] hoistedObjs,
-                @Nullable CompiledSelector.TagMaskCache hoistedTm
-        ) {
-            this.searchLevel = searchLevel;
-            this.ox = ox;
-            this.oy = oy;
-            this.oz = oz;
-            this.cs = cs;
-            this.sb = sb;
-            this.hoistedObjs = hoistedObjs;
-            this.hoistedTm = hoistedTm != null ? hoistedTm : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
-            this.skipFlags = cs.positiveType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE;
-        }
-
-        @Override
-        public boolean test(Entity e) {
-            predInvoked = true;
-            return e.isAlive()
-                    && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags);
-        }
-    }
-
-    /**
-     * Zero-{@link ArrayList} spatial counting collector: signals {@code ABORT} to
-     * {@link ServerLevel#getEntities} the instant {@code count >= cap}.
-     */
-    private static final class SpatialCountCollector extends AbstractList<Entity> implements Predicate<Entity> {
-        private final ServerLevel searchLevel;
-        private final double ox, oy, oz;
-        private final CompiledSelector cs;
-        private final ServerScoreboard sb;
-        private final Objective[] hoistedObjs;
-        private final CompiledSelector.TagMaskCache hoistedTm;
-        private final int skipFlags;
-        private final int cap;
-        int count;
-        boolean aborted;
-        boolean predInvoked;
-
-        SpatialCountCollector(
-                ServerLevel searchLevel,
-                double ox, double oy, double oz,
-                CompiledSelector cs,
-                ServerScoreboard sb,
-                Objective[] hoistedObjs,
-                @Nullable CompiledSelector.TagMaskCache hoistedTm,
-                int cap
-        ) {
-            this.searchLevel = searchLevel;
-            this.ox = ox;
-            this.oy = oy;
-            this.oz = oz;
-            this.cs = cs;
-            this.sb = sb;
-            this.hoistedObjs = hoistedObjs;
-            this.hoistedTm = hoistedTm != null ? hoistedTm : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
-            this.skipFlags = cs.positiveType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE;
-            this.cap = cap;
-        }
-
-        @Override
-        public boolean test(Entity e) {
-            predInvoked = true;
-            if (e.isAlive()
-                    && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                if (++count >= cap) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        @Override
-        public boolean add(Entity e) {
-            aborted = true;
-            return true;
-        }
-
-        @Override
-        public Entity get(int index) {
-            throw new IndexOutOfBoundsException(index);
-        }
-
-        @Override
-        public int size() {
-            return aborted ? 1 : 0;
-        }
-    }
-
-    /**
-     * Zero-{@link ArrayList} streaming single-entity selector supporting {@code ARBITRARY},
-     * {@code NEAREST}, {@code FURTHEST}, and uniform reservoir {@code RANDOM} across both
-     * spatial AABB queries and multi-level scans.
-     */
-    private static final class SingleEntityStream extends AbstractList<Entity> implements Predicate<Entity> {
-        private final SelectorPlan.SelectorSort sort;
-        private final double ox, oy, oz;
-        private final CompiledSelector cs;
-        private ServerLevel searchLevel;
-        private ServerScoreboard sb;
-        private Objective[] hoistedObjs;
-        private CompiledSelector.TagMaskCache hoistedTm;
-        private int spatialSkipFlags;
-        private EntityIndexAccess unorderedIdx;
-        private int levelOrd;
-        private int bestLevelOrd;
-        private long bestTrackingSeq = -1L;
-        Entity best;
-        double bestDistSq;
-        int seen;
-        boolean done;
-        boolean predInvoked;
-
-        SingleEntityStream(SelectorPlan.SelectorSort sort, double ox, double oy, double oz, CompiledSelector cs) {
-            this.sort = sort;
-            this.ox = ox;
-            this.oy = oy;
-            this.oz = oz;
-            this.cs = cs;
-            this.spatialSkipFlags = cs.positiveType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE;
-            this.bestDistSq = (sort == SelectorPlan.SelectorSort.NEAREST)
-                    ? Double.POSITIVE_INFINITY
-                    : -1.0;
-        }
-
-        void beginLevel(int levelOrd) {
-            this.levelOrd = levelOrd;
-            this.unorderedIdx = null;
-        }
-
-        void setUnorderedIndex(EntityIndexAccess idx) {
-            this.unorderedIdx = idx;
-        }
-
-        void bindLevel(
-                ServerLevel searchLevel, ServerScoreboard sb, Objective[] hoistedObjs,
-                @Nullable CompiledSelector.TagMaskCache hoistedTm
-        ) {
-            this.searchLevel = searchLevel;
-            this.sb = sb;
-            this.hoistedObjs = hoistedObjs;
-            this.hoistedTm = hoistedTm != null ? hoistedTm : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
-            this.predInvoked = false;
-        }
-
-        boolean offer(Entity e) {
-            switch (sort) {
-                case ARBITRARY -> {
-                    best = e;
-                    done = true;
-                    return true;
-                }
-                case NEAREST -> {
-                    double d = e.distanceToSqr(ox, oy, oz);
-                    return offerNearestWithDist(e, d);
-                }
-                case FURTHEST -> {
-                    double d = e.distanceToSqr(ox, oy, oz);
-                    return offerFurthestWithDist(e, d);
-                }
-                case RANDOM -> {
-                    if (ThreadLocalRandom.current().nextInt(++seen) == 0) {
-                        best = e;
-                    }
-                    return false;
-                }
-            }
-            return false;
-        }
-
-        boolean offerNearestWithDist(Entity e, double d) {
-            EntityIndexAccess uIdx = this.unorderedIdx;
-            if (best == null || d < bestDistSq) {
-                best = e;
-                bestDistSq = d;
-                bestLevelOrd = levelOrd;
-                bestTrackingSeq = -1L;
-                if (d == 0.0 && uIdx == null) {
-                    done = true;
-                    return true;
-                }
-            } else if (d == bestDistSq && uIdx != null && levelOrd == bestLevelOrd) {
-                if (bestTrackingSeq < 0L) {
-                    bestTrackingSeq = trackingOrderOrMax(uIdx, best);
-                }
-                long seq = trackingOrderOrMax(uIdx, e);
-                if (seq < bestTrackingSeq) {
-                    best = e;
-                    bestTrackingSeq = seq;
-                }
-            }
-            return false;
-        }
-
-        boolean offerFurthestWithDist(Entity e, double d) {
-            EntityIndexAccess uIdx = this.unorderedIdx;
-            if (best == null || d > bestDistSq) {
-                best = e;
-                bestDistSq = d;
-                bestLevelOrd = levelOrd;
-                bestTrackingSeq = -1L;
-            } else if (d == bestDistSq && uIdx != null && levelOrd == bestLevelOrd) {
-                if (bestTrackingSeq < 0L) {
-                    bestTrackingSeq = trackingOrderOrMax(uIdx, best);
-                }
-                long seq = trackingOrderOrMax(uIdx, e);
-                if (seq < bestTrackingSeq) {
-                    best = e;
-                    bestTrackingSeq = seq;
-                }
-            }
-            return false;
-        }
-
-        @Override
-        public boolean test(Entity e) {
-            predInvoked = true;
-            if (e.isAlive()
-                    && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, spatialSkipFlags)) {
-                return offer(e);
-            }
-            return false;
-        }
-
-        @Override
-        public boolean add(Entity e) {
-            done = true;
-            return true;
-        }
-
-        @Override
-        public Entity get(int index) {
-            throw new IndexOutOfBoundsException(index);
-        }
-
-        @Override
-        public int size() {
-            return done ? 1 : 0;
-        }
-    }
-
     // ---- Specialized simple-shape tight loops & direct EntitySectionStorage spatial scanners ----
 
     private static boolean canUseSimpleTagMaskLoop(
@@ -2540,7 +1292,7 @@ public final class SelectorRuntimeOps {
             CompiledSelector cs,
             @Nullable CompiledSelector.TagMaskCache tm,
             int skipFlags,
-            LazyEntityList out,
+            SelectorCollectors.LazyEntityList out,
             int collectCap
     ) {
         final EntityType<?> posType = cs.positiveType;
@@ -2598,7 +1350,7 @@ public final class SelectorRuntimeOps {
             CompiledSelector cs,
             @Nullable CompiledSelector.TagMaskCache tm,
             int skipFlags,
-            TopKCollector topK
+            SelectorCollectors.TopKCollector topK
     ) {
         final EntityType<?> posType = cs.positiveType;
         final boolean checkType = posType != null && (skipFlags & SKIP_POSITIVE_TYPE) == 0;
@@ -2898,141 +1650,34 @@ public final class SelectorRuntimeOps {
         return null;
     }
 
-    private static boolean tryDirectSpatialCollect(
+    private static boolean matchesDirectSpatialSimpleTags(
+            Entity e,
             ServerLevel searchLevel,
-            long sectionVolume,
+            @Nullable ServerLevelEntityIndex sIdx,
             double ox, double oy, double oz,
             CompiledSelector cs,
-            ServerScoreboard sb,
-            Objective[] hoistedObjs,
-            @Nullable CompiledSelector.TagMaskCache hoistedTm,
-            @Nullable EntityIndexAccess idx,
-            LazyEntityList out,
-            int collectCap
+            @Nullable CompiledSelector.TagMaskCache tm,
+            int skipFlags,
+            long req0, long req1, long req2, long req3,
+            long exc0, long exc1, long exc2, long exc3
     ) {
-        if (sectionVolume > DIRECT_SPATIAL_MAX_SECTION_VOLUME) return false;
-        Long2ObjectMap<EntitySection<Entity>> sections = DirectSpatialEntityAccess.getDirectSections(searchLevel);
-        if (sections == null) return false;
-        if (sections.isEmpty()) return true;
-
-        final double minX, minY, minZ, maxX, maxY, maxZ;
-        if (cs.hasDeltaBox) {
-            minX = ox + cs.boxMinX; minY = oy + cs.boxMinY; minZ = oz + cs.boxMinZ;
-            maxX = ox + cs.boxMaxX; maxY = oy + cs.boxMaxY; maxZ = oz + cs.boxMaxZ;
-        } else {
-            double r = cs.maxDist + DIST_AABB_EPS;
-            minX = ox - r; minY = oy - r; minZ = oz - r;
-            maxX = ox + r; maxY = oy + r; maxZ = oz + r;
+        Set<String> tags = e.getTags();
+        if (sIdx != null && tags instanceof ObservingTagSet obs && obs.isFastBitsetReady(sIdx)) {
+            return obs.matchesTagMasks(req0, req1, req2, req3, exc0, exc1, exc2, exc3);
         }
-        final int minSecX = SectionPos.posToSectionCoord(minX - 2.0);
-        final int minSecY = SectionPos.posToSectionCoord(minY - 4.0);
-        final int minSecZ = SectionPos.posToSectionCoord(minZ - 2.0);
-        final int maxSecX = SectionPos.posToSectionCoord(maxX + 2.0);
-        final int maxSecY = SectionPos.posToSectionCoord(maxY);
-        final int maxSecZ = SectionPos.posToSectionCoord(maxZ + 2.0);
-        if (!withinPackedSectionBounds(minSecX, maxSecX, minSecY, maxSecY, minSecZ, maxSecZ)) {
-            return false;
-        }
-
-        final int beforeSize = out.size();
-        final CompiledSelector.TagMaskCache tm = hoistedTm != null ? hoistedTm
-                : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
-        final EntityType<?> posType = cs.positiveType;
-        final int skipFlags = (posType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE)
-                | (cs.hasDeltaBox ? SKIP_DELTA_BOX : SKIP_NONE);
-        final int partSkipFlags = posType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE;
-        final boolean checkDragons = cs.canMatchDragonPart
-                && (idx == null || idx.rawTypeBucket(EntityType.ENDER_DRAGON) != null);
-        final ServerLevelEntityIndex sIdx = (idx instanceof ServerLevelEntityIndex s) ? s : null;
-        final boolean useSimple = !checkDragons && canUseSimpleTagMaskLoop(cs, tm);
-        final boolean hasMinDist = cs.hasMinDist;
-        final double minDistSq = cs.minDistSq;
-        final boolean hasMaxDist = cs.hasMaxDist;
-        final double maxDistSq = cs.maxDistSq;
-        final boolean checkTags = useSimple && cs.hasTagFilters && tm != null && !tm.emptyNoop;
-        final long req0 = checkTags ? tm.req0 : 0L, req1 = checkTags ? tm.req1 : 0L,
-                req2 = checkTags ? tm.req2 : 0L, req3 = checkTags ? tm.req3 : 0L;
-        final long exc0 = checkTags ? tm.exc0 : 0L, exc1 = checkTags ? tm.exc1 : 0L,
-                exc2 = checkTags ? tm.exc2 : 0L, exc3 = checkTags ? tm.exc3 : 0L;
-
-        final int zCount = maxSecZ - minSecZ + 1;
-        final int szStart = (minSecZ < 0 && maxSecZ >= 0) ? 0 : minSecZ;
-        final int yCount = maxSecY - minSecY + 1;
-        final int syStart = (minSecY < 0 && maxSecY >= 0) ? 0 : minSecY;
-
-        for (int sx = minSecX; sx <= maxSecX; sx++) {
-            int sz = szStart;
-            for (int zi = 0; zi < zCount; zi++) {
-                int sy = syStart;
-                for (int yi = 0; yi < yCount; yi++) {
-                    EntitySection<Entity> sec = sections.get(SectionPos.asLong(sx, sy, sz));
-                    if (sec != null && !sec.isEmpty() && sec.getStatus().isAccessible()) {
-                        List<Entity> all = DirectSpatialEntityAccess.getSectionInstances(sec);
-                        if (all == null) {
-                            out.truncateTo(beforeSize);
-                            return false;
-                        }
-                        for (int i = 0, n = all.size(); i < n; i++) {
-                            Entity e = all.get(i);
-                            AABB bb = e.getBoundingBox();
-                            if (!(bb.minX < maxX && bb.maxX > minX
-                                    && bb.minY < maxY && bb.maxY > minY
-                                    && bb.minZ < maxZ && bb.maxZ > minZ)) {
-                                continue;
-                            }
-                            if (posType == null || e.getType() == posType) {
-                                boolean matched;
-                                if (useSimple) {
-                                    matched = e.isAlive();
-                                    if (matched && (hasMinDist || hasMaxDist)) {
-                                        double dx = e.getX() - ox;
-                                        double dy = e.getY() - oy;
-                                        double dz = e.getZ() - oz;
-                                        double d = dx * dx + dy * dy + dz * dz;
-                                        if ((hasMaxDist && d > maxDistSq) || (hasMinDist && d < minDistSq)) {
-                                            matched = false;
-                                        }
-                                    }
-                                    if (matched && checkTags) {
-                                        Set<String> tags = e.getTags();
-                                        if (sIdx != null && tags instanceof ObservingTagSet obs && obs.isFastBitsetReady(sIdx)) {
-                                            matched = obs.matchesTagMasks(req0, req1, req2, req3, exc0, exc1, exc2, exc3);
-                                        } else {
-                                            matched = matchesFast(searchLevel, e, ox, oy, oz, cs, null, NO_OBJECTIVES, tm, skipFlags);
-                                        }
-                                    }
-                                } else {
-                                    matched = e.isAlive()
-                                            && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, tm, skipFlags);
-                                }
-                                if (matched) {
-                                    out.add(e);
-                                    if (out.size() >= collectCap) return true;
-                                }
-                            }
-                            if (checkDragons && e instanceof EnderDragon ed) {
-                                Entity[] parts = ed.getSubEntities();
-                                for (int pi = 0; pi < parts.length; pi++) {
-                                    Entity part = parts[pi];
-                                    if ((posType == null || part.getType() == posType)
-                                            && part.isAlive()
-                                            && matchesFast(searchLevel, part, ox, oy, oz, cs, sb, hoistedObjs, tm, partSkipFlags)) {
-                                        out.add(part);
-                                        if (out.size() >= collectCap) return true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    sy = (sy == maxSecY) ? minSecY : sy + 1;
-                }
-                sz = (sz == maxSecZ) ? minSecZ : sz + 1;
-            }
-        }
-        return true;
+        return matchesFast(searchLevel, e, ox, oy, oz, cs, null, NO_OBJECTIVES, tm, skipFlags);
     }
 
-    private static boolean tryDirectSpatialTopK(
+    /**
+     * Unified direct flat {@code EntitySectionStorage} spatial walker for Collect / TopK / Count /
+     * Single, preserving exact Vanilla negative-to-positive {@code sx/sz/sy} wrap-around order,
+     * zero-allocation {@link ObservingTagSet} tag matching, dynamic Top-K / Nearest distance cutoffs,
+     * and dragon-part sub-entity checking.
+     * Returns {@code -1} when direct spatial access is unavailable or aborted on a stub section;
+     * otherwise returns {@code found} for {@link #MODE_COUNT} or {@code 0} for other modes.
+     */
+    private static int tryDirectSpatialQuery(
+            int mode,
             ServerLevel searchLevel,
             long sectionVolume,
             double ox, double oy, double oz,
@@ -3041,153 +1686,10 @@ public final class SelectorRuntimeOps {
             Objective[] hoistedObjs,
             @Nullable CompiledSelector.TagMaskCache hoistedTm,
             @Nullable EntityIndexAccess idx,
-            TopKCollector topK
-    ) {
-        if (sectionVolume > DIRECT_SPATIAL_MAX_SECTION_VOLUME) return false;
-        Long2ObjectMap<EntitySection<Entity>> sections = DirectSpatialEntityAccess.getDirectSections(searchLevel);
-        if (sections == null) return false;
-        if (sections.isEmpty()) return true;
-
-        final double minX, minY, minZ, maxX, maxY, maxZ;
-        if (cs.hasDeltaBox) {
-            minX = ox + cs.boxMinX; minY = oy + cs.boxMinY; minZ = oz + cs.boxMinZ;
-            maxX = ox + cs.boxMaxX; maxY = oy + cs.boxMaxY; maxZ = oz + cs.boxMaxZ;
-        } else {
-            double r = cs.maxDist + DIST_AABB_EPS;
-            minX = ox - r; minY = oy - r; minZ = oz - r;
-            maxX = ox + r; maxY = oy + r; maxZ = oz + r;
-        }
-        final int minSecX = SectionPos.posToSectionCoord(minX - 2.0);
-        final int minSecY = SectionPos.posToSectionCoord(minY - 4.0);
-        final int minSecZ = SectionPos.posToSectionCoord(minZ - 2.0);
-        final int maxSecX = SectionPos.posToSectionCoord(maxX + 2.0);
-        final int maxSecY = SectionPos.posToSectionCoord(maxY);
-        final int maxSecZ = SectionPos.posToSectionCoord(maxZ + 2.0);
-        if (!withinPackedSectionBounds(minSecX, maxSecX, minSecY, maxSecY, minSecZ, maxSecZ)) {
-            return false;
-        }
-
-        final CompiledSelector.TagMaskCache tm = hoistedTm != null ? hoistedTm
-                : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
-        final EntityType<?> posType = cs.positiveType;
-        final int skipFlags = (posType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE)
-                | (cs.hasDeltaBox ? SKIP_DELTA_BOX : SKIP_NONE);
-        final int partSkipFlags = posType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE;
-        final boolean checkDragons = cs.canMatchDragonPart
-                && (idx == null || idx.rawTypeBucket(EntityType.ENDER_DRAGON) != null);
-        final ServerLevelEntityIndex sIdx = (idx instanceof ServerLevelEntityIndex s) ? s : null;
-        final boolean useSimple = !checkDragons && canUseSimpleTagMaskLoop(cs, tm);
-        final boolean hasMinDist = cs.hasMinDist;
-        final double minDistSq = cs.minDistSq;
-        final boolean hasMaxDist = cs.hasMaxDist;
-        final double maxDistSq = cs.maxDistSq;
-        final boolean nearest = topK.nearest;
-        final boolean checkTags = useSimple && cs.hasTagFilters && tm != null && !tm.emptyNoop;
-        final long req0 = checkTags ? tm.req0 : 0L, req1 = checkTags ? tm.req1 : 0L,
-                req2 = checkTags ? tm.req2 : 0L, req3 = checkTags ? tm.req3 : 0L;
-        final long exc0 = checkTags ? tm.exc0 : 0L, exc1 = checkTags ? tm.exc1 : 0L,
-                exc2 = checkTags ? tm.exc2 : 0L, exc3 = checkTags ? tm.exc3 : 0L;
-
-        final int zCount = maxSecZ - minSecZ + 1;
-        final int szStart = (minSecZ < 0 && maxSecZ >= 0) ? 0 : minSecZ;
-        final int yCount = maxSecY - minSecY + 1;
-        final int syStart = (minSecY < 0 && maxSecY >= 0) ? 0 : minSecY;
-
-        boolean full = topK.isFull();
-        double cutoff = full ? topK.cutoffDistSq : (nearest ? maxDistSq : -1.0);
-        boolean anyOffered = false;
-
-        for (int sx = minSecX; sx <= maxSecX; sx++) {
-            int sz = szStart;
-            for (int zi = 0; zi < zCount; zi++) {
-                int sy = syStart;
-                for (int yi = 0; yi < yCount; yi++) {
-                    EntitySection<Entity> sec = sections.get(SectionPos.asLong(sx, sy, sz));
-                    if (sec != null && !sec.isEmpty() && sec.getStatus().isAccessible()) {
-                        List<Entity> all = DirectSpatialEntityAccess.getSectionInstances(sec);
-                        if (all == null) {
-                            return anyOffered;
-                        }
-                        for (int i = 0, n = all.size(); i < n; i++) {
-                            Entity e = all.get(i);
-                            AABB bb = e.getBoundingBox();
-                            if (!(bb.minX < maxX && bb.maxX > minX
-                                    && bb.minY < maxY && bb.maxY > minY
-                                    && bb.minZ < maxZ && bb.maxZ > minZ)) {
-                                continue;
-                            }
-                            if (posType == null || e.getType() == posType) {
-                                double dx = e.getX() - ox;
-                                double dy = e.getY() - oy;
-                                double dz = e.getZ() - oz;
-                                double d = dx * dx + dy * dy + dz * dz;
-                                boolean rejectByDist = false;
-                                if (full) {
-                                    if (nearest ? (d >= cutoff) : (d <= cutoff)) rejectByDist = true;
-                                }
-                                if (!rejectByDist && ((hasMaxDist && d > maxDistSq) || (hasMinDist && d < minDistSq))) {
-                                    rejectByDist = true;
-                                }
-                                if (!rejectByDist) {
-                                    boolean matched;
-                                    if (useSimple) {
-                                        matched = e.isAlive();
-                                        if (matched && checkTags) {
-                                            Set<String> tags = e.getTags();
-                                            if (sIdx != null && tags instanceof ObservingTagSet obs && obs.isFastBitsetReady(sIdx)) {
-                                                matched = obs.matchesTagMasks(req0, req1, req2, req3, exc0, exc1, exc2, exc3);
-                                            } else {
-                                                matched = matchesFast(searchLevel, e, ox, oy, oz, cs, null, NO_OBJECTIVES, tm, skipFlags);
-                                            }
-                                        }
-                                    } else {
-                                        matched = e.isAlive()
-                                                && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, tm, skipFlags);
-                                    }
-                                    if (matched) {
-                                        anyOffered = true;
-                                        if (topK.offerWithDist(e, d)) {
-                                            full = topK.isFull();
-                                            if (full) cutoff = topK.cutoffDistSq;
-                                        }
-                                    }
-                                }
-                            }
-                            if (checkDragons && e instanceof EnderDragon ed) {
-                                Entity[] parts = ed.getSubEntities();
-                                for (int pi = 0; pi < parts.length; pi++) {
-                                    Entity part = parts[pi];
-                                    if ((posType == null || part.getType() == posType)
-                                            && part.isAlive()
-                                            && matchesFast(searchLevel, part, ox, oy, oz, cs, sb, hoistedObjs, tm, partSkipFlags)) {
-                                        anyOffered = true;
-                                        if (topK.offer(part)) {
-                                            full = topK.isFull();
-                                            if (full) cutoff = topK.cutoffDistSq;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    sy = (sy == maxSecY) ? minSecY : sy + 1;
-                }
-                sz = (sz == maxSecZ) ? minSecZ : sz + 1;
-            }
-        }
-        return true;
-    }
-
-    private static int tryDirectSpatialCount(
-            ServerLevel searchLevel,
-            long sectionVolume,
-            double ox, double oy, double oz,
-            CompiledSelector cs,
-            ServerScoreboard sb,
-            Objective[] hoistedObjs,
-            @Nullable CompiledSelector.TagMaskCache hoistedTm,
-            @Nullable EntityIndexAccess idx,
-            int remainingCap
+            @Nullable SelectorCollectors.LazyEntityList out,
+            @Nullable SelectorCollectors.TopKCollector topK,
+            @Nullable SelectorCollectors.SingleEntityStream stream,
+            int cap
     ) {
         if (sectionVolume > DIRECT_SPATIAL_MAX_SECTION_VOLUME) return -1;
         Long2ObjectMap<EntitySection<Entity>> sections = DirectSpatialEntityAccess.getDirectSections(searchLevel);
@@ -3213,122 +1715,7 @@ public final class SelectorRuntimeOps {
             return -1;
         }
 
-        final CompiledSelector.TagMaskCache tm = hoistedTm != null ? hoistedTm
-                : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
-        final EntityType<?> posType = cs.positiveType;
-        final int skipFlags = (posType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE)
-                | (cs.hasDeltaBox ? SKIP_DELTA_BOX : SKIP_NONE);
-        final int partSkipFlags = posType != null ? SKIP_POSITIVE_TYPE : SKIP_NONE;
-        final boolean checkDragons = cs.canMatchDragonPart
-                && (idx == null || idx.rawTypeBucket(EntityType.ENDER_DRAGON) != null);
-        final ServerLevelEntityIndex sIdx = (idx instanceof ServerLevelEntityIndex s) ? s : null;
-        final boolean useSimple = !checkDragons && canUseSimpleTagMaskLoop(cs, tm);
-        final boolean hasMinDist = cs.hasMinDist;
-        final double minDistSq = cs.minDistSq;
-        final boolean hasMaxDist = cs.hasMaxDist;
-        final double maxDistSq = cs.maxDistSq;
-        final boolean checkTags = useSimple && cs.hasTagFilters && tm != null && !tm.emptyNoop;
-        final long req0 = checkTags ? tm.req0 : 0L, req1 = checkTags ? tm.req1 : 0L,
-                req2 = checkTags ? tm.req2 : 0L, req3 = checkTags ? tm.req3 : 0L;
-        final long exc0 = checkTags ? tm.exc0 : 0L, exc1 = checkTags ? tm.exc1 : 0L,
-                exc2 = checkTags ? tm.exc2 : 0L, exc3 = checkTags ? tm.exc3 : 0L;
-
-        int found = 0;
-        for (int sx = minSecX; sx <= maxSecX; sx++) {
-            for (int sz = minSecZ; sz <= maxSecZ; sz++) {
-                for (int sy = minSecY; sy <= maxSecY; sy++) {
-                    EntitySection<Entity> sec = sections.get(SectionPos.asLong(sx, sy, sz));
-                    if (sec == null || sec.isEmpty() || !sec.getStatus().isAccessible()) continue;
-                    List<Entity> all = DirectSpatialEntityAccess.getSectionInstances(sec);
-                    if (all == null) return -1;
-                    for (int i = 0, n = all.size(); i < n; i++) {
-                        Entity e = all.get(i);
-                        AABB bb = e.getBoundingBox();
-                        if (!(bb.minX < maxX && bb.maxX > minX
-                                && bb.minY < maxY && bb.maxY > minY
-                                && bb.minZ < maxZ && bb.maxZ > minZ)) {
-                            continue;
-                        }
-                        if (posType == null || e.getType() == posType) {
-                            boolean matched;
-                            if (useSimple) {
-                                matched = e.isAlive();
-                                if (matched && (hasMinDist || hasMaxDist)) {
-                                    double dx = e.getX() - ox;
-                                    double dy = e.getY() - oy;
-                                    double dz = e.getZ() - oz;
-                                    double d = dx * dx + dy * dy + dz * dz;
-                                    if ((hasMaxDist && d > maxDistSq) || (hasMinDist && d < minDistSq)) {
-                                        matched = false;
-                                    }
-                                }
-                                if (matched && checkTags) {
-                                    Set<String> tags = e.getTags();
-                                    if (sIdx != null && tags instanceof ObservingTagSet obs && obs.isFastBitsetReady(sIdx)) {
-                                        matched = obs.matchesTagMasks(req0, req1, req2, req3, exc0, exc1, exc2, exc3);
-                                    } else {
-                                        matched = matchesFast(searchLevel, e, ox, oy, oz, cs, null, NO_OBJECTIVES, tm, skipFlags);
-                                    }
-                                }
-                            } else {
-                                matched = e.isAlive()
-                                        && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, tm, skipFlags);
-                            }
-                            if (matched && ++found >= remainingCap) return found;
-                        }
-                        if (checkDragons && e instanceof EnderDragon ed) {
-                            Entity[] parts = ed.getSubEntities();
-                            for (int pi = 0; pi < parts.length; pi++) {
-                                Entity part = parts[pi];
-                                if ((posType == null || part.getType() == posType)
-                                        && part.isAlive()
-                                        && matchesFast(searchLevel, part, ox, oy, oz, cs, sb, hoistedObjs, tm, partSkipFlags)) {
-                                    if (++found >= remainingCap) return found;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return found;
-    }
-
-    private static boolean tryDirectSpatialStreamSingle(
-            ServerLevel searchLevel,
-            long sectionVolume,
-            CompiledSelector cs,
-            ServerScoreboard sb,
-            Objective[] hoistedObjs,
-            @Nullable CompiledSelector.TagMaskCache hoistedTm,
-            @Nullable EntityIndexAccess idx,
-            SingleEntityStream stream
-    ) {
-        if (sectionVolume > DIRECT_SPATIAL_MAX_SECTION_VOLUME) return false;
-        Long2ObjectMap<EntitySection<Entity>> sections = DirectSpatialEntityAccess.getDirectSections(searchLevel);
-        if (sections == null) return false;
-        if (sections.isEmpty()) return true;
-
-        final double ox = stream.ox, oy = stream.oy, oz = stream.oz;
-        final double minX, minY, minZ, maxX, maxY, maxZ;
-        if (cs.hasDeltaBox) {
-            minX = ox + cs.boxMinX; minY = oy + cs.boxMinY; minZ = oz + cs.boxMinZ;
-            maxX = ox + cs.boxMaxX; maxY = oy + cs.boxMaxY; maxZ = oz + cs.boxMaxZ;
-        } else {
-            double r = cs.maxDist + DIST_AABB_EPS;
-            minX = ox - r; minY = oy - r; minZ = oz - r;
-            maxX = ox + r; maxY = oy + r; maxZ = oz + r;
-        }
-        final int minSecX = SectionPos.posToSectionCoord(minX - 2.0);
-        final int minSecY = SectionPos.posToSectionCoord(minY - 4.0);
-        final int minSecZ = SectionPos.posToSectionCoord(minZ - 2.0);
-        final int maxSecX = SectionPos.posToSectionCoord(maxX + 2.0);
-        final int maxSecY = SectionPos.posToSectionCoord(maxY);
-        final int maxSecZ = SectionPos.posToSectionCoord(maxZ + 2.0);
-        if (!withinPackedSectionBounds(minSecX, maxSecX, minSecY, maxSecY, minSecZ, maxSecZ)) {
-            return false;
-        }
-
+        final int beforeSize = (mode == MODE_COLLECT) ? out.size() : 0;
         final CompiledSelector.TagMaskCache tm = hoistedTm != null ? hoistedTm
                 : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
         final EntityType<?> posType = cs.positiveType;
@@ -3353,8 +1740,13 @@ public final class SelectorRuntimeOps {
         final int szStart = (minSecZ < 0 && maxSecZ >= 0) ? 0 : minSecZ;
         final int yCount = maxSecY - minSecY + 1;
         final int syStart = (minSecY < 0 && maxSecY >= 0) ? 0 : minSecY;
-        final boolean isNearest = (stream.sort == SelectorPlan.SelectorSort.NEAREST);
+
+        final boolean nearestTopK = (mode == MODE_TOPK) && topK.nearest;
+        boolean fullTopK = (mode == MODE_TOPK) && topK.isFull();
+        double cutoffTopK = (mode == MODE_TOPK) ? (fullTopK ? topK.cutoffDistSq : (nearestTopK ? maxDistSq : -1.0)) : 0.0;
+        final boolean isNearestSingle = (mode == MODE_SINGLE) && (stream.sort == SelectorPlan.SelectorSort.NEAREST);
         boolean anyOffered = false;
+        int found = 0;
 
         for (int sx = minSecX; sx <= maxSecX; sx++) {
             int sz = szStart;
@@ -3365,7 +1757,12 @@ public final class SelectorRuntimeOps {
                     if (sec != null && !sec.isEmpty() && sec.getStatus().isAccessible()) {
                         List<Entity> all = DirectSpatialEntityAccess.getSectionInstances(sec);
                         if (all == null) {
-                            return anyOffered;
+                            if (mode == MODE_COLLECT) {
+                                out.truncateTo(beforeSize);
+                                return -1;
+                            }
+                            if (mode == MODE_COUNT) return -1;
+                            return anyOffered ? 0 : -1;
                         }
                         for (int i = 0, n = all.size(); i < n; i++) {
                             Entity e = all.get(i);
@@ -3376,41 +1773,92 @@ public final class SelectorRuntimeOps {
                                 continue;
                             }
                             if (posType == null || e.getType() == posType) {
-                                if (useSimple) {
-                                    boolean alive = e.isAlive();
-                                    if (alive) {
-                                        double d = 0.0;
-                                        boolean ok = true;
-                                        if (isNearest || hasMinDist || hasMaxDist) {
-                                            double dx = e.getX() - ox;
-                                            double dy = e.getY() - oy;
-                                            double dz = e.getZ() - oz;
-                                            d = dx * dx + dy * dy + dz * dz;
-                                            if (isNearest && stream.best != null && d >= stream.bestDistSq) {
-                                                ok = false;
-                                            } else if ((hasMaxDist && d > maxDistSq) || (hasMinDist && d < minDistSq)) {
-                                                ok = false;
-                                            }
-                                        }
-                                        if (ok && checkTags) {
-                                            Set<String> tags = e.getTags();
-                                            if (sIdx != null && tags instanceof ObservingTagSet obs && obs.isFastBitsetReady(sIdx)) {
-                                                ok = obs.matchesTagMasks(req0, req1, req2, req3, exc0, exc1, exc2, exc3);
-                                            } else {
-                                                ok = matchesFast(searchLevel, e, ox, oy, oz, cs, null, NO_OBJECTIVES, tm, skipFlags);
-                                            }
-                                        }
-                                        if (ok) {
+                                if (mode == MODE_TOPK) {
+                                    double dx = e.getX() - ox;
+                                    double dy = e.getY() - oy;
+                                    double dz = e.getZ() - oz;
+                                    double d = dx * dx + dy * dy + dz * dz;
+                                    boolean reject = fullTopK && (nearestTopK ? (d >= cutoffTopK) : (d <= cutoffTopK));
+                                    if (!reject && ((hasMaxDist && d > maxDistSq) || (hasMinDist && d < minDistSq))) {
+                                        reject = true;
+                                    }
+                                    if (!reject) {
+                                        boolean matched = useSimple
+                                                ? (e.isAlive() && (!checkTags || matchesDirectSpatialSimpleTags(
+                                                        e, searchLevel, sIdx, ox, oy, oz, cs, tm, skipFlags,
+                                                        req0, req1, req2, req3, exc0, exc1, exc2, exc3)))
+                                                : (e.isAlive() && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, tm, skipFlags));
+                                        if (matched) {
                                             anyOffered = true;
-                                            if (isNearest ? stream.offerNearestWithDist(e, d) : stream.offer(e)) {
-                                                return true;
+                                            if (topK.offerWithDist(e, d)) {
+                                                fullTopK = topK.isFull();
+                                                if (fullTopK) cutoffTopK = topK.cutoffDistSq;
                                             }
                                         }
                                     }
-                                } else if (e.isAlive()
-                                        && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, tm, skipFlags)) {
-                                    anyOffered = true;
-                                    if (stream.offer(e)) return true;
+                                } else if (mode == MODE_SINGLE) {
+                                    if (useSimple) {
+                                        if (e.isAlive()) {
+                                            double d = 0.0;
+                                            boolean ok = true;
+                                            if (isNearestSingle || hasMinDist || hasMaxDist) {
+                                                double dx = e.getX() - ox;
+                                                double dy = e.getY() - oy;
+                                                double dz = e.getZ() - oz;
+                                                d = dx * dx + dy * dy + dz * dz;
+                                                if (isNearestSingle && stream.best != null && d >= stream.bestDistSq) {
+                                                    ok = false;
+                                                } else if ((hasMaxDist && d > maxDistSq) || (hasMinDist && d < minDistSq)) {
+                                                    ok = false;
+                                                }
+                                            }
+                                            if (ok && checkTags) {
+                                                ok = matchesDirectSpatialSimpleTags(
+                                                        e, searchLevel, sIdx, ox, oy, oz, cs, tm, skipFlags,
+                                                        req0, req1, req2, req3, exc0, exc1, exc2, exc3);
+                                            }
+                                            if (ok) {
+                                                anyOffered = true;
+                                                if (isNearestSingle ? stream.offerNearestWithDist(e, d) : stream.offer(e)) {
+                                                    return 0;
+                                                }
+                                            }
+                                        }
+                                    } else if (e.isAlive()
+                                            && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, tm, skipFlags)) {
+                                        anyOffered = true;
+                                        if (stream.offer(e)) return 0;
+                                    }
+                                } else {
+                                    boolean matched;
+                                    if (useSimple) {
+                                        matched = e.isAlive();
+                                        if (matched && (hasMinDist || hasMaxDist)) {
+                                            double dx = e.getX() - ox;
+                                            double dy = e.getY() - oy;
+                                            double dz = e.getZ() - oz;
+                                            double d = dx * dx + dy * dy + dz * dz;
+                                            if ((hasMaxDist && d > maxDistSq) || (hasMinDist && d < minDistSq)) {
+                                                matched = false;
+                                            }
+                                        }
+                                        if (matched && checkTags) {
+                                            matched = matchesDirectSpatialSimpleTags(
+                                                    e, searchLevel, sIdx, ox, oy, oz, cs, tm, skipFlags,
+                                                    req0, req1, req2, req3, exc0, exc1, exc2, exc3);
+                                        }
+                                    } else {
+                                        matched = e.isAlive()
+                                                && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, tm, skipFlags);
+                                    }
+                                    if (matched) {
+                                        if (mode == MODE_COLLECT) {
+                                            out.add(e);
+                                            if (out.size() >= cap) return 0;
+                                        } else if (++found >= cap) {
+                                            return found;
+                                        }
+                                    }
                                 }
                             }
                             if (checkDragons && e instanceof EnderDragon ed) {
@@ -3420,8 +1868,21 @@ public final class SelectorRuntimeOps {
                                     if ((posType == null || part.getType() == posType)
                                             && part.isAlive()
                                             && matchesFast(searchLevel, part, ox, oy, oz, cs, sb, hoistedObjs, tm, partSkipFlags)) {
-                                        anyOffered = true;
-                                        if (stream.offer(part)) return true;
+                                        if (mode == MODE_COLLECT) {
+                                            out.add(part);
+                                            if (out.size() >= cap) return 0;
+                                        } else if (mode == MODE_TOPK) {
+                                            anyOffered = true;
+                                            if (topK.offer(part)) {
+                                                fullTopK = topK.isFull();
+                                                if (fullTopK) cutoffTopK = topK.cutoffDistSq;
+                                            }
+                                        } else if (mode == MODE_COUNT) {
+                                            if (++found >= cap) return found;
+                                        } else {
+                                            anyOffered = true;
+                                            if (stream.offer(part)) return 0;
+                                        }
                                     }
                                 }
                             }
@@ -3432,10 +1893,11 @@ public final class SelectorRuntimeOps {
                 sz = (sz == maxSecZ) ? minSecZ : sz + 1;
             }
         }
-        return true;
+        return mode == MODE_COUNT ? found : 0;
     }
 
-    private static boolean trySpatialCollect(
+    private static int trySpatialQuery(
+            int mode,
             ServerLevel searchLevel,
             long sectionVolume,
             double ox, double oy, double oz,
@@ -3444,122 +1906,68 @@ public final class SelectorRuntimeOps {
             Objective[] hoistedObjs,
             @Nullable CompiledSelector.TagMaskCache hoistedTm,
             @Nullable EntityIndexAccess idx,
-            LazyEntityList out,
-            int collectCap
+            @Nullable SelectorCollectors.LazyEntityList out,
+            @Nullable SelectorCollectors.TopKCollector topK,
+            @Nullable SelectorCollectors.SingleEntityStream stream,
+            int cap
     ) {
-        if (tryDirectSpatialCollect(searchLevel, sectionVolume, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, idx, out, collectCap)) {
-            return true;
+        if (mode == MODE_TOPK) {
+            topK.setUnorderedIndex(null);
         }
-        AABB queryAabb = buildSpatialQueryAabb(ox, oy, oz, cs);
-        SpatialMatchPredicate pred = new SpatialMatchPredicate(searchLevel, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm);
-        try {
-            if (cs.positiveType != null) {
-                querySpatialEntities(searchLevel, cs.positiveType, queryAabb, pred, out, collectCap);
-            } else {
-                querySpatialEntities(searchLevel, ANY_ENTITY_TYPE, queryAabb, pred, out, collectCap);
-            }
-            return true;
-        } catch (NullPointerException npe) {
-            if (!pred.predInvoked && searchLevel.getClass() != ServerLevel.class) {
-                return false;
-            }
-            throw npe;
-        }
-    }
-
-    private static boolean trySpatialTopK(
-            ServerLevel searchLevel,
-            long sectionVolume,
-            double ox, double oy, double oz,
-            CompiledSelector cs,
-            ServerScoreboard sb,
-            Objective[] hoistedObjs,
-            @Nullable CompiledSelector.TagMaskCache hoistedTm,
-            @Nullable EntityIndexAccess idx,
-            TopKCollector topK
-    ) {
-        topK.setUnorderedIndex(null);
-        if (tryDirectSpatialTopK(searchLevel, sectionVolume, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, idx, topK)) {
-            return true;
-        }
-        AABB queryAabb = buildSpatialQueryAabb(ox, oy, oz, cs);
-        SpatialTopKCollector collector = new SpatialTopKCollector(
-                searchLevel, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, topK);
-        try {
-            if (cs.positiveType != null) {
-                querySpatialEntities(searchLevel, cs.positiveType, queryAabb, collector, collector, 1);
-            } else {
-                querySpatialEntities(searchLevel, ANY_ENTITY_TYPE, queryAabb, collector, collector, 1);
-            }
-            return true;
-        } catch (NullPointerException npe) {
-            if (!collector.predInvoked && searchLevel.getClass() != ServerLevel.class) {
-                return false;
-            }
-            throw npe;
-        }
-    }
-
-    private static int trySpatialCount(
-            ServerLevel searchLevel,
-            long sectionVolume,
-            double ox, double oy, double oz,
-            CompiledSelector cs,
-            ServerScoreboard sb,
-            Objective[] hoistedObjs,
-            @Nullable CompiledSelector.TagMaskCache hoistedTm,
-            @Nullable EntityIndexAccess idx,
-            int remainingCap
-    ) {
-        int direct = tryDirectSpatialCount(searchLevel, sectionVolume, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, idx, remainingCap);
+        int direct = tryDirectSpatialQuery(
+                mode, searchLevel, sectionVolume, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, idx, out, topK, stream, cap);
         if (direct >= 0) {
             return direct;
         }
         AABB queryAabb = buildSpatialQueryAabb(ox, oy, oz, cs);
-        SpatialCountCollector collector = new SpatialCountCollector(
-                searchLevel, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, remainingCap);
-        try {
-            if (cs.positiveType != null) {
-                querySpatialEntities(searchLevel, cs.positiveType, queryAabb, collector, collector, 1);
-            } else {
-                querySpatialEntities(searchLevel, ANY_ENTITY_TYPE, queryAabb, collector, collector, 1);
+        EntityTypeTest<Entity, ? extends Entity> typeTest = cs.positiveType != null ? cs.positiveType : ANY_ENTITY_TYPE;
+        switch (mode) {
+            case MODE_COLLECT -> {
+                SelectorCollectors.SpatialMatchPredicate pred = new SelectorCollectors.SpatialMatchPredicate(
+                        searchLevel, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm);
+                try {
+                    querySpatialEntities(searchLevel, typeTest, queryAabb, pred, out, cap);
+                    return 0;
+                } catch (NullPointerException npe) {
+                    if (!pred.predInvoked && searchLevel.getClass() != ServerLevel.class) return -1;
+                    throw npe;
+                }
             }
-            return collector.count;
-        } catch (NullPointerException npe) {
-            if (!collector.predInvoked && searchLevel.getClass() != ServerLevel.class) {
+            case MODE_TOPK -> {
+                SelectorCollectors.SpatialTopKCollector collector = new SelectorCollectors.SpatialTopKCollector(
+                        searchLevel, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, topK);
+                try {
+                    querySpatialEntities(searchLevel, typeTest, queryAabb, collector, collector, 1);
+                    return 0;
+                } catch (NullPointerException npe) {
+                    if (!collector.predInvoked && searchLevel.getClass() != ServerLevel.class) return -1;
+                    throw npe;
+                }
+            }
+            case MODE_COUNT -> {
+                SelectorCollectors.SpatialCountCollector collector = new SelectorCollectors.SpatialCountCollector(
+                        searchLevel, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, cap);
+                try {
+                    querySpatialEntities(searchLevel, typeTest, queryAabb, collector, collector, 1);
+                    return collector.count;
+                } catch (NullPointerException npe) {
+                    if (!collector.predInvoked && searchLevel.getClass() != ServerLevel.class) return -1;
+                    throw npe;
+                }
+            }
+            case MODE_SINGLE -> {
+                stream.bindLevel(searchLevel, sb, hoistedObjs, hoistedTm);
+                try {
+                    querySpatialEntities(searchLevel, typeTest, queryAabb, stream, stream, 1);
+                    return 0;
+                } catch (NullPointerException npe) {
+                    if (!stream.predInvoked && searchLevel.getClass() != ServerLevel.class) return -1;
+                    throw npe;
+                }
+            }
+            default -> {
                 return -1;
             }
-            throw npe;
-        }
-    }
-
-    private static boolean trySpatialStreamSingle(
-            ServerLevel searchLevel,
-            long sectionVolume,
-            CompiledSelector cs,
-            ServerScoreboard sb,
-            Objective[] hoistedObjs,
-            @Nullable CompiledSelector.TagMaskCache hoistedTm,
-            @Nullable EntityIndexAccess idx,
-            SingleEntityStream stream
-    ) {
-        if (tryDirectSpatialStreamSingle(searchLevel, sectionVolume, cs, sb, hoistedObjs, hoistedTm, idx, stream)) {
-            return true;
-        }
-        AABB queryAabb = buildSpatialQueryAabb(stream.ox, stream.oy, stream.oz, cs);
-        stream.bindLevel(searchLevel, sb, hoistedObjs, hoistedTm);
-        try {
-            if (cs.positiveType != null) {
-                querySpatialEntities(searchLevel, cs.positiveType, queryAabb, stream, stream, 1);
-            } else {
-                querySpatialEntities(searchLevel, ANY_ENTITY_TYPE, queryAabb, stream, stream, 1);
-            }
-            return true;
-        } catch (NullPointerException npe) {
-            if (!stream.predInvoked && searchLevel.getClass() != ServerLevel.class) {
-                return false;
-            }
-            throw npe;
         }
     }
 
@@ -3606,7 +2014,7 @@ public final class SelectorRuntimeOps {
             Objective[] hoistedObjs = resolveScoreObjectives(level, sb, cs);
             if (hoistedObjs == null) return List.of();
             int collectCap = (plan.sort() == SelectorPlan.SelectorSort.ARBITRARY) ? limit : Integer.MAX_VALUE;
-            LazyEntityList matched = new LazyEntityList();
+            SelectorCollectors.LazyEntityList matched = new SelectorCollectors.LazyEntityList();
             boolean reqAlive = cs.requiresAlive;
             for (int i = 0, n = players.size(); i < n; i++) {
                 ServerPlayer p = players.get(i);
@@ -3627,7 +2035,7 @@ public final class SelectorRuntimeOps {
                 if (limit >= 2 && limit <= TOP_K_MAX_LIMIT
                         && (sort == SelectorPlan.SelectorSort.NEAREST || sort == SelectorPlan.SelectorSort.FURTHEST)) {
                     boolean nearest = (sort == SelectorPlan.SelectorSort.NEAREST);
-                    TopKCollector topK = new TopKCollector(limit, nearest, ox, oy, oz, cs.maxDistSq, !singleLevel);
+                    SelectorCollectors.TopKCollector topK = new SelectorCollectors.TopKCollector(limit, nearest, ox, oy, oz, cs.maxDistSq, !singleLevel);
                     if (singleLevel) {
                         ServerScoreboard sb = needBoard ? level.getScoreboard() : null;
                         Objective[] hoistedObjs = resolveScoreObjectives(level, sb, cs);
@@ -3651,7 +2059,7 @@ public final class SelectorRuntimeOps {
                 }
 
                 int collectCap = (sort == SelectorPlan.SelectorSort.ARBITRARY) ? limit : Integer.MAX_VALUE;
-                LazyEntityList matched = new LazyEntityList();
+                SelectorCollectors.LazyEntityList matched = new SelectorCollectors.LazyEntityList();
                 if (singleLevel) {
                     ServerScoreboard sb = needBoard ? level.getScoreboard() : null;
                     Objective[] hoistedObjs = resolveScoreObjectives(level, sb, cs);
@@ -3687,7 +2095,7 @@ public final class SelectorRuntimeOps {
             Objective[] hoistedObjs,
             @Nullable CompiledSelector.TagMaskCache hoistedTm,
             int skipFlags,
-            TopKCollector topK
+            SelectorCollectors.TopKCollector topK
     ) {
         final boolean nearest = topK.nearest;
         final boolean ordered = (topK.unorderedIdx == null);
@@ -3719,496 +2127,7 @@ public final class SelectorRuntimeOps {
         }
     }
 
-    private static boolean tryDriveTopKFromHolderBucket(
-            ServerLevel searchLevel,
-            EntityIndexAccess idx,
-            HolderBucketIndex bucket,
-            boolean isTeamDriver,
-            double x, double y, double z,
-            CompiledSelector cs,
-            ServerScoreboard sb,
-            Objective[] hoistedObjs,
-            TopKCollector topK
-    ) {
-        boolean stubLevel = searchLevel.getClass() != ServerLevel.class;
-        boolean hasNonUuid = bucket.hasNonUuid();
-        boolean reqAlive = cs.requiresAlive;
-        topK.setUnorderedIndex(idx);
-
-        Set<UUID> uuids = bucket.entityUuids();
-        if (uuids != null && !uuids.isEmpty()) {
-            boolean probedStub = !stubLevel;
-            for (UUID uuid : uuids) {
-                Entity e;
-                if (!probedStub) {
-                    try {
-                        e = searchLevel.getEntity(uuid);
-                    } catch (NullPointerException npe) {
-                        topK.setUnorderedIndex(null);
-                        return false;
-                    }
-                    probedStub = true;
-                } else {
-                    e = searchLevel.getEntity(uuid);
-                }
-                if (e == null) continue;
-                if (hasNonUuid
-                        && (e instanceof ServerPlayer
-                                || (idx != null && ServerLevelEntityIndex.overridesNonPlayerScoreboardName(e.getClass())))) {
-                    continue;
-                }
-                if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                    topK.offer(e);
-                }
-            }
-        }
-        if (hasNonUuid) {
-            List<ServerPlayer> players = searchLevel.players();
-            for (int i = 0, n = players.size(); i < n; i++) {
-                ServerPlayer p = players.get(i);
-                String pName = p.getScoreboardName();
-                if (!bucket.containsNonUuid(pName) && !bucket.containsEntityUuid(p.getUUID())) continue;
-                if ((!reqAlive || p.isAlive()) && matchesFast(searchLevel, p, x, y, z, cs, sb, hoistedObjs)) {
-                    topK.offer(p);
-                }
-            }
-            if (idx != null) {
-                Collection<Entity> customNames = idx.customScoreboardNameEntities();
-                if (!customNames.isEmpty()) {
-                    for (Entity e : customNames) {
-                        if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                            topK.offer(e);
-                        }
-                    }
-                }
-            }
-        }
-        if (isTeamDriver && idx != null) {
-            Collection<Entity> customTeam = idx.customTeamEntities();
-            if (!customTeam.isEmpty()) {
-                for (Entity e : customTeam) {
-                    if (bucket.containsEntityUuid(e.getUUID())) continue;
-                    if (hasNonUuid
-                            && (e instanceof ServerPlayer
-                                    || ServerLevelEntityIndex.overridesNonPlayerScoreboardName(e.getClass()))) {
-                        continue;
-                    }
-                    if ((!reqAlive || e.isAlive()) && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                        topK.offer(e);
-                    }
-                }
-            }
-        }
-        topK.setUnorderedIndex(null);
-        return true;
-    }
-
-    private static void collectTopKDragonParts(
-            ServerLevel searchLevel,
-            EntityIndexAccess idx,
-            double x, double y, double z,
-            CompiledSelector cs,
-            ServerScoreboard sb,
-            Objective[] hoistedObjs,
-            TopKCollector topK
-    ) {
-        if (idx != null && idx.rawTypeBucket(EntityType.ENDER_DRAGON) == null) return;
-        topK.setUnorderedIndex(null);
-        //? if >=1.21.2 {
-        Collection<? extends Entity> parts = safeDragonParts(searchLevel);
-        if (parts == null || parts.isEmpty()) return;
-        for (Entity part : parts) {
-            if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
-                topK.offer(part);
-            }
-        }
-        //? } else {
-        //if (idx != null) {
-        //    Collection<Entity> dragons = idx.rawTypeBucket(EntityType.ENDER_DRAGON);
-        //    if (dragons == null || dragons.isEmpty()) return;
-        //    for (Entity d : dragons) {
-        //        if (d instanceof EnderDragon ed) {
-        //            for (Entity part : ed.getSubEntities()) {
-        //                if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
-        //                    topK.offer(part);
-        //                }
-        //            }
-        //        }
-        //    }
-        //    return;
-        //}
-        //List<? extends EnderDragon> dragons;
-        //try {
-        //    dragons = searchLevel.getDragons();
-        //} catch (NullPointerException npe) {
-        //    if (searchLevel.getClass() != ServerLevel.class) return;
-        //    throw npe;
-        //}
-        //for (int i = 0; i < dragons.size(); i++) {
-        //    for (Entity part : dragons.get(i).getSubEntities()) {
-        //        if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
-        //            topK.offer(part);
-        //        }
-        //    }
-        //}
-        //? }
-    }
-
-    private static void collectTopKEntitiesInLevel(
-            ServerLevel searchLevel,
-            EntityType<?> positiveType,
-            Set<String> requiredTags,
-            double x, double y, double z,
-            CompiledSelector cs,
-            ServerScoreboard sb,
-            Objective[] hoistedObjs,
-            TopKCollector topK
-    ) {
-        boolean hasSpatial = cs.hasSpatialBounds;
-        long sectionVolume = Long.MAX_VALUE;
-        long spanX = Long.MAX_VALUE;
-        if (hasSpatial) {
-            double minX, minY, minZ, maxX, maxY, maxZ;
-            if (cs.hasDeltaBox) {
-                minX = x + cs.boxMinX; minY = y + cs.boxMinY; minZ = z + cs.boxMinZ;
-                maxX = x + cs.boxMaxX; maxY = y + cs.boxMaxY; maxZ = z + cs.boxMaxZ;
-            } else {
-                double r = cs.maxDist + DIST_AABB_EPS;
-                minX = x - r; minY = y - r; minZ = z - r;
-                maxX = x + r; maxY = y + r; maxZ = z + r;
-            }
-            spanX = computeSpatialSpanX(minX, maxX);
-            sectionVolume = computeSpatialSectionVolume(minX, minY, minZ, maxX, maxY, maxZ);
-        }
-
-        EntityIndexAccess idx = null;
-        if (TurboConfig.isEntityIndexEnabled(TurboServerAccess.serverOf(searchLevel))) {
-            EntityIndexAccess candidateIdx = EntityIndexRegistry.get(searchLevel);
-            if (candidateIdx != null && candidateIdx.isActive()) {
-                idx = candidateIdx;
-            }
-        }
-        int trackedCount = idx != null ? idx.trackedCount() : -1;
-
-        HolderBucketIndex holderBucket = null;
-        int holderEst = Integer.MAX_VALUE;
-        boolean holderIsTeam = false;
-        if (cs.hasHolderReverseFilter) {
-            int[] holderEstAndKind = new int[2];
-            holderBucket = probeHolderReverseIndex(searchLevel, idx, cs, sb, hoistedObjs, holderEstAndKind);
-            if (holderBucket == HolderBucketIndex.EMPTY) return;
-            if (holderBucket != null) {
-                holderEst = holderEstAndKind[0];
-                holderIsTeam = holderEstAndKind[1] != 0;
-            }
-        }
-
-        boolean handled = false;
-        boolean spatialHandled = false;
-        ServerLevelEntityIndex sIdx = (idx instanceof ServerLevelEntityIndex s) ? s : null;
-        CompiledSelector.LevelBinding lb = (sIdx != null) ? cs.resolveLevelBinding(searchLevel, sIdx) : null;
-        CompiledSelector.TagMaskCache hoistedTm = (lb != null) ? lb.tagMask
-                : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
-
-        if (idx != null) {
-            if (positiveType != null) {
-                if (sIdx != null) {
-                    ServerLevelEntityIndex.TypeEntry te = lb.positiveTypeEntry;
-                    int typeSz = (te == null) ? 0 : te.size();
-                    if (typeSz == 0) {
-                        handled = true;
-                    } else {
-                        ServerLevelEntityIndex.TagBucket bestTagBucket = null;
-                        int bestSz = typeSz;
-                        ServerLevelEntityIndex.TagBucket[] reqTbs = lb.requiredTagBuckets;
-                        boolean emptyTag = false;
-                        if (reqTbs != null) {
-                            for (int ti = 0; ti < reqTbs.length; ti++) {
-                                ServerLevelEntityIndex.TagBucket tb = reqTbs[ti];
-                                if (tb == null || tb.isEmpty()) {
-                                    emptyTag = true;
-                                    break;
-                                }
-                                int tsz = tb.size();
-                                if (tsz < bestSz) {
-                                    bestSz = tsz;
-                                    bestTagBucket = tb;
-                                }
-                            }
-                        }
-                        if (emptyTag) {
-                            handled = true;
-                        } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, bestSz,
-                                trackedCount, hasSpatial, sectionVolume, spanX, true, idx)
-                                && tryDriveTopKFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                x, y, z, cs, sb, hoistedObjs, topK)) {
-                            handled = true;
-                        } else if (hasSpatial
-                                && shouldPreferSpatialOverBucket(bestSz, sectionVolume, spanX, reqTbs != null, trackedCount)
-                                && trySpatialTopK(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, topK)) {
-                            handled = true;
-                            spatialHandled = true;
-                        } else {
-                            handled = true;
-                            Entity[] arr;
-                            int skipFlags;
-                            if (bestTagBucket != null) {
-                                arr = bestTagBucket.rawEntitiesArray();
-                                skipFlags = tagDriveSkipFlags(cs);
-                                topK.setUnorderedIndex(idx);
-                            } else {
-                                arr = te.array();
-                                skipFlags = SKIP_POSITIVE_TYPE;
-                                topK.setUnorderedIndex(null);
-                            }
-                            if (arr != null && arr.length > 0) {
-                                if (canUseSimpleTagMaskLoop(cs, hoistedTm)) {
-                                    collectTopKSimpleFromArray(arr, searchLevel, sIdx, x, y, z, cs, hoistedTm, skipFlags, topK);
-                                } else {
-                                    collectTopKFromGeneralArray(arr, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, topK);
-                                }
-                            }
-                            topK.setUnorderedIndex(null);
-                        }
-                    }
-                } else {
-                    Collection<Entity> rawBucket = idx.smallestCandidateBucket(positiveType, requiredTags, false);
-                    if (rawBucket != null) {
-                        if (rawBucket.isEmpty()) {
-                            handled = true;
-                        } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, rawBucket.size(),
-                                trackedCount, hasSpatial, sectionVolume, spanX, true, idx)
-                                && tryDriveTopKFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                x, y, z, cs, sb, hoistedObjs, topK)) {
-                            handled = true;
-                        } else if (hasSpatial
-                                && shouldPreferSpatialOverBucket(rawBucket.size(), sectionVolume, spanX, !requiredTags.isEmpty(), trackedCount)
-                                && trySpatialTopK(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, topK)) {
-                            handled = true;
-                            spatialHandled = true;
-                        } else {
-                            handled = true;
-                            topK.setUnorderedIndex(!requiredTags.isEmpty() ? idx : null);
-                            for (Entity e : rawBucket) {
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, SKIP_NONE)) {
-                                    topK.offer(e);
-                                }
-                            }
-                            topK.setUnorderedIndex(null);
-                        }
-                    }
-                }
-            } else if (cs.positiveTypeTagsArr.length > 0) {
-                Entity[] rawTagArr = idx.smallestTagBucketArray(requiredTags, false);
-                Collection<Entity> rawTagBucket = rawTagArr == null ? idx.smallestTagBucket(requiredTags, false) : null;
-                if ((rawTagArr != null && rawTagArr.length == 0) || (rawTagBucket != null && rawTagBucket.isEmpty())) {
-                    handled = true;
-                } else {
-                    EntityType<?>[] members = cs.resolvePrimaryTypeTagMembers();
-                    int typeGroupTotal = idx.countTypeGroupEntities(members);
-                    if (typeGroupTotal == 0) {
-                        handled = true;
-                    } else {
-                        int tagSz = rawTagArr != null ? rawTagArr.length : (rawTagBucket != null ? rawTagBucket.size() : Integer.MAX_VALUE);
-                        boolean useTagBucket = tagSz <= typeGroupTotal;
-                        int effectiveSize = useTagBucket ? tagSz : typeGroupTotal;
-                        if (shouldDriveFromHolderBucket(holderBucket, holderEst, effectiveSize,
-                                trackedCount, hasSpatial, sectionVolume, spanX, true, idx)
-                                && tryDriveTopKFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                x, y, z, cs, sb, hoistedObjs, topK)) {
-                            handled = true;
-                        } else if (hasSpatial
-                                && shouldPreferSpatialOverBucket(effectiveSize, sectionVolume, spanX, useTagBucket, trackedCount)
-                                && trySpatialTopK(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, topK)) {
-                            handled = true;
-                            spatialHandled = true;
-                        } else {
-                            handled = true;
-                            if (useTagBucket) {
-                                int skipFlags = tagDriveSkipFlags(cs);
-                                topK.setUnorderedIndex(idx);
-                                if (rawTagArr != null) {
-                                    collectTopKFromGeneralArray(rawTagArr, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, topK);
-                                } else {
-                                    for (Entity e : rawTagBucket) {
-                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                            topK.offer(e);
-                                        }
-                                    }
-                                }
-                                topK.setUnorderedIndex(null);
-                            } else {
-                                int skipFlags = cs.positiveTypeTagsArr.length == 1 ? SKIP_POSITIVE_TYPE_TAGS : SKIP_NONE;
-                                int nonEmpty = 0;
-                                for (int i = 0; i < members.length; i++) {
-                                    Collection<Entity> tb = idx.rawTypeBucket(members[i]);
-                                    if (tb != null && !tb.isEmpty()) nonEmpty++;
-                                }
-                                topK.setUnorderedIndex(nonEmpty > 1 ? idx : null);
-                                if (sIdx != null) {
-                                    for (int i = 0; i < members.length; i++) {
-                                        Entity[] arr = sIdx.rawTypeBucketArray(members[i]);
-                                        if (arr == null || arr.length == 0) continue;
-                                        collectTopKFromGeneralArray(arr, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, topK);
-                                    }
-                                } else {
-                                    for (int i = 0; i < members.length; i++) {
-                                        Collection<Entity> tb = idx.rawTypeBucket(members[i]);
-                                        if (tb == null || tb.isEmpty()) continue;
-                                        for (Entity e : tb) {
-                                            if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                                topK.offer(e);
-                                            }
-                                        }
-                                    }
-                                }
-                                topK.setUnorderedIndex(null);
-                            }
-                        }
-                    }
-                }
-            } else if (!requiredTags.isEmpty()) {
-                if (sIdx != null && lb.requiredTagBuckets != null) {
-                    ServerLevelEntityIndex.TagBucket bestTb = null;
-                    int bestSz = Integer.MAX_VALUE;
-                    boolean emptyTag = false;
-                    for (int ti = 0; ti < lb.requiredTagBuckets.length; ti++) {
-                        ServerLevelEntityIndex.TagBucket tb = lb.requiredTagBuckets[ti];
-                        if (tb == null || tb.isEmpty()) {
-                            emptyTag = true;
-                            break;
-                        }
-                        int tsz = tb.size();
-                        if (tsz < bestSz) {
-                            bestSz = tsz;
-                            bestTb = tb;
-                        }
-                    }
-                    if (emptyTag || bestTb == null) {
-                        handled = true;
-                    } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, bestSz,
-                            trackedCount, hasSpatial, sectionVolume, spanX, true, idx)
-                            && tryDriveTopKFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                            x, y, z, cs, sb, hoistedObjs, topK)) {
-                        handled = true;
-                    } else if (hasSpatial
-                            && shouldPreferSpatialOverBucket(bestSz, sectionVolume, spanX, true, trackedCount)
-                            && trySpatialTopK(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, topK)) {
-                        handled = true;
-                        spatialHandled = true;
-                    } else {
-                        handled = true;
-                        Entity[] arr = bestTb.rawEntitiesArray();
-                        int skipFlags = tagDriveSkipFlags(cs);
-                        topK.setUnorderedIndex(idx);
-                        if (arr != null && arr.length > 0) {
-                            if (canUseSimpleTagMaskLoop(cs, hoistedTm)) {
-                                collectTopKSimpleFromArray(arr, searchLevel, sIdx, x, y, z, cs, hoistedTm, skipFlags, topK);
-                            } else {
-                                collectTopKFromGeneralArray(arr, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, topK);
-                            }
-                        }
-                        topK.setUnorderedIndex(null);
-                    }
-                } else {
-                    Collection<Entity> rawBucket = idx.smallestTagBucket(requiredTags, false);
-                    if (rawBucket != null) {
-                        if (rawBucket.isEmpty()) {
-                            handled = true;
-                        } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, rawBucket.size(),
-                                trackedCount, hasSpatial, sectionVolume, spanX, true, idx)
-                                && tryDriveTopKFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                x, y, z, cs, sb, hoistedObjs, topK)) {
-                            handled = true;
-                        } else if (hasSpatial
-                                && shouldPreferSpatialOverBucket(rawBucket.size(), sectionVolume, spanX, true, trackedCount)
-                                && trySpatialTopK(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, topK)) {
-                            handled = true;
-                            spatialHandled = true;
-                        } else {
-                            handled = true;
-                            int skipFlags = tagDriveSkipFlags(cs);
-                            topK.setUnorderedIndex(idx);
-                            for (Entity e : rawBucket) {
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                    topK.offer(e);
-                                }
-                            }
-                            topK.setUnorderedIndex(null);
-                        }
-                    }
-                }
-            } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, Integer.MAX_VALUE,
-                    trackedCount, hasSpatial, sectionVolume, spanX, true, idx)
-                    && tryDriveTopKFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                    x, y, z, cs, sb, hoistedObjs, topK)) {
-                handled = true;
-            } else if (cs.excludedTypesArr.length > 0 || cs.excludedTypeTagsArr.length > 0) {
-                EntityIndexAccess.TypeBucket[] buckets = idx.rawTypeBuckets();
-                if (buckets != null) {
-                    int nonExcludedCount = 0;
-                    int nonExcludedTotal = 0;
-                    for (int i = 0; i < buckets.length; i++) {
-                        if (!cs.isTypeExcluded(buckets[i].type())) {
-                            int sz = buckets[i].entities().size();
-                            if (sz > 0) {
-                                nonExcludedTotal += sz;
-                                nonExcludedCount++;
-                            }
-                        }
-                    }
-                    if (nonExcludedTotal == 0) {
-                        handled = true;
-                    } else if (hasSpatial
-                            && shouldUseSpatialWithoutPositiveBucket(cs, sectionVolume, spanX, trackedCount)
-                            && shouldPreferSpatialOverBucket(nonExcludedTotal, sectionVolume, spanX, false, trackedCount)
-                            && trySpatialTopK(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, topK)) {
-                        handled = true;
-                        spatialHandled = true;
-                    } else {
-                        handled = true;
-                        topK.setUnorderedIndex(nonExcludedCount > 1 ? idx : null);
-                        for (int i = 0; i < buckets.length; i++) {
-                            if (cs.isTypeExcluded(buckets[i].type())) continue;
-                            for (Entity e : buckets[i].entities()) {
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                                    topK.offer(e);
-                                }
-                            }
-                        }
-                        topK.setUnorderedIndex(null);
-                    }
-                }
-            }
-        } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, Integer.MAX_VALUE,
-                trackedCount, hasSpatial, sectionVolume, spanX, true, null)
-                && tryDriveTopKFromHolderBucket(searchLevel, null, holderBucket, holderIsTeam,
-                x, y, z, cs, sb, hoistedObjs, topK)) {
-            handled = true;
-        }
-
-        if (!handled && hasSpatial && shouldUseSpatialWithoutPositiveBucket(cs, sectionVolume, spanX, trackedCount)) {
-            if (trySpatialTopK(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, topK)) {
-                handled = true;
-                spatialHandled = true;
-            }
-        }
-
-        if (!handled) {
-            topK.setUnorderedIndex(null);
-            for (Entity e : searchLevel.getAllEntities()) {
-                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                    topK.offer(e);
-                }
-            }
-        }
-
-        if (!spatialHandled && cs.canMatchDragonPart) {
-            collectTopKDragonParts(searchLevel, idx, x, y, z, cs, sb, hoistedObjs, topK);
-        }
-    }
-
-    private static long trackingOrderOrMax(EntityIndexAccess idx, Entity e) {
+    static long trackingOrderOrMax(EntityIndexAccess idx, Entity e) {
         long seq = idx.trackingOrder(e);
         return seq >= 0L ? seq : Long.MAX_VALUE;
     }
@@ -4288,7 +2207,7 @@ public final class SelectorRuntimeOps {
     }
 
     private static void recordUnorderedCollect(
-            LazyEntityList out,
+            SelectorCollectors.LazyEntityList out,
             int beforeSize,
             boolean multiLevel,
             EntityIndexAccess idx
@@ -4301,7 +2220,251 @@ public final class SelectorRuntimeOps {
         }
     }
 
-    private static void collectMatchingEntitiesInLevel(
+    private static Collection<? extends Entity> safeDragonParts(ServerLevel searchLevel) {
+        //? if >=1.21.2 {
+        try {
+            return searchLevel.dragonParts();
+        } catch (NullPointerException npe) {
+            if (searchLevel.getClass() != ServerLevel.class) return null;
+            throw npe;
+        }
+        //? } else {
+        //return null;
+        //? }
+    }
+
+    private static int scanDragonParts(
+            int mode,
+            ServerLevel searchLevel,
+            EntityIndexAccess idx,
+            double x, double y, double z,
+            CompiledSelector cs,
+            ServerScoreboard sb,
+            Objective[] hoistedObjs,
+            @Nullable SelectorCollectors.LazyEntityList out,
+            @Nullable SelectorCollectors.TopKCollector topK,
+            @Nullable SelectorCollectors.SingleEntityStream stream,
+            int cap
+    ) {
+        if (mode == MODE_COLLECT && out.size() >= cap) return 0;
+        if (mode == MODE_COUNT && cap <= 0) return 0;
+        if (mode == MODE_SINGLE && stream.done) return 0;
+        if (idx != null && idx.rawTypeBucket(EntityType.ENDER_DRAGON) == null) return 0;
+        if (mode == MODE_TOPK) topK.setUnorderedIndex(null);
+        int found = 0;
+        //? if >=1.21.2 {
+        Collection<? extends Entity> parts = safeDragonParts(searchLevel);
+        if (parts == null || parts.isEmpty()) return 0;
+        for (Entity part : parts) {
+            if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
+                if (mode == MODE_COLLECT) {
+                    out.add(part);
+                    if (out.size() >= cap) return 0;
+                } else if (mode == MODE_TOPK) {
+                    topK.offer(part);
+                } else if (mode == MODE_COUNT) {
+                    if (++found >= cap) return found;
+                } else if (stream.offer(part)) {
+                    return 0;
+                }
+            }
+        }
+        return found;
+        //? } else {
+        //if (idx != null) {
+        //    Collection<Entity> dragons = idx.rawTypeBucket(EntityType.ENDER_DRAGON);
+        //    if (dragons == null || dragons.isEmpty()) return 0;
+        //    for (Entity d : dragons) {
+        //        if (d instanceof EnderDragon ed) {
+        //            for (Entity part : ed.getSubEntities()) {
+        //                if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
+        //                    if (mode == MODE_COLLECT) {
+        //                        out.add(part);
+        //                        if (out.size() >= cap) return 0;
+        //                    } else if (mode == MODE_TOPK) {
+        //                        topK.offer(part);
+        //                    } else if (mode == MODE_COUNT) {
+        //                        if (++found >= cap) return found;
+        //                    } else if (stream.offer(part)) {
+        //                        return 0;
+        //                    }
+        //                }
+        //            }
+        //        }
+        //    }
+        //    return found;
+        //}
+        //List<? extends EnderDragon> dragons;
+        //try {
+        //    dragons = searchLevel.getDragons();
+        //} catch (NullPointerException npe) {
+        //    if (searchLevel.getClass() != ServerLevel.class) return 0;
+        //    throw npe;
+        //}
+        //for (int i = 0; i < dragons.size(); i++) {
+        //    for (Entity part : dragons.get(i).getSubEntities()) {
+        //        if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
+        //            if (mode == MODE_COLLECT) {
+        //                out.add(part);
+        //                if (out.size() >= cap) return 0;
+        //            } else if (mode == MODE_TOPK) {
+        //                topK.offer(part);
+        //            } else if (mode == MODE_COUNT) {
+        //                if (++found >= cap) return found;
+        //            } else if (stream.offer(part)) {
+        //                return 0;
+        //            }
+        //        }
+        //    }
+        //}
+        //return found;
+        //? }
+    }
+
+    private static int finishSingle(
+            @Nullable SelectorCollectors.SingleEntityStream sharedStream,
+            @Nullable Entity result
+    ) {
+        if (sharedStream == null) {
+            TL_SINGLE_OUT.get()[0] = result;
+        }
+        return 0;
+    }
+
+    private static int scanArrayIntoSink(
+            int mode,
+            Entity[] arr,
+            ServerLevel searchLevel,
+            @Nullable ServerLevelEntityIndex sIdx,
+            double ox, double oy, double oz,
+            CompiledSelector cs,
+            ServerScoreboard sb,
+            Objective[] hoistedObjs,
+            @Nullable CompiledSelector.TagMaskCache hoistedTm,
+            int skipFlags,
+            boolean allowSimple,
+            @Nullable SelectorCollectors.LazyEntityList out,
+            @Nullable SelectorCollectors.TopKCollector topK,
+            @Nullable SelectorCollectors.SingleEntityStream stream,
+            int cap,
+            int found
+    ) {
+        if (arr == null || arr.length == 0) return found;
+        boolean useSimple = allowSimple && sIdx != null && canUseSimpleTagMaskLoop(cs, hoistedTm);
+        switch (mode) {
+            case MODE_COLLECT -> {
+                if (useSimple) {
+                    collectSimpleFromArray(arr, searchLevel, sIdx, ox, oy, oz, cs, hoistedTm, skipFlags, out, cap);
+                } else {
+                    for (int i = 0, len = arr.length; i < len; i++) {
+                        Entity e = arr[i];
+                        if (e.isAlive() && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                            out.add(e);
+                            if (out.size() >= cap) return 0;
+                        }
+                    }
+                }
+                return 0;
+            }
+            case MODE_TOPK -> {
+                if (useSimple) {
+                    collectTopKSimpleFromArray(arr, searchLevel, sIdx, ox, oy, oz, cs, hoistedTm, skipFlags, topK);
+                } else {
+                    collectTopKFromGeneralArray(arr, searchLevel, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags, topK);
+                }
+                return 0;
+            }
+            case MODE_COUNT -> {
+                if (useSimple) {
+                    return found + countSimpleFromArray(arr, searchLevel, sIdx, ox, oy, oz, cs, hoistedTm, skipFlags, cap - found);
+                }
+                for (int i = 0, len = arr.length; i < len; i++) {
+                    Entity e = arr[i];
+                    if (e.isAlive() && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                        if (++found >= cap) return found;
+                    }
+                }
+                return found;
+            }
+            case MODE_SINGLE -> {
+                for (int i = 0, len = arr.length; i < len; i++) {
+                    Entity e = arr[i];
+                    if (e.isAlive() && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                        if (stream.offer(e)) return 0;
+                    }
+                }
+                return 0;
+            }
+            default -> {
+                return found;
+            }
+        }
+    }
+
+    private static int scanIterableIntoSink(
+            int mode,
+            Iterable<Entity> source,
+            ServerLevel searchLevel,
+            double ox, double oy, double oz,
+            CompiledSelector cs,
+            ServerScoreboard sb,
+            Objective[] hoistedObjs,
+            @Nullable CompiledSelector.TagMaskCache hoistedTm,
+            int skipFlags,
+            @Nullable SelectorCollectors.LazyEntityList out,
+            @Nullable SelectorCollectors.TopKCollector topK,
+            @Nullable SelectorCollectors.SingleEntityStream stream,
+            int cap,
+            int found
+    ) {
+        switch (mode) {
+            case MODE_COLLECT -> {
+                for (Entity e : source) {
+                    if (e.isAlive() && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                        out.add(e);
+                        if (out.size() >= cap) return 0;
+                    }
+                }
+                return 0;
+            }
+            case MODE_TOPK -> {
+                for (Entity e : source) {
+                    if (e.isAlive() && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                        topK.offer(e);
+                    }
+                }
+                return 0;
+            }
+            case MODE_COUNT -> {
+                for (Entity e : source) {
+                    if (e.isAlive() && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                        if (++found >= cap) return found;
+                    }
+                }
+                return found;
+            }
+            case MODE_SINGLE -> {
+                for (Entity e : source) {
+                    if (e.isAlive() && matchesFast(searchLevel, e, ox, oy, oz, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
+                        if (stream.offer(e)) return 0;
+                    }
+                }
+                return 0;
+            }
+            default -> {
+                return found;
+            }
+        }
+    }
+
+    /**
+     * Unified per-level query planner and executor for Collect / TopK / Count / Single:
+     * coordinates spatial bounds, {@link EntityIndexRegistry} lookup, {@link HolderBucketIndex}
+     * reverse-index probing, positive type / type-tag / entity-tag / excluded-type bucket selection,
+     * spatial AABB pruning, full-world fallback, and dragon-part scanning in one cohesive pipeline.
+     */
+    private static int executeLevelQuery(
+            int mode,
             ServerLevel searchLevel,
             EntityType<?> positiveType,
             Set<String> requiredTags,
@@ -4309,12 +2472,18 @@ public final class SelectorRuntimeOps {
             CompiledSelector cs,
             ServerScoreboard sb,
             Objective[] hoistedObjs,
-            LazyEntityList out,
-            int collectCap,
+            @Nullable SelectorCollectors.LazyEntityList out,
+            @Nullable SelectorCollectors.TopKCollector topK,
+            @Nullable SelectorCollectors.SingleEntityStream sharedStream,
+            int cap,
             boolean multiLevel
     ) {
-        if (out.size() >= collectCap) return;
-        int beforeSize = out.size();
+        if (mode == MODE_COLLECT && out.size() >= cap) return 0;
+        if (mode == MODE_COUNT && cap <= 0) return 0;
+        if (mode == MODE_SINGLE && sharedStream != null && sharedStream.done) {
+            return finishSingle(sharedStream, sharedStream.best);
+        }
+        final int beforeSize = (mode == MODE_COLLECT) ? out.size() : 0;
 
         boolean hasSpatial = cs.hasSpatialBounds;
         long sectionVolume = Long.MAX_VALUE;
@@ -4341,19 +2510,22 @@ public final class SelectorRuntimeOps {
             }
         }
         int trackedCount = idx != null ? idx.trackedCount() : -1;
-        boolean isArbitrary = cs.plan.sort() == SelectorPlan.SelectorSort.ARBITRARY;
-        boolean needTrackingOrder = cs.plan.sort() != SelectorPlan.SelectorSort.RANDOM;
+        SelectorPlan.SelectorSort sort = cs.plan.sort();
+        boolean isArbitrary = (mode == MODE_COLLECT || mode == MODE_SINGLE)
+                && sort == SelectorPlan.SelectorSort.ARBITRARY;
+        boolean needTrackingOrder = mode != MODE_COUNT && sort != SelectorPlan.SelectorSort.RANDOM;
+        boolean needsDragonParts = cs.canMatchDragonPart
+                && (idx == null || idx.rawTypeBucket(EntityType.ENDER_DRAGON) != null);
+        boolean canUseZeroAllocSingle = (mode == MODE_SINGLE && sharedStream == null && !needsDragonParts);
 
-        // P2-1: Probe [scores] & [team=X] reverse indexes ONLY when the selector has a holder reverse filter
         HolderBucketIndex holderBucket = null;
         int holderEst = Integer.MAX_VALUE;
         boolean holderIsTeam = false;
         if (cs.hasHolderReverseFilter) {
             int[] holderEstAndKind = new int[2];
-            holderBucket = probeHolderReverseIndex(
-                    searchLevel, idx, cs, sb, hoistedObjs, holderEstAndKind);
+            holderBucket = probeHolderReverseIndex(searchLevel, idx, cs, sb, hoistedObjs, holderEstAndKind);
             if (holderBucket == HolderBucketIndex.EMPTY) {
-                return;
+                return mode == MODE_SINGLE ? finishSingle(sharedStream, null) : 0;
             }
             if (holderBucket != null) {
                 holderEst = holderEstAndKind[0];
@@ -4361,6 +2533,8 @@ public final class SelectorRuntimeOps {
             }
         }
 
+        SelectorCollectors.SingleEntityStream stream = sharedStream;
+        int found = 0;
         boolean handled = false;
         boolean spatialHandled = false;
         boolean unorderedSource = false;
@@ -4397,49 +2571,75 @@ public final class SelectorRuntimeOps {
                         }
                         if (emptyTag) {
                             handled = true;
-                        } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, bestSz,
-                                trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)
-                                && tryDriveCollectFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                x, y, z, cs, sb, hoistedObjs, out, collectCap)) {
-                            handled = true;
-                            unorderedSource = !isArbitrary && needTrackingOrder;
-                        } else if (hasSpatial
-                                && shouldPreferSpatialOverBucket(bestSz, sectionVolume, spanX, reqTbs != null, trackedCount)
-                                && trySpatialCollect(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, out, collectCap)) {
-                            handled = true;
-                            spatialHandled = true;
                         } else {
-                            handled = true;
-                            Entity[] arr;
-                            int skipFlags;
-                            if (bestTagBucket != null) {
-                                arr = isArbitrary ? bestTagBucket.orderedEntitiesArray(sIdx) : bestTagBucket.rawEntitiesArray();
-                                skipFlags = tagDriveSkipFlags(cs);
-                                if (!isArbitrary && needTrackingOrder) {
-                                    unorderedSource = true;
+                            if (shouldDriveFromHolderBucket(holderBucket, holderEst, bestSz,
+                                    trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)) {
+                                if (mode == MODE_SINGLE) {
+                                    if (stream == null) stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                    if (!isArbitrary && needTrackingOrder) stream.setUnorderedIndex(idx);
                                 }
-                            } else {
-                                arr = te.array();
-                                skipFlags = SKIP_POSITIVE_TYPE;
+                                int hr = tryDriveFromHolderBucket(mode, searchLevel, idx, holderBucket, holderIsTeam,
+                                        x, y, z, cs, sb, hoistedObjs, out, topK, stream, cap);
+                                if (mode == MODE_SINGLE) stream.setUnorderedIndex(null);
+                                if (hr >= 0) {
+                                    handled = true;
+                                    if (mode == MODE_COUNT) {
+                                        found = hr;
+                                        if (found >= cap) return found;
+                                    } else if (mode == MODE_COLLECT) {
+                                        unorderedSource = !isArbitrary && needTrackingOrder;
+                                    } else if (mode == MODE_SINGLE && stream.done) {
+                                        return finishSingle(sharedStream, stream.best);
+                                    }
+                                }
                             }
-                            if (arr != null && arr.length > 0) {
-                                if (canUseSimpleTagMaskLoop(cs, hoistedTm)) {
-                                    collectSimpleFromArray(arr, searchLevel, sIdx, x, y, z, cs, hoistedTm, skipFlags, out, collectCap);
-                                    if (out.size() >= collectCap) {
-                                        if (unorderedSource) recordUnorderedCollect(out, beforeSize, multiLevel, idx);
-                                        return;
-                                    }
+                            if (!handled && hasSpatial
+                                    && shouldPreferSpatialOverBucket(bestSz, sectionVolume, spanX, reqTbs != null, trackedCount)) {
+                                if (mode == MODE_SINGLE && stream == null) {
+                                    stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                }
+                                int sp = trySpatialQuery(mode, searchLevel, sectionVolume, x, y, z, cs, sb,
+                                        hoistedObjs, hoistedTm, idx, out, topK, stream, cap);
+                                if (sp >= 0) {
+                                    handled = true;
+                                    spatialHandled = true;
+                                    if (mode == MODE_COUNT) return sp;
+                                }
+                            }
+                            if (!handled) {
+                                handled = true;
+                                Entity[] arr;
+                                int skipFlags;
+                                EntityIndexAccess tieIdx = null;
+                                if (bestTagBucket != null) {
+                                    arr = isArbitrary ? bestTagBucket.orderedEntitiesArray(sIdx) : bestTagBucket.rawEntitiesArray();
+                                    skipFlags = tagDriveSkipFlags(cs);
+                                    if (!isArbitrary && needTrackingOrder) tieIdx = idx;
                                 } else {
-                                    for (int i = 0; i < arr.length; i++) {
-                                        Entity e = arr[i];
-                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                            out.add(e);
-                                            if (out.size() >= collectCap) {
-                                                if (unorderedSource) recordUnorderedCollect(out, beforeSize, multiLevel, idx);
-                                                return;
-                                            }
-                                        }
+                                    arr = te.array();
+                                    skipFlags = SKIP_POSITIVE_TYPE;
+                                }
+                                if (arr != null && arr.length > 0) {
+                                    if (canUseZeroAllocSingle && stream == null) {
+                                        Entity res = canUseSimpleTagMaskLoop(cs, hoistedTm)
+                                                ? streamSingleSimpleFromArray(arr, searchLevel, sIdx, x, y, z, cs, hoistedTm, skipFlags, tieIdx)
+                                                : streamSingleFromArray(arr, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, tieIdx);
+                                        return finishSingle(null, res);
                                     }
+                                    if (mode == MODE_COLLECT && tieIdx != null) unorderedSource = true;
+                                    if (mode == MODE_TOPK) topK.setUnorderedIndex(tieIdx);
+                                    if (mode == MODE_SINGLE) {
+                                        if (stream == null) stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                        if (tieIdx != null) stream.setUnorderedIndex(tieIdx);
+                                    }
+                                    found = scanArrayIntoSink(mode, arr, searchLevel, sIdx, x, y, z, cs, sb,
+                                            hoistedObjs, hoistedTm, skipFlags, true, out, topK, stream, cap, found);
+                                    if (mode == MODE_TOPK) topK.setUnorderedIndex(null);
+                                    if (mode == MODE_SINGLE) {
+                                        if (tieIdx != null) stream.setUnorderedIndex(null);
+                                        if (stream.done) return finishSingle(sharedStream, stream.best);
+                                    }
+                                    if (mode == MODE_COUNT && found >= cap) return found;
                                 }
                             }
                         }
@@ -4450,34 +2650,66 @@ public final class SelectorRuntimeOps {
                     if (rawBucket != null) {
                         if (rawBucket.isEmpty()) {
                             handled = true;
-                        } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, rawBucket.size(),
-                                trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)
-                                && tryDriveCollectFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                x, y, z, cs, sb, hoistedObjs, out, collectCap)) {
-                            handled = true;
-                            unorderedSource = !isArbitrary && needTrackingOrder;
-                        } else if (hasSpatial
-                                && shouldPreferSpatialOverBucket(rawBucket.size(), sectionVolume, spanX, !requiredTags.isEmpty(), trackedCount)
-                                && trySpatialCollect(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, out, collectCap)) {
-                            handled = true;
-                            spatialHandled = true;
                         } else {
-                            handled = true;
-                            Collection<Entity> bucket = (isArbitrary && !directOrdered && !requiredTags.isEmpty())
-                                    ? idx.smallestCandidateBucket(positiveType, requiredTags, true)
-                                    : rawBucket;
-                            if (bucket == null) bucket = rawBucket;
-                            if (!isArbitrary && needTrackingOrder && !requiredTags.isEmpty()) {
-                                unorderedSource = true;
-                            }
-                            for (Entity e : bucket) {
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, SKIP_NONE)) {
-                                    out.add(e);
-                                    if (out.size() >= collectCap) {
-                                        if (unorderedSource) recordUnorderedCollect(out, beforeSize, multiLevel, idx);
-                                        return;
+                            if (shouldDriveFromHolderBucket(holderBucket, holderEst, rawBucket.size(),
+                                    trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)) {
+                                if (mode == MODE_SINGLE) {
+                                    if (stream == null) stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                    if (!isArbitrary && needTrackingOrder) stream.setUnorderedIndex(idx);
+                                }
+                                int hr = tryDriveFromHolderBucket(mode, searchLevel, idx, holderBucket, holderIsTeam,
+                                        x, y, z, cs, sb, hoistedObjs, out, topK, stream, cap);
+                                if (mode == MODE_SINGLE) stream.setUnorderedIndex(null);
+                                if (hr >= 0) {
+                                    handled = true;
+                                    if (mode == MODE_COUNT) {
+                                        found = hr;
+                                        if (found >= cap) return found;
+                                    } else if (mode == MODE_COLLECT) {
+                                        unorderedSource = !isArbitrary && needTrackingOrder;
+                                    } else if (mode == MODE_SINGLE && stream.done) {
+                                        return finishSingle(sharedStream, stream.best);
                                     }
                                 }
+                            }
+                            if (!handled && hasSpatial
+                                    && shouldPreferSpatialOverBucket(rawBucket.size(), sectionVolume, spanX, !requiredTags.isEmpty(), trackedCount)) {
+                                if (mode == MODE_SINGLE && stream == null) {
+                                    stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                }
+                                int sp = trySpatialQuery(mode, searchLevel, sectionVolume, x, y, z, cs, sb,
+                                        hoistedObjs, hoistedTm, idx, out, topK, stream, cap);
+                                if (sp >= 0) {
+                                    handled = true;
+                                    spatialHandled = true;
+                                    if (mode == MODE_COUNT) return sp;
+                                }
+                            }
+                            if (!handled) {
+                                handled = true;
+                                Collection<Entity> bucket = (isArbitrary && !directOrdered && !requiredTags.isEmpty())
+                                        ? idx.smallestCandidateBucket(positiveType, requiredTags, true)
+                                        : rawBucket;
+                                if (bucket == null) bucket = rawBucket;
+                                EntityIndexAccess tieIdx = (!isArbitrary && needTrackingOrder && !requiredTags.isEmpty()) ? idx : null;
+                                if (canUseZeroAllocSingle && stream == null) {
+                                    return finishSingle(null, streamSingleFromIterable(
+                                            bucket, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, SKIP_NONE, tieIdx));
+                                }
+                                if (mode == MODE_COLLECT && tieIdx != null) unorderedSource = true;
+                                if (mode == MODE_TOPK) topK.setUnorderedIndex(tieIdx);
+                                if (mode == MODE_SINGLE) {
+                                    if (stream == null) stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                    if (tieIdx != null) stream.setUnorderedIndex(tieIdx);
+                                }
+                                found = scanIterableIntoSink(mode, bucket, searchLevel, x, y, z, cs, sb,
+                                        hoistedObjs, hoistedTm, SKIP_NONE, out, topK, stream, cap, found);
+                                if (mode == MODE_TOPK) topK.setUnorderedIndex(null);
+                                if (mode == MODE_SINGLE) {
+                                    if (tieIdx != null) stream.setUnorderedIndex(null);
+                                    if (stream.done) return finishSingle(sharedStream, stream.best);
+                                }
+                                if (mode == MODE_COUNT && found >= cap) return found;
                             }
                         }
                     }
@@ -4497,113 +2729,188 @@ public final class SelectorRuntimeOps {
                         boolean useTagBucket = tagSz <= typeGroupTotal;
                         int effectiveSize = useTagBucket ? tagSz : typeGroupTotal;
                         if (shouldDriveFromHolderBucket(holderBucket, holderEst, effectiveSize,
-                                trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)
-                                && tryDriveCollectFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                x, y, z, cs, sb, hoistedObjs, out, collectCap)) {
-                            handled = true;
-                            unorderedSource = !isArbitrary && needTrackingOrder;
-                        } else if (hasSpatial
-                                && shouldPreferSpatialOverBucket(effectiveSize, sectionVolume, spanX, useTagBucket, trackedCount)
-                                && trySpatialCollect(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, out, collectCap)) {
-                            handled = true;
-                            spatialHandled = true;
-                        } else {
+                                trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)) {
+                            if (mode == MODE_SINGLE) {
+                                if (stream == null) stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                if (!isArbitrary && needTrackingOrder) stream.setUnorderedIndex(idx);
+                            }
+                            int hr = tryDriveFromHolderBucket(mode, searchLevel, idx, holderBucket, holderIsTeam,
+                                    x, y, z, cs, sb, hoistedObjs, out, topK, stream, cap);
+                            if (mode == MODE_SINGLE) stream.setUnorderedIndex(null);
+                            if (hr >= 0) {
+                                handled = true;
+                                if (mode == MODE_COUNT) {
+                                    found = hr;
+                                    if (found >= cap) return found;
+                                } else if (mode == MODE_COLLECT) {
+                                    unorderedSource = !isArbitrary && needTrackingOrder;
+                                } else if (mode == MODE_SINGLE && stream.done) {
+                                    return finishSingle(sharedStream, stream.best);
+                                }
+                            }
+                        }
+                        if (!handled && hasSpatial
+                                && shouldPreferSpatialOverBucket(effectiveSize, sectionVolume, spanX, useTagBucket, trackedCount)) {
+                            if (mode == MODE_SINGLE && stream == null) {
+                                stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                            }
+                            int sp = trySpatialQuery(mode, searchLevel, sectionVolume, x, y, z, cs, sb,
+                                    hoistedObjs, hoistedTm, idx, out, topK, stream, cap);
+                            if (sp >= 0) {
+                                handled = true;
+                                spatialHandled = true;
+                                if (mode == MODE_COUNT) return sp;
+                            }
+                        }
+                        if (!handled) {
                             handled = true;
                             if (useTagBucket) {
                                 int skipFlags = tagDriveSkipFlags(cs);
-                                if (!isArbitrary && needTrackingOrder) {
-                                    unorderedSource = true;
-                                }
+                                EntityIndexAccess tieIdx = (!isArbitrary && needTrackingOrder) ? idx : null;
+                                if (mode == MODE_COLLECT && tieIdx != null) unorderedSource = true;
                                 if (rawTagArr != null) {
                                     Entity[] arr = isArbitrary ? idx.smallestTagBucketArray(requiredTags, true) : rawTagArr;
                                     if (arr == null) arr = rawTagArr;
-                                    for (int i = 0; i < arr.length; i++) {
-                                        Entity e = arr[i];
-                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                            out.add(e);
-                                            if (out.size() >= collectCap) return;
-                                        }
+                                    if (canUseZeroAllocSingle && stream == null) {
+                                        return finishSingle(null, streamSingleFromArray(
+                                                arr, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, tieIdx));
                                     }
+                                    if (mode == MODE_TOPK) topK.setUnorderedIndex(tieIdx);
+                                    if (mode == MODE_SINGLE) {
+                                        if (stream == null) stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                        if (tieIdx != null) stream.setUnorderedIndex(tieIdx);
+                                    }
+                                    found = scanArrayIntoSink(mode, arr, searchLevel, sIdx, x, y, z, cs, sb,
+                                            hoistedObjs, hoistedTm, skipFlags, false, out, topK, stream, cap, found);
                                 } else {
-                                    Collection<Entity> tagBucket = isArbitrary
-                                            ? idx.smallestTagBucket(requiredTags, true)
-                                            : rawTagBucket;
+                                    Collection<Entity> tagBucket = isArbitrary ? idx.smallestTagBucket(requiredTags, true) : rawTagBucket;
                                     if (tagBucket == null) tagBucket = rawTagBucket;
-                                    for (Entity e : tagBucket) {
-                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                            out.add(e);
-                                            if (out.size() >= collectCap) return;
-                                        }
+                                    if (canUseZeroAllocSingle && stream == null) {
+                                        return finishSingle(null, streamSingleFromIterable(
+                                                tagBucket, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, tieIdx));
                                     }
+                                    if (mode == MODE_TOPK) topK.setUnorderedIndex(tieIdx);
+                                    if (mode == MODE_SINGLE) {
+                                        if (stream == null) stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                        if (tieIdx != null) stream.setUnorderedIndex(tieIdx);
+                                    }
+                                    found = scanIterableIntoSink(mode, tagBucket, searchLevel, x, y, z, cs, sb,
+                                            hoistedObjs, hoistedTm, skipFlags, out, topK, stream, cap, found);
                                 }
+                                if (mode == MODE_TOPK) topK.setUnorderedIndex(null);
+                                if (mode == MODE_SINGLE) {
+                                    if (tieIdx != null) stream.setUnorderedIndex(null);
+                                    if (stream.done) return finishSingle(sharedStream, stream.best);
+                                }
+                                if (mode == MODE_COUNT && found >= cap) return found;
                             } else {
                                 int skipFlags = cs.positiveTypeTagsArr.length == 1 ? SKIP_POSITIVE_TYPE_TAGS : SKIP_NONE;
-                                ArrayList<Collection<Entity>> nonEmpty = null;
+                                int nonEmptyCount = 0;
                                 Collection<Entity> firstBucket = null;
                                 EntityType<?> firstMember = null;
+                                ArrayList<Collection<Entity>> nonEmptyList = null;
+                                boolean buildList = (mode == MODE_COLLECT && isArbitrary);
                                 for (int i = 0; i < members.length; i++) {
                                     Collection<Entity> tb = idx.rawTypeBucket(members[i]);
                                     if (tb == null || tb.isEmpty()) continue;
-                                    if (firstBucket == null) {
+                                    if (++nonEmptyCount == 1) {
                                         firstBucket = tb;
                                         firstMember = members[i];
-                                    } else {
-                                        if (nonEmpty == null) {
-                                            nonEmpty = new ArrayList<>(members.length);
-                                            nonEmpty.add(firstBucket);
+                                    } else if (buildList) {
+                                        if (nonEmptyList == null) {
+                                            nonEmptyList = new ArrayList<>(members.length);
+                                            nonEmptyList.add(firstBucket);
                                         }
-                                        nonEmpty.add(tb);
+                                        nonEmptyList.add(tb);
                                     }
                                 }
-                                if (nonEmpty == null) {
-                                    if (firstBucket != null) {
-                                        if (sIdx != null) {
-                                            Entity[] arr = sIdx.rawTypeBucketArray(firstMember);
-                                            if (arr != null) {
-                                                for (int i = 0; i < arr.length; i++) {
-                                                    Entity e = arr[i];
-                                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                                        out.add(e);
-                                                        if (out.size() >= collectCap) return;
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            for (Entity e : firstBucket) {
-                                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                                    out.add(e);
-                                                    if (out.size() >= collectCap) return;
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else if (isArbitrary) {
-                                    mergeCollectTypeBucketsInOrder(
-                                            searchLevel, idx, nonEmpty, x, y, z, cs, sb, hoistedObjs, out, collectCap);
-                                } else {
-                                    unorderedSource = needTrackingOrder;
+                                if (nonEmptyCount == 1 && firstBucket != null) {
                                     if (sIdx != null) {
-                                        for (int i = 0; i < members.length; i++) {
-                                            Entity[] arr = sIdx.rawTypeBucketArray(members[i]);
-                                            if (arr == null || arr.length == 0) continue;
-                                            for (int j = 0; j < arr.length; j++) {
-                                                Entity e = arr[j];
-                                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                                    out.add(e);
-                                                    if (out.size() >= collectCap) break;
-                                                }
+                                        Entity[] arr = sIdx.rawTypeBucketArray(firstMember);
+                                        if (arr != null && arr.length > 0) {
+                                            if (canUseZeroAllocSingle && stream == null) {
+                                                return finishSingle(null, streamSingleFromArray(
+                                                        arr, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, null));
                                             }
-                                            if (out.size() >= collectCap) break;
+                                            if (mode == MODE_TOPK) topK.setUnorderedIndex(null);
+                                            if (mode == MODE_SINGLE && stream == null) {
+                                                stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                            }
+                                            found = scanArrayIntoSink(mode, arr, searchLevel, sIdx, x, y, z, cs, sb,
+                                                    hoistedObjs, hoistedTm, skipFlags, false, out, topK, stream, cap, found);
+                                            if (mode == MODE_SINGLE && stream.done) return finishSingle(sharedStream, stream.best);
+                                            if (mode == MODE_COUNT && found >= cap) return found;
                                         }
                                     } else {
-                                        for (int i = 0, n = nonEmpty.size(); i < n; i++) {
-                                            for (Entity e : nonEmpty.get(i)) {
+                                        if (canUseZeroAllocSingle && stream == null) {
+                                            return finishSingle(null, streamSingleFromIterable(
+                                                    firstBucket, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, null));
+                                        }
+                                        if (mode == MODE_TOPK) topK.setUnorderedIndex(null);
+                                        if (mode == MODE_SINGLE && stream == null) {
+                                            stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                        }
+                                        found = scanIterableIntoSink(mode, firstBucket, searchLevel, x, y, z, cs, sb,
+                                                hoistedObjs, hoistedTm, skipFlags, out, topK, stream, cap, found);
+                                        if (mode == MODE_SINGLE && stream.done) return finishSingle(sharedStream, stream.best);
+                                        if (mode == MODE_COUNT && found >= cap) return found;
+                                    }
+                                } else if (nonEmptyCount > 1) {
+                                    if (mode == MODE_COLLECT && isArbitrary) {
+                                        mergeCollectTypeBucketsInOrder(
+                                                searchLevel, idx, nonEmptyList, x, y, z, cs, sb, hoistedObjs, out, cap);
+                                    } else if (mode == MODE_SINGLE && isArbitrary) {
+                                        Entity best = null;
+                                        long bestSeq = Long.MAX_VALUE;
+                                        for (int i = 0; i < members.length; i++) {
+                                            Collection<Entity> tb = idx.rawTypeBucket(members[i]);
+                                            if (tb == null || tb.isEmpty()) continue;
+                                            for (Entity e : tb) {
+                                                long seq = trackingOrderOrMax(idx, e);
+                                                if (best != null && seq >= bestSeq) break;
                                                 if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                                    out.add(e);
-                                                    if (out.size() >= collectCap) break;
+                                                    if (best == null || seq < bestSeq) {
+                                                        best = e;
+                                                        bestSeq = seq;
+                                                    }
+                                                    break;
                                                 }
                                             }
-                                            if (out.size() >= collectCap) break;
+                                        }
+                                        if (best != null) {
+                                            if (canUseZeroAllocSingle && stream == null) {
+                                                return finishSingle(null, best);
+                                            }
+                                            if (stream == null) stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                            if (stream.offer(best)) return finishSingle(sharedStream, stream.best);
+                                        }
+                                    } else {
+                                        if (mode == MODE_COLLECT) unorderedSource = needTrackingOrder;
+                                        if (mode == MODE_TOPK) topK.setUnorderedIndex(idx);
+                                        if (mode == MODE_SINGLE) {
+                                            if (stream == null) stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                            if (needTrackingOrder) stream.setUnorderedIndex(idx);
+                                        }
+                                        for (int i = 0; i < members.length; i++) {
+                                            if (sIdx != null) {
+                                                Entity[] arr = sIdx.rawTypeBucketArray(members[i]);
+                                                if (arr == null || arr.length == 0) continue;
+                                                found = scanArrayIntoSink(mode, arr, searchLevel, sIdx, x, y, z, cs, sb,
+                                                        hoistedObjs, hoistedTm, skipFlags, false, out, topK, stream, cap, found);
+                                            } else {
+                                                Collection<Entity> tb = idx.rawTypeBucket(members[i]);
+                                                if (tb == null || tb.isEmpty()) continue;
+                                                found = scanIterableIntoSink(mode, tb, searchLevel, x, y, z, cs, sb,
+                                                        hoistedObjs, hoistedTm, skipFlags, out, topK, stream, cap, found);
+                                            }
+                                            if (mode == MODE_COLLECT && out.size() >= cap) break;
+                                            if (mode == MODE_COUNT && found >= cap) return found;
+                                            if (mode == MODE_SINGLE && stream.done) break;
+                                        }
+                                        if (mode == MODE_TOPK) topK.setUnorderedIndex(null);
+                                        if (mode == MODE_SINGLE) {
+                                            stream.setUnorderedIndex(null);
+                                            if (stream.done) return finishSingle(sharedStream, stream.best);
                                         }
                                     }
                                 }
@@ -4630,42 +2937,67 @@ public final class SelectorRuntimeOps {
                     }
                     if (emptyTag || bestTb == null) {
                         handled = true;
-                    } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, bestSz,
-                            trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)
-                            && tryDriveCollectFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                            x, y, z, cs, sb, hoistedObjs, out, collectCap)) {
-                        handled = true;
-                        unorderedSource = !isArbitrary && needTrackingOrder;
-                    } else if (hasSpatial
-                            && shouldPreferSpatialOverBucket(bestSz, sectionVolume, spanX, true, trackedCount)
-                            && trySpatialCollect(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, out, collectCap)) {
-                        handled = true;
-                        spatialHandled = true;
                     } else {
-                        handled = true;
-                        Entity[] arr = isArbitrary ? bestTb.orderedEntitiesArray(sIdx) : bestTb.rawEntitiesArray();
-                        if (!isArbitrary && needTrackingOrder) {
-                            unorderedSource = true;
+                        if (shouldDriveFromHolderBucket(holderBucket, holderEst, bestSz,
+                                trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)) {
+                            if (mode == MODE_SINGLE) {
+                                if (stream == null) stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                if (!isArbitrary && needTrackingOrder) stream.setUnorderedIndex(idx);
+                            }
+                            int hr = tryDriveFromHolderBucket(mode, searchLevel, idx, holderBucket, holderIsTeam,
+                                    x, y, z, cs, sb, hoistedObjs, out, topK, stream, cap);
+                            if (mode == MODE_SINGLE) stream.setUnorderedIndex(null);
+                            if (hr >= 0) {
+                                handled = true;
+                                if (mode == MODE_COUNT) {
+                                    found = hr;
+                                    if (found >= cap) return found;
+                                } else if (mode == MODE_COLLECT) {
+                                    unorderedSource = !isArbitrary && needTrackingOrder;
+                                } else if (mode == MODE_SINGLE && stream.done) {
+                                    return finishSingle(sharedStream, stream.best);
+                                }
+                            }
                         }
-                        int skipFlags = tagDriveSkipFlags(cs);
-                        if (arr != null && arr.length > 0) {
-                            if (canUseSimpleTagMaskLoop(cs, hoistedTm)) {
-                                collectSimpleFromArray(arr, searchLevel, sIdx, x, y, z, cs, hoistedTm, skipFlags, out, collectCap);
-                                if (out.size() >= collectCap) {
-                                    if (unorderedSource) recordUnorderedCollect(out, beforeSize, multiLevel, idx);
-                                    return;
+                        if (!handled && hasSpatial
+                                && shouldPreferSpatialOverBucket(bestSz, sectionVolume, spanX, true, trackedCount)) {
+                            if (mode == MODE_SINGLE && stream == null) {
+                                stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                            }
+                            int sp = trySpatialQuery(mode, searchLevel, sectionVolume, x, y, z, cs, sb,
+                                    hoistedObjs, hoistedTm, idx, out, topK, stream, cap);
+                            if (sp >= 0) {
+                                handled = true;
+                                spatialHandled = true;
+                                if (mode == MODE_COUNT) return sp;
+                            }
+                        }
+                        if (!handled) {
+                            handled = true;
+                            Entity[] arr = isArbitrary ? bestTb.orderedEntitiesArray(sIdx) : bestTb.rawEntitiesArray();
+                            int skipFlags = tagDriveSkipFlags(cs);
+                            EntityIndexAccess tieIdx = (!isArbitrary && needTrackingOrder) ? idx : null;
+                            if (arr != null && arr.length > 0) {
+                                if (canUseZeroAllocSingle && stream == null) {
+                                    Entity res = canUseSimpleTagMaskLoop(cs, hoistedTm)
+                                            ? streamSingleSimpleFromArray(arr, searchLevel, sIdx, x, y, z, cs, hoistedTm, skipFlags, tieIdx)
+                                            : streamSingleFromArray(arr, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, tieIdx);
+                                    return finishSingle(null, res);
                                 }
-                            } else {
-                                for (int i = 0; i < arr.length; i++) {
-                                    Entity e = arr[i];
-                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                        out.add(e);
-                                        if (out.size() >= collectCap) {
-                                            if (unorderedSource) recordUnorderedCollect(out, beforeSize, multiLevel, idx);
-                                            return;
-                                        }
-                                    }
+                                if (mode == MODE_COLLECT && tieIdx != null) unorderedSource = true;
+                                if (mode == MODE_TOPK) topK.setUnorderedIndex(tieIdx);
+                                if (mode == MODE_SINGLE) {
+                                    if (stream == null) stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                    if (tieIdx != null) stream.setUnorderedIndex(tieIdx);
                                 }
+                                found = scanArrayIntoSink(mode, arr, searchLevel, sIdx, x, y, z, cs, sb,
+                                        hoistedObjs, hoistedTm, skipFlags, true, out, topK, stream, cap, found);
+                                if (mode == MODE_TOPK) topK.setUnorderedIndex(null);
+                                if (mode == MODE_SINGLE) {
+                                    if (tieIdx != null) stream.setUnorderedIndex(null);
+                                    if (stream.done) return finishSingle(sharedStream, stream.best);
+                                }
+                                if (mode == MODE_COUNT && found >= cap) return found;
                             }
                         }
                     }
@@ -4675,309 +3007,314 @@ public final class SelectorRuntimeOps {
                     if (rawBucket != null) {
                         if (rawBucket.isEmpty()) {
                             handled = true;
-                        } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, rawBucket.size(),
-                                trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)
-                                && tryDriveCollectFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                x, y, z, cs, sb, hoistedObjs, out, collectCap)) {
-                            handled = true;
-                            unorderedSource = !isArbitrary && needTrackingOrder;
-                        } else if (hasSpatial
-                                && shouldPreferSpatialOverBucket(rawBucket.size(), sectionVolume, spanX, true, trackedCount)
-                                && trySpatialCollect(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, out, collectCap)) {
-                            handled = true;
-                            spatialHandled = true;
                         } else {
-                            handled = true;
-                            Collection<Entity> bucket = (isArbitrary && !directOrdered)
-                                    ? idx.smallestTagBucket(requiredTags, true)
-                                    : rawBucket;
-                            if (bucket == null) bucket = rawBucket;
-                            if (!isArbitrary && needTrackingOrder) {
-                                unorderedSource = true;
-                            }
-                            int skipFlags = tagDriveSkipFlags(cs);
-                            for (Entity e : bucket) {
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                    out.add(e);
-                                    if (out.size() >= collectCap) return;
+                            if (shouldDriveFromHolderBucket(holderBucket, holderEst, rawBucket.size(),
+                                    trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)) {
+                                if (mode == MODE_SINGLE) {
+                                    if (stream == null) stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                    if (!isArbitrary && needTrackingOrder) stream.setUnorderedIndex(idx);
                                 }
+                                int hr = tryDriveFromHolderBucket(mode, searchLevel, idx, holderBucket, holderIsTeam,
+                                        x, y, z, cs, sb, hoistedObjs, out, topK, stream, cap);
+                                if (mode == MODE_SINGLE) stream.setUnorderedIndex(null);
+                                if (hr >= 0) {
+                                    handled = true;
+                                    if (mode == MODE_COUNT) {
+                                        found = hr;
+                                        if (found >= cap) return found;
+                                    } else if (mode == MODE_COLLECT) {
+                                        unorderedSource = !isArbitrary && needTrackingOrder;
+                                    } else if (mode == MODE_SINGLE && stream.done) {
+                                        return finishSingle(sharedStream, stream.best);
+                                    }
+                                }
+                            }
+                            if (!handled && hasSpatial
+                                    && shouldPreferSpatialOverBucket(rawBucket.size(), sectionVolume, spanX, true, trackedCount)) {
+                                if (mode == MODE_SINGLE && stream == null) {
+                                    stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                }
+                                int sp = trySpatialQuery(mode, searchLevel, sectionVolume, x, y, z, cs, sb,
+                                        hoistedObjs, hoistedTm, idx, out, topK, stream, cap);
+                                if (sp >= 0) {
+                                    handled = true;
+                                    spatialHandled = true;
+                                    if (mode == MODE_COUNT) return sp;
+                                }
+                            }
+                            if (!handled) {
+                                handled = true;
+                                Collection<Entity> bucket = (isArbitrary && !directOrdered)
+                                        ? idx.smallestTagBucket(requiredTags, true)
+                                        : rawBucket;
+                                if (bucket == null) bucket = rawBucket;
+                                int skipFlags = tagDriveSkipFlags(cs);
+                                EntityIndexAccess tieIdx = (!isArbitrary && needTrackingOrder) ? idx : null;
+                                if (canUseZeroAllocSingle && stream == null) {
+                                    return finishSingle(null, streamSingleFromIterable(
+                                            bucket, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, tieIdx));
+                                }
+                                if (mode == MODE_COLLECT && tieIdx != null) unorderedSource = true;
+                                if (mode == MODE_TOPK) topK.setUnorderedIndex(tieIdx);
+                                if (mode == MODE_SINGLE) {
+                                    if (stream == null) stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                    if (tieIdx != null) stream.setUnorderedIndex(tieIdx);
+                                }
+                                found = scanIterableIntoSink(mode, bucket, searchLevel, x, y, z, cs, sb,
+                                        hoistedObjs, hoistedTm, skipFlags, out, topK, stream, cap, found);
+                                if (mode == MODE_TOPK) topK.setUnorderedIndex(null);
+                                if (mode == MODE_SINGLE) {
+                                    if (tieIdx != null) stream.setUnorderedIndex(null);
+                                    if (stream.done) return finishSingle(sharedStream, stream.best);
+                                }
+                                if (mode == MODE_COUNT && found >= cap) return found;
                             }
                         }
                     }
                 }
-            } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, Integer.MAX_VALUE,
-                    trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)
-                    && tryDriveCollectFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                    x, y, z, cs, sb, hoistedObjs, out, collectCap)) {
-                handled = true;
-                unorderedSource = !isArbitrary && needTrackingOrder;
-            } else if (cs.excludedTypesArr.length > 0 || cs.excludedTypeTagsArr.length > 0) {
-                EntityIndexAccess.TypeBucket[] buckets = idx.rawTypeBuckets();
-                if (buckets != null) {
-                    int nonExcludedCount = 0;
-                    int nonExcludedTotal = 0;
-                    Collection<Entity> singleBucket = null;
-                    for (int i = 0; i < buckets.length; i++) {
-                        if (!cs.isTypeExcluded(buckets[i].type())) {
-                            int sz = buckets[i].entities().size();
-                            if (sz > 0) {
-                                nonExcludedTotal += sz;
-                                if (++nonExcludedCount == 1) {
-                                    singleBucket = buckets[i].entities();
-                                }
-                            }
+            } else {
+                if (shouldDriveFromHolderBucket(holderBucket, holderEst, Integer.MAX_VALUE,
+                        trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)) {
+                    if (mode == MODE_SINGLE) {
+                        if (stream == null) stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                        if (!isArbitrary && needTrackingOrder) stream.setUnorderedIndex(idx);
+                    }
+                    int hr = tryDriveFromHolderBucket(mode, searchLevel, idx, holderBucket, holderIsTeam,
+                            x, y, z, cs, sb, hoistedObjs, out, topK, stream, cap);
+                    if (mode == MODE_SINGLE) stream.setUnorderedIndex(null);
+                    if (hr >= 0) {
+                        handled = true;
+                        if (mode == MODE_COUNT) {
+                            found = hr;
+                            if (found >= cap) return found;
+                        } else if (mode == MODE_COLLECT) {
+                            unorderedSource = !isArbitrary && needTrackingOrder;
+                        } else if (mode == MODE_SINGLE && stream.done) {
+                            return finishSingle(sharedStream, stream.best);
                         }
                     }
-                    if (nonExcludedTotal == 0) {
-                        handled = true;
-                    } else if (hasSpatial
-                            && shouldUseSpatialWithoutPositiveBucket(cs, sectionVolume, spanX, trackedCount)
-                            && shouldPreferSpatialOverBucket(nonExcludedTotal, sectionVolume, spanX, false, trackedCount)
-                            && trySpatialCollect(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, out, collectCap)) {
-                        handled = true;
-                        spatialHandled = true;
-                    } else if (isArbitrary) {
-                        if (nonExcludedCount <= 1) {
-                            handled = true;
-                            if (singleBucket != null) {
-                                for (Entity e : singleBucket) {
-                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                                        out.add(e);
-                                        if (out.size() >= collectCap) return;
+                }
+                if (!handled && (cs.excludedTypesArr.length > 0 || cs.excludedTypeTagsArr.length > 0)) {
+                    EntityIndexAccess.TypeBucket[] buckets = idx.rawTypeBuckets();
+                    if (buckets != null) {
+                        int nonExcludedCount = 0;
+                        int nonExcludedTotal = 0;
+                        Collection<Entity> singleBucket = null;
+                        for (int i = 0; i < buckets.length; i++) {
+                            if (!cs.isTypeExcluded(buckets[i].type())) {
+                                int sz = buckets[i].entities().size();
+                                if (sz > 0) {
+                                    nonExcludedTotal += sz;
+                                    if (++nonExcludedCount == 1) {
+                                        singleBucket = buckets[i].entities();
                                     }
                                 }
                             }
                         }
-                    } else {
-                        handled = true;
-                        unorderedSource = needTrackingOrder && nonExcludedCount > 1;
-                        for (int i = 0; i < buckets.length; i++) {
-                            if (cs.isTypeExcluded(buckets[i].type())) continue;
-                            for (Entity e : buckets[i].entities()) {
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                                    out.add(e);
-                                    if (out.size() >= collectCap) break;
+                        if (nonExcludedTotal == 0) {
+                            handled = true;
+                        } else if (hasSpatial
+                                && shouldUseSpatialWithoutPositiveBucket(cs, sectionVolume, spanX, trackedCount)
+                                && shouldPreferSpatialOverBucket(nonExcludedTotal, sectionVolume, spanX, false, trackedCount)) {
+                            if (mode == MODE_SINGLE && stream == null) {
+                                stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                            }
+                            int sp = trySpatialQuery(mode, searchLevel, sectionVolume, x, y, z, cs, sb,
+                                    hoistedObjs, hoistedTm, idx, out, topK, stream, cap);
+                            if (sp >= 0) {
+                                handled = true;
+                                spatialHandled = true;
+                                if (mode == MODE_COUNT) return sp;
+                            }
+                        }
+                        if (!handled) {
+                            if (isArbitrary) {
+                                if (nonExcludedCount <= 1) {
+                                    handled = true;
+                                    if (singleBucket != null) {
+                                        if (canUseZeroAllocSingle && stream == null) {
+                                            return finishSingle(null, streamSingleFromIterable(
+                                                    singleBucket, searchLevel, x, y, z, cs, sb, hoistedObjs));
+                                        }
+                                        if (mode == MODE_SINGLE && stream == null) {
+                                            stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                        }
+                                        found = scanIterableIntoSink(mode, singleBucket, searchLevel, x, y, z, cs, sb,
+                                                hoistedObjs, null, SKIP_NONE, out, topK, stream, cap, found);
+                                        if (mode == MODE_SINGLE && stream.done) return finishSingle(sharedStream, stream.best);
+                                    }
+                                }
+                            } else {
+                                handled = true;
+                                if (nonExcludedCount == 1 && singleBucket != null && canUseZeroAllocSingle && stream == null) {
+                                    return finishSingle(null, streamSingleFromIterable(
+                                            singleBucket, searchLevel, x, y, z, cs, sb, hoistedObjs));
+                                }
+                                if (mode == MODE_COLLECT) unorderedSource = needTrackingOrder && nonExcludedCount > 1;
+                                if (mode == MODE_TOPK) topK.setUnorderedIndex(nonExcludedCount > 1 ? idx : null);
+                                if (mode == MODE_SINGLE) {
+                                    if (stream == null) stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                                    if (needTrackingOrder && nonExcludedCount > 1) stream.setUnorderedIndex(idx);
+                                }
+                                for (int i = 0; i < buckets.length; i++) {
+                                    if (cs.isTypeExcluded(buckets[i].type())) continue;
+                                    found = scanIterableIntoSink(mode, buckets[i].entities(), searchLevel, x, y, z, cs, sb,
+                                            hoistedObjs, null, SKIP_NONE, out, topK, stream, cap, found);
+                                    if (mode == MODE_COLLECT && out.size() >= cap) break;
+                                    if (mode == MODE_COUNT && found >= cap) return found;
+                                    if (mode == MODE_SINGLE && stream.done) break;
+                                }
+                                if (mode == MODE_TOPK) topK.setUnorderedIndex(null);
+                                if (mode == MODE_SINGLE) {
+                                    stream.setUnorderedIndex(null);
+                                    if (stream.done) return finishSingle(sharedStream, stream.best);
                                 }
                             }
-                            if (out.size() >= collectCap) break;
+                        }
+                    } else if (!hasSpatial || !shouldUseSpatialWithoutPositiveBucket(cs, sectionVolume, spanX, trackedCount)) {
+                        if (mode == MODE_COLLECT) {
+                            handled = idx.forEachEntityExcludingTypes(
+                                    cs.typeExcludedPredicate,
+                                    needTrackingOrder,
+                                    e -> {
+                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                                            out.add(e);
+                                            if (out.size() >= cap) return false;
+                                        }
+                                        return true;
+                                    });
+                        } else if (mode == MODE_COUNT) {
+                            int counted = idx.countEntitiesExcludingTypes(
+                                    cs.typeExcludedPredicate,
+                                    e -> e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs),
+                                    cap);
+                            if (counted >= 0) {
+                                handled = true;
+                                found = counted;
+                                if (found >= cap) return found;
+                            }
+                        } else if (mode == MODE_SINGLE) {
+                            SelectorCollectors.SingleEntityStream s = stream != null
+                                    ? stream : new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                            if (idx.forEachEntityExcludingTypes(
+                                    cs.typeExcludedPredicate,
+                                    needTrackingOrder,
+                                    e -> {
+                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
+                                            return !s.offer(e);
+                                        }
+                                        return true;
+                                    })) {
+                                stream = s;
+                                handled = true;
+                            }
                         }
                     }
-                } else if (!hasSpatial || !shouldUseSpatialWithoutPositiveBucket(cs, sectionVolume, spanX, trackedCount)) {
-                    handled = idx.forEachEntityExcludingTypes(
-                            cs.typeExcludedPredicate,
-                            needTrackingOrder,
-                            e -> {
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                                    out.add(e);
-                                    if (out.size() >= collectCap) return false;
-                                }
-                                return true;
-                            });
                 }
             }
         } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, Integer.MAX_VALUE,
-                trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, null)
-                && tryDriveCollectFromHolderBucket(searchLevel, null, holderBucket, holderIsTeam,
-                x, y, z, cs, sb, hoistedObjs, out, collectCap)) {
-            handled = true;
+                trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, null)) {
+            if (mode == MODE_SINGLE && stream == null) {
+                stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+            }
+            int hr = tryDriveFromHolderBucket(mode, searchLevel, null, holderBucket, holderIsTeam,
+                    x, y, z, cs, sb, hoistedObjs, out, topK, stream, cap);
+            if (hr >= 0) {
+                handled = true;
+                if (mode == MODE_COUNT) {
+                    found = hr;
+                    if (found >= cap) return found;
+                } else if (mode == MODE_SINGLE && stream.done) {
+                    return finishSingle(sharedStream, stream.best);
+                }
+            }
         }
 
         if (!handled && hasSpatial && shouldUseSpatialWithoutPositiveBucket(cs, sectionVolume, spanX, trackedCount)) {
-            if (trySpatialCollect(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, out, collectCap)) {
+            if (mode == MODE_SINGLE && stream == null) {
+                stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+            }
+            int sp = trySpatialQuery(mode, searchLevel, sectionVolume, x, y, z, cs, sb,
+                    hoistedObjs, hoistedTm, idx, out, topK, stream, cap);
+            if (sp >= 0) {
                 handled = true;
                 spatialHandled = true;
+                if (mode == MODE_COUNT) found = sp;
             }
         }
 
         if (!handled) {
-            for (Entity e : searchLevel.getAllEntities()) {
-                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                    out.add(e);
-                    if (out.size() >= collectCap) return;
+            if (canUseZeroAllocSingle && stream == null) {
+                return finishSingle(null, streamSingleFromIterable(
+                        searchLevel.getAllEntities(), searchLevel, x, y, z, cs, sb, hoistedObjs));
+            }
+            if (mode == MODE_TOPK) topK.setUnorderedIndex(null);
+            if (mode == MODE_SINGLE && stream == null) {
+                stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+            }
+            found = scanIterableIntoSink(mode, searchLevel.getAllEntities(), searchLevel, x, y, z, cs, sb,
+                    hoistedObjs, null, SKIP_NONE, out, topK, stream, cap, found);
+            if (mode == MODE_COUNT && found >= cap) return found;
+            if (mode == MODE_SINGLE && stream.done) return finishSingle(sharedStream, stream.best);
+        }
+
+        if (!spatialHandled && cs.canMatchDragonPart) {
+            if (mode == MODE_COLLECT) {
+                if (out.size() < cap) {
+                    scanDragonParts(MODE_COLLECT, searchLevel, idx, x, y, z, cs, sb, hoistedObjs, out, null, null, cap);
+                }
+            } else if (mode == MODE_TOPK) {
+                scanDragonParts(MODE_TOPK, searchLevel, idx, x, y, z, cs, sb, hoistedObjs, null, topK, null, 0);
+            } else if (mode == MODE_COUNT) {
+                if (found < cap) {
+                    found += scanDragonParts(MODE_COUNT, searchLevel, idx, x, y, z, cs, sb, hoistedObjs, null, null, null, cap - found);
+                }
+            } else if (needsDragonParts) {
+                if (stream == null) stream = new SelectorCollectors.SingleEntityStream(sort, x, y, z, cs);
+                stream.setUnorderedIndex(null);
+                if (!stream.done) {
+                    scanDragonParts(MODE_SINGLE, searchLevel, idx, x, y, z, cs, sb, hoistedObjs, null, null, stream, 1);
                 }
             }
         }
 
-        if (!spatialHandled && out.size() < collectCap && cs.canMatchDragonPart) {
-            collectMatchingDragonParts(searchLevel, idx, x, y, z, cs, sb, hoistedObjs, out, collectCap);
-        }
-
-        if (unorderedSource) {
+        if (mode == MODE_COLLECT && unorderedSource) {
             recordUnorderedCollect(out, beforeSize, multiLevel, idx);
         }
-    }
-
-    private static Collection<? extends Entity> safeDragonParts(ServerLevel searchLevel) {
-        //? if >=1.21.2 {
-        try {
-            return searchLevel.dragonParts();
-        } catch (NullPointerException npe) {
-            if (searchLevel.getClass() != ServerLevel.class) return null;
-            throw npe;
+        if (mode == MODE_SINGLE) {
+            return finishSingle(sharedStream, stream != null ? stream.best : null);
         }
-        //? } else {
-        //return null;
-        //? }
+        return mode == MODE_COUNT ? found : 0;
     }
 
-    private static void collectMatchingDragonParts(
+    private static void collectTopKEntitiesInLevel(
             ServerLevel searchLevel,
-            EntityIndexAccess idx,
+            EntityType<?> positiveType,
+            Set<String> requiredTags,
             double x, double y, double z,
             CompiledSelector cs,
             ServerScoreboard sb,
             Objective[] hoistedObjs,
-            List<Entity> out,
-            int collectCap
+            SelectorCollectors.TopKCollector topK
     ) {
-        if (out.size() >= collectCap) return;
-        if (idx != null && idx.rawTypeBucket(EntityType.ENDER_DRAGON) == null) return;
-        //? if >=1.21.2 {
-        Collection<? extends Entity> parts = safeDragonParts(searchLevel);
-        if (parts == null || parts.isEmpty()) return;
-        for (Entity part : parts) {
-            if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
-                out.add(part);
-                if (out.size() >= collectCap) return;
-            }
-        }
-        //? } else {
-        //if (idx != null) {
-        //    Collection<Entity> dragons = idx.rawTypeBucket(EntityType.ENDER_DRAGON);
-        //    if (dragons == null || dragons.isEmpty()) return;
-        //    for (Entity d : dragons) {
-        //        if (d instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragon ed) {
-        //            for (Entity part : ed.getSubEntities()) {
-        //                if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
-        //                    out.add(part);
-        //                    if (out.size() >= collectCap) return;
-        //                }
-        //            }
-        //        }
-        //    }
-        //    return;
-        //}
-        //List<? extends net.minecraft.world.entity.boss.enderdragon.EnderDragon> dragons;
-        //try {
-        //    dragons = searchLevel.getDragons();
-        //} catch (NullPointerException npe) {
-        //    if (searchLevel.getClass() != ServerLevel.class) return;
-        //    throw npe;
-        //}
-        //for (int i = 0; i < dragons.size(); i++) {
-        //    for (Entity part : dragons.get(i).getSubEntities()) {
-        //        if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
-        //            out.add(part);
-        //            if (out.size() >= collectCap) return;
-        //        }
-        //    }
-        //}
-        //? }
+        executeLevelQuery(MODE_TOPK, searchLevel, positiveType, requiredTags,
+                x, y, z, cs, sb, hoistedObjs, null, topK, null, 0, false);
     }
 
-    private static int countMatchingDragonParts(
+    private static void collectMatchingEntitiesInLevel(
             ServerLevel searchLevel,
-            EntityIndexAccess idx,
+            EntityType<?> positiveType,
+            Set<String> requiredTags,
             double x, double y, double z,
             CompiledSelector cs,
             ServerScoreboard sb,
             Objective[] hoistedObjs,
-            int remainingCap
+            SelectorCollectors.LazyEntityList out,
+            int collectCap,
+            boolean multiLevel
     ) {
-        if (remainingCap <= 0) return 0;
-        if (idx != null && idx.rawTypeBucket(EntityType.ENDER_DRAGON) == null) return 0;
-        int found = 0;
-        //? if >=1.21.2 {
-        Collection<? extends Entity> parts = safeDragonParts(searchLevel);
-        if (parts == null || parts.isEmpty()) return 0;
-        for (Entity part : parts) {
-            if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
-                if (++found >= remainingCap) return found;
-            }
-        }
-        return found;
-        //? } else {
-        //if (idx != null) {
-        //    Collection<Entity> dragons = idx.rawTypeBucket(EntityType.ENDER_DRAGON);
-        //    if (dragons == null || dragons.isEmpty()) return 0;
-        //    for (Entity d : dragons) {
-        //        if (d instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragon ed) {
-        //            for (Entity part : ed.getSubEntities()) {
-        //                if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
-        //                    if (++found >= remainingCap) return found;
-        //                }
-        //            }
-        //        }
-        //    }
-        //    return found;
-        //}
-        //List<? extends net.minecraft.world.entity.boss.enderdragon.EnderDragon> dragons;
-        //try {
-        //    dragons = searchLevel.getDragons();
-        //} catch (NullPointerException npe) {
-        //    if (searchLevel.getClass() != ServerLevel.class) return 0;
-        //    throw npe;
-        //}
-        //for (int i = 0; i < dragons.size(); i++) {
-        //    for (Entity part : dragons.get(i).getSubEntities()) {
-        //        if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
-        //            if (++found >= remainingCap) return found;
-        //        }
-        //    }
-        //}
-        //return found;
-        //? }
-    }
-
-    private static void streamSingleDragonParts(
-            ServerLevel searchLevel,
-            EntityIndexAccess idx,
-            double x, double y, double z,
-            CompiledSelector cs,
-            ServerScoreboard sb,
-            Objective[] hoistedObjs,
-            SingleEntityStream stream
-    ) {
-        if (stream.done) return;
-        if (idx != null && idx.rawTypeBucket(EntityType.ENDER_DRAGON) == null) return;
-        //? if >=1.21.2 {
-        Collection<? extends Entity> parts = safeDragonParts(searchLevel);
-        if (parts == null || parts.isEmpty()) return;
-        for (Entity part : parts) {
-            if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
-                if (stream.offer(part)) return;
-            }
-        }
-        //? } else {
-        //if (idx != null) {
-        //    Collection<Entity> dragons = idx.rawTypeBucket(EntityType.ENDER_DRAGON);
-        //    if (dragons == null || dragons.isEmpty()) return;
-        //    for (Entity d : dragons) {
-        //        if (d instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragon ed) {
-        //            for (Entity part : ed.getSubEntities()) {
-        //                if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
-        //                    if (stream.offer(part)) return;
-        //                }
-        //            }
-        //        }
-        //    }
-        //    return;
-        //}
-        //List<? extends net.minecraft.world.entity.boss.enderdragon.EnderDragon> dragons;
-        //try {
-        //    dragons = searchLevel.getDragons();
-        //} catch (NullPointerException npe) {
-        //    if (searchLevel.getClass() != ServerLevel.class) return;
-        //    throw npe;
-        //}
-        //for (int i = 0; i < dragons.size(); i++) {
-        //    for (Entity part : dragons.get(i).getSubEntities()) {
-        //        if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs, sb, hoistedObjs)) {
-        //            if (stream.offer(part)) return;
-        //        }
-        //    }
-        //}
-        //? }
+        executeLevelQuery(MODE_COLLECT, searchLevel, positiveType, requiredTags,
+                x, y, z, cs, sb, hoistedObjs, out, null, null, collectCap, multiLevel);
     }
 
     private static int countMatchingEntitiesInLevel(
@@ -4990,418 +3327,26 @@ public final class SelectorRuntimeOps {
             Objective[] hoistedObjs,
             int remainingCap
     ) {
-        if (remainingCap <= 0) return 0;
+        return executeLevelQuery(MODE_COUNT, searchLevel, positiveType, requiredTags,
+                x, y, z, cs, sb, hoistedObjs, null, null, null, remainingCap, false);
+    }
 
-        boolean hasSpatial = cs.hasSpatialBounds;
-        long sectionVolume = Long.MAX_VALUE;
-        long spanX = Long.MAX_VALUE;
-        if (hasSpatial) {
-            double minX, minY, minZ, maxX, maxY, maxZ;
-            if (cs.hasDeltaBox) {
-                minX = x + cs.boxMinX; minY = y + cs.boxMinY; minZ = z + cs.boxMinZ;
-                maxX = x + cs.boxMaxX; maxY = y + cs.boxMaxY; maxZ = z + cs.boxMaxZ;
-            } else {
-                double r = cs.maxDist + DIST_AABB_EPS;
-                minX = x - r; minY = y - r; minZ = z - r;
-                maxX = x + r; maxY = y + r; maxZ = z + r;
-            }
-            spanX = computeSpatialSpanX(minX, maxX);
-            sectionVolume = computeSpatialSectionVolume(minX, minY, minZ, maxX, maxY, maxZ);
-        }
-
-        EntityIndexAccess idx = null;
-        if (TurboConfig.isEntityIndexEnabled(TurboServerAccess.serverOf(searchLevel))) {
-            EntityIndexAccess candidateIdx = EntityIndexRegistry.get(searchLevel);
-            if (candidateIdx != null && candidateIdx.isActive()) {
-                idx = candidateIdx;
-            }
-        }
-        int trackedCount = idx != null ? idx.trackedCount() : -1;
-
-        HolderBucketIndex holderBucket = null;
-        int holderEst = Integer.MAX_VALUE;
-        boolean holderIsTeam = false;
-        if (cs.hasHolderReverseFilter) {
-            int[] holderEstAndKind = new int[2];
-            holderBucket = probeHolderReverseIndex(
-                    searchLevel, idx, cs, sb, hoistedObjs, holderEstAndKind);
-            if (holderBucket == HolderBucketIndex.EMPTY) {
-                return 0;
-            }
-            if (holderBucket != null) {
-                holderEst = holderEstAndKind[0];
-                holderIsTeam = holderEstAndKind[1] != 0;
-            }
-        }
-
-        int found = 0;
-        boolean handled = false;
-        boolean spatialHandled = false;
-        ServerLevelEntityIndex sIdx = (idx instanceof ServerLevelEntityIndex s) ? s : null;
-        CompiledSelector.LevelBinding lb = (sIdx != null) ? cs.resolveLevelBinding(searchLevel, sIdx) : null;
-        CompiledSelector.TagMaskCache hoistedTm = (lb != null) ? lb.tagMask
-                : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
-
-        if (idx != null) {
-            if (positiveType != null) {
-                if (sIdx != null) {
-                    ServerLevelEntityIndex.TypeEntry te = lb.positiveTypeEntry;
-                    int typeSz = (te == null) ? 0 : te.size();
-                    if (typeSz == 0) {
-                        handled = true;
-                    } else {
-                        ServerLevelEntityIndex.TagBucket bestTagBucket = null;
-                        int bestSz = typeSz;
-                        ServerLevelEntityIndex.TagBucket[] reqTbs = lb.requiredTagBuckets;
-                        boolean emptyTag = false;
-                        if (reqTbs != null) {
-                            for (int ti = 0; ti < reqTbs.length; ti++) {
-                                ServerLevelEntityIndex.TagBucket tb = reqTbs[ti];
-                                if (tb == null || tb.isEmpty()) {
-                                    emptyTag = true;
-                                    break;
-                                }
-                                int tsz = tb.size();
-                                if (tsz < bestSz) {
-                                    bestSz = tsz;
-                                    bestTagBucket = tb;
-                                }
-                            }
-                        }
-                        if (emptyTag) {
-                            handled = true;
-                        } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, bestSz,
-                                trackedCount, hasSpatial, sectionVolume, spanX, false, idx)) {
-                            int cnt = tryDriveCountFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                    x, y, z, cs, sb, hoistedObjs, remainingCap);
-                            if (cnt >= 0) {
-                                found = cnt;
-                                handled = true;
-                                if (found >= remainingCap) return found;
-                            }
-                        }
-                        if (!handled && hasSpatial
-                                && shouldPreferSpatialOverBucket(bestSz, sectionVolume, spanX, reqTbs != null, trackedCount)) {
-                            int sp = trySpatialCount(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, remainingCap);
-                            if (sp >= 0) {
-                                return sp;
-                            }
-                        }
-                        if (!handled) {
-                            handled = true;
-                            Entity[] arr;
-                            int skipFlags;
-                            if (bestTagBucket != null) {
-                                arr = bestTagBucket.rawEntitiesArray();
-                                skipFlags = tagDriveSkipFlags(cs);
-                            } else {
-                                arr = te.array();
-                                skipFlags = SKIP_POSITIVE_TYPE;
-                            }
-                            if (arr != null && arr.length > 0) {
-                                if (canUseSimpleTagMaskLoop(cs, hoistedTm)) {
-                                    found = countSimpleFromArray(arr, searchLevel, sIdx, x, y, z, cs, hoistedTm, skipFlags, remainingCap);
-                                    if (found >= remainingCap) return found;
-                                } else {
-                                    for (int i = 0; i < arr.length; i++) {
-                                        Entity e = arr[i];
-                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                            if (++found >= remainingCap) return found;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    Collection<Entity> bucket = idx.smallestCandidateBucket(positiveType, requiredTags, false);
-                    if (bucket != null) {
-                        if (bucket.isEmpty()) {
-                            handled = true;
-                        } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, bucket.size(),
-                                trackedCount, hasSpatial, sectionVolume, spanX, false, idx)) {
-                            int cnt = tryDriveCountFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                    x, y, z, cs, sb, hoistedObjs, remainingCap);
-                            if (cnt >= 0) {
-                                found = cnt;
-                                handled = true;
-                                if (found >= remainingCap) return found;
-                            }
-                        }
-                        if (!handled && hasSpatial
-                                && shouldPreferSpatialOverBucket(bucket.size(), sectionVolume, spanX, !requiredTags.isEmpty(), trackedCount)) {
-                            int sp = trySpatialCount(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, remainingCap);
-                            if (sp >= 0) {
-                                return sp;
-                            }
-                        }
-                        if (!handled) {
-                            handled = true;
-                            for (Entity e : bucket) {
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, SKIP_NONE)) {
-                                    if (++found >= remainingCap) return found;
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if (cs.positiveTypeTagsArr.length > 0) {
-                Entity[] tagArr = idx.smallestTagBucketArray(requiredTags, false);
-                Collection<Entity> tagBucket = tagArr == null ? idx.smallestTagBucket(requiredTags, false) : null;
-                if ((tagArr != null && tagArr.length == 0) || (tagBucket != null && tagBucket.isEmpty())) {
-                    handled = true;
-                } else {
-                    EntityType<?>[] members = cs.resolvePrimaryTypeTagMembers();
-                    int typeGroupTotal = idx.countTypeGroupEntities(members);
-                    if (typeGroupTotal == 0) {
-                        handled = true;
-                    } else {
-                        int tagSz = tagArr != null ? tagArr.length : (tagBucket != null ? tagBucket.size() : Integer.MAX_VALUE);
-                        boolean useTagBucket = tagSz <= typeGroupTotal;
-                        int effectiveSize = useTagBucket ? tagSz : typeGroupTotal;
-                        if (shouldDriveFromHolderBucket(holderBucket, holderEst, effectiveSize,
-                                trackedCount, hasSpatial, sectionVolume, spanX, false, idx)) {
-                            int cnt = tryDriveCountFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                    x, y, z, cs, sb, hoistedObjs, remainingCap);
-                            if (cnt >= 0) {
-                                found = cnt;
-                                handled = true;
-                                if (found >= remainingCap) return found;
-                            }
-                        }
-                        if (!handled && hasSpatial
-                                && shouldPreferSpatialOverBucket(effectiveSize, sectionVolume, spanX, useTagBucket, trackedCount)) {
-                            int sp = trySpatialCount(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, remainingCap);
-                            if (sp >= 0) {
-                                return sp;
-                            }
-                        }
-                        if (!handled) {
-                            handled = true;
-                            if (useTagBucket) {
-                                int skipFlags = tagDriveSkipFlags(cs);
-                                if (tagArr != null) {
-                                    for (int i = 0; i < tagArr.length; i++) {
-                                        Entity e = tagArr[i];
-                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                            if (++found >= remainingCap) return found;
-                                        }
-                                    }
-                                } else {
-                                    for (Entity e : tagBucket) {
-                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                            if (++found >= remainingCap) return found;
-                                        }
-                                    }
-                                }
-                            } else {
-                                int skipFlags = cs.positiveTypeTagsArr.length == 1 ? SKIP_POSITIVE_TYPE_TAGS : SKIP_NONE;
-                                if (sIdx != null) {
-                                    for (int i = 0; i < members.length; i++) {
-                                        Entity[] arr = sIdx.rawTypeBucketArray(members[i]);
-                                        if (arr == null || arr.length == 0) continue;
-                                        for (int j = 0; j < arr.length; j++) {
-                                            Entity e = arr[j];
-                                            if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                                if (++found >= remainingCap) return found;
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    for (int i = 0; i < members.length; i++) {
-                                        Collection<Entity> tb = idx.rawTypeBucket(members[i]);
-                                        if (tb == null) continue;
-                                        for (Entity e : tb) {
-                                            if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                                if (++found >= remainingCap) return found;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if (!requiredTags.isEmpty()) {
-                if (sIdx != null && lb.requiredTagBuckets != null) {
-                    ServerLevelEntityIndex.TagBucket bestTb = null;
-                    int bestSz = Integer.MAX_VALUE;
-                    boolean emptyTag = false;
-                    for (int ti = 0; ti < lb.requiredTagBuckets.length; ti++) {
-                        ServerLevelEntityIndex.TagBucket tb = lb.requiredTagBuckets[ti];
-                        if (tb == null || tb.isEmpty()) {
-                            emptyTag = true;
-                            break;
-                        }
-                        int tsz = tb.size();
-                        if (tsz < bestSz) {
-                            bestSz = tsz;
-                            bestTb = tb;
-                        }
-                    }
-                    if (emptyTag || bestTb == null) {
-                        handled = true;
-                    } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, bestSz,
-                            trackedCount, hasSpatial, sectionVolume, spanX, false, idx)) {
-                        int cnt = tryDriveCountFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                x, y, z, cs, sb, hoistedObjs, remainingCap);
-                        if (cnt >= 0) {
-                            found = cnt;
-                            handled = true;
-                            if (found >= remainingCap) return found;
-                        }
-                    }
-                    if (!handled && hasSpatial
-                            && shouldPreferSpatialOverBucket(bestSz, sectionVolume, spanX, true, trackedCount)) {
-                        int sp = trySpatialCount(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, remainingCap);
-                        if (sp >= 0) {
-                            return sp;
-                        }
-                    }
-                    if (!handled) {
-                        handled = true;
-                        Entity[] arr = bestTb.rawEntitiesArray();
-                        int skipFlags = tagDriveSkipFlags(cs);
-                        if (arr != null && arr.length > 0) {
-                            if (canUseSimpleTagMaskLoop(cs, hoistedTm)) {
-                                found = countSimpleFromArray(arr, searchLevel, sIdx, x, y, z, cs, hoistedTm, skipFlags, remainingCap);
-                                if (found >= remainingCap) return found;
-                            } else {
-                                for (int i = 0; i < arr.length; i++) {
-                                    Entity e = arr[i];
-                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                        if (++found >= remainingCap) return found;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    Collection<Entity> bucket = idx.smallestTagBucket(requiredTags, false);
-                    if (bucket != null) {
-                        if (bucket.isEmpty()) {
-                            handled = true;
-                        } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, bucket.size(),
-                                trackedCount, hasSpatial, sectionVolume, spanX, false, idx)) {
-                            int cnt = tryDriveCountFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                    x, y, z, cs, sb, hoistedObjs, remainingCap);
-                            if (cnt >= 0) {
-                                found = cnt;
-                                handled = true;
-                                if (found >= remainingCap) return found;
-                            }
-                        }
-                        if (!handled && hasSpatial
-                                && shouldPreferSpatialOverBucket(bucket.size(), sectionVolume, spanX, true, trackedCount)) {
-                            int sp = trySpatialCount(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, remainingCap);
-                            if (sp >= 0) {
-                                return sp;
-                            }
-                        }
-                        if (!handled) {
-                            handled = true;
-                            int skipFlags = tagDriveSkipFlags(cs);
-                            for (Entity e : bucket) {
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                    if (++found >= remainingCap) return found;
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, Integer.MAX_VALUE,
-                    trackedCount, hasSpatial, sectionVolume, spanX, false, idx)) {
-                int cnt = tryDriveCountFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                        x, y, z, cs, sb, hoistedObjs, remainingCap);
-                if (cnt >= 0) {
-                    found = cnt;
-                    handled = true;
-                    if (found >= remainingCap) return found;
-                }
-            }
-            if (!handled && positiveType == null && cs.positiveTypeTagsArr.length == 0
-                    && requiredTags.isEmpty()
-                    && (cs.excludedTypesArr.length > 0 || cs.excludedTypeTagsArr.length > 0)) {
-                EntityIndexAccess.TypeBucket[] buckets = idx.rawTypeBuckets();
-                if (buckets != null) {
-                    int nonExcludedTotal = 0;
-                    for (int i = 0; i < buckets.length; i++) {
-                        if (!cs.isTypeExcluded(buckets[i].type())) {
-                            nonExcludedTotal += buckets[i].entities().size();
-                        }
-                    }
-                    if (nonExcludedTotal == 0) {
-                        handled = true;
-                    } else if (hasSpatial
-                            && shouldUseSpatialWithoutPositiveBucket(cs, sectionVolume, spanX, trackedCount)
-                            && shouldPreferSpatialOverBucket(nonExcludedTotal, sectionVolume, spanX, false, trackedCount)) {
-                        int sp = trySpatialCount(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, remainingCap);
-                        if (sp >= 0) {
-                            return sp;
-                        }
-                        handled = true;
-                        for (int i = 0; i < buckets.length; i++) {
-                            if (cs.isTypeExcluded(buckets[i].type())) continue;
-                            for (Entity e : buckets[i].entities()) {
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                                    if (++found >= remainingCap) return found;
-                                }
-                            }
-                        }
-                    } else {
-                        handled = true;
-                        for (int i = 0; i < buckets.length; i++) {
-                            if (cs.isTypeExcluded(buckets[i].type())) continue;
-                            for (Entity e : buckets[i].entities()) {
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                                    if (++found >= remainingCap) return found;
-                                }
-                            }
-                        }
-                    }
-                } else if (!hasSpatial || !shouldUseSpatialWithoutPositiveBucket(cs, sectionVolume, spanX, trackedCount)) {
-                    int counted = idx.countEntitiesExcludingTypes(
-                            cs.typeExcludedPredicate,
-                            e -> e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs),
-                            remainingCap);
-                    if (counted >= 0) {
-                        handled = true;
-                        found = counted;
-                        if (found >= remainingCap) return found;
-                    }
-                }
-            }
-        } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, Integer.MAX_VALUE,
-                trackedCount, hasSpatial, sectionVolume, spanX, false, null)) {
-            int cnt = tryDriveCountFromHolderBucket(searchLevel, null, holderBucket, holderIsTeam,
-                    x, y, z, cs, sb, hoistedObjs, remainingCap);
-            if (cnt >= 0) {
-                found = cnt;
-                handled = true;
-                if (found >= remainingCap) return found;
-            }
-        }
-
-        if (!handled && hasSpatial && shouldUseSpatialWithoutPositiveBucket(cs, sectionVolume, spanX, trackedCount)) {
-            int sp = trySpatialCount(searchLevel, sectionVolume, x, y, z, cs, sb, hoistedObjs, hoistedTm, idx, remainingCap);
-            if (sp >= 0) {
-                found = sp;
-                handled = true;
-                spatialHandled = true;
-            }
-        }
-
-        if (!handled) {
-            for (Entity e : searchLevel.getAllEntities()) {
-                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                    if (++found >= remainingCap) return found;
-                }
-            }
-        }
-        if (!spatialHandled && found < remainingCap && cs.canMatchDragonPart) {
-            found += countMatchingDragonParts(searchLevel, idx, x, y, z, cs, sb, hoistedObjs, remainingCap - found);
-        }
-        return found;
+    private static Entity selectSingleEntityInLevel(
+            ServerLevel searchLevel,
+            double x, double y, double z,
+            CompiledSelector cs,
+            ServerScoreboard sb,
+            Objective[] hoistedObjs,
+            @Nullable SelectorCollectors.SingleEntityStream sharedStream
+    ) {
+        if (sharedStream != null && sharedStream.done) return sharedStream.best;
+        executeLevelQuery(MODE_SINGLE, searchLevel, cs.positiveType, cs.plan.requiredTags(),
+                x, y, z, cs, sb, hoistedObjs, null, null, sharedStream, 1, sharedStream != null);
+        if (sharedStream != null) return sharedStream.best;
+        Entity[] box = TL_SINGLE_OUT.get();
+        Entity res = box[0];
+        box[0] = null;
+        return res;
     }
 
     /**
@@ -5595,625 +3540,6 @@ public final class SelectorRuntimeOps {
         return null;
     }
 
-    private static Entity selectSingleEntityInLevel(
-            ServerLevel searchLevel,
-            double x, double y, double z,
-            CompiledSelector cs,
-            ServerScoreboard sb,
-            Objective[] hoistedObjs,
-            SingleEntityStream sharedStream
-    ) {
-        if (sharedStream != null && sharedStream.done) return sharedStream.best;
-
-        SelectorPlan plan = cs.plan;
-        EntityType<?> positiveType = cs.positiveType;
-        Set<String> requiredTags = plan.requiredTags();
-
-        boolean hasSpatial = cs.hasSpatialBounds;
-        long sectionVolume = Long.MAX_VALUE;
-        long spanX = Long.MAX_VALUE;
-        if (hasSpatial) {
-            double minX, minY, minZ, maxX, maxY, maxZ;
-            if (cs.hasDeltaBox) {
-                minX = x + cs.boxMinX; minY = y + cs.boxMinY; minZ = z + cs.boxMinZ;
-                maxX = x + cs.boxMaxX; maxY = y + cs.boxMaxY; maxZ = z + cs.boxMaxZ;
-            } else {
-                double r = cs.maxDist + DIST_AABB_EPS;
-                minX = x - r; minY = y - r; minZ = z - r;
-                maxX = x + r; maxY = y + r; maxZ = z + r;
-            }
-            spanX = computeSpatialSpanX(minX, maxX);
-            sectionVolume = computeSpatialSectionVolume(minX, minY, minZ, maxX, maxY, maxZ);
-        }
-
-        EntityIndexAccess idx = null;
-        if (TurboConfig.isEntityIndexEnabled(TurboServerAccess.serverOf(searchLevel))) {
-            EntityIndexAccess candidateIdx = EntityIndexRegistry.get(searchLevel);
-            if (candidateIdx != null && candidateIdx.isActive()) {
-                idx = candidateIdx;
-            }
-        }
-        int trackedCount = idx != null ? idx.trackedCount() : -1;
-        boolean needsDragonParts = cs.canMatchDragonPart
-                && (idx == null || idx.rawTypeBucket(EntityType.ENDER_DRAGON) != null);
-        boolean canUseZeroAllocLocal = (sharedStream == null && !needsDragonParts);
-        boolean isArbitrary = plan.sort() == SelectorPlan.SelectorSort.ARBITRARY;
-        boolean needTrackingOrder = plan.sort() != SelectorPlan.SelectorSort.RANDOM;
-
-        HolderBucketIndex holderBucket = null;
-        int holderEst = Integer.MAX_VALUE;
-        boolean holderIsTeam = false;
-        if (cs.hasHolderReverseFilter) {
-            int[] holderEstAndKind = new int[2];
-            holderBucket = probeHolderReverseIndex(
-                    searchLevel, idx, cs, sb, hoistedObjs, holderEstAndKind);
-            if (holderBucket == HolderBucketIndex.EMPTY) {
-                return sharedStream != null ? sharedStream.best : null;
-            }
-            if (holderBucket != null) {
-                holderEst = holderEstAndKind[0];
-                holderIsTeam = holderEstAndKind[1] != 0;
-            }
-        }
-
-        SingleEntityStream stream = sharedStream;
-        boolean handled = false;
-        boolean spatialHandled = false;
-        ServerLevelEntityIndex sIdx = (idx instanceof ServerLevelEntityIndex s) ? s : null;
-        CompiledSelector.LevelBinding lb = (sIdx != null) ? cs.resolveLevelBinding(searchLevel, sIdx) : null;
-        CompiledSelector.TagMaskCache hoistedTm = (lb != null) ? lb.tagMask
-                : (cs.hasTagFilters ? cs.resolveTagMask(searchLevel) : null);
-
-        if (idx != null) {
-            if (positiveType != null) {
-                if (sIdx != null) {
-                    ServerLevelEntityIndex.TypeEntry te = lb.positiveTypeEntry;
-                    int typeSz = (te == null) ? 0 : te.size();
-                    if (typeSz == 0) {
-                        handled = true;
-                    } else {
-                        ServerLevelEntityIndex.TagBucket bestTagBucket = null;
-                        int bestSz = typeSz;
-                        ServerLevelEntityIndex.TagBucket[] reqTbs = lb.requiredTagBuckets;
-                        boolean emptyTag = false;
-                        if (reqTbs != null) {
-                            for (int ti = 0; ti < reqTbs.length; ti++) {
-                                ServerLevelEntityIndex.TagBucket tb = reqTbs[ti];
-                                if (tb == null || tb.isEmpty()) {
-                                    emptyTag = true;
-                                    break;
-                                }
-                                int tsz = tb.size();
-                                if (tsz < bestSz) {
-                                    bestSz = tsz;
-                                    bestTagBucket = tb;
-                                }
-                            }
-                        }
-                        if (emptyTag) {
-                            handled = true;
-                        } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, bestSz,
-                                trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)) {
-                            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                            if (!isArbitrary && needTrackingOrder) stream.setUnorderedIndex(idx);
-                            boolean ok = tryDriveSingleFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                    x, y, z, cs, sb, hoistedObjs, stream);
-                            stream.setUnorderedIndex(null);
-                            if (ok) {
-                                handled = true;
-                                if (stream.done) return stream.best;
-                            }
-                        }
-                        if (!handled && hasSpatial
-                                && shouldPreferSpatialOverBucket(bestSz, sectionVolume, spanX, reqTbs != null, trackedCount)) {
-                            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                            if (trySpatialStreamSingle(searchLevel, sectionVolume, cs, sb, hoistedObjs, hoistedTm, idx, stream)) {
-                                handled = true;
-                                spatialHandled = true;
-                            }
-                        }
-                        if (!handled) {
-                            Entity[] arr;
-                            int skipFlags;
-                            EntityIndexAccess tieBreakIdx = null;
-                            if (bestTagBucket != null) {
-                                arr = isArbitrary ? bestTagBucket.orderedEntitiesArray(sIdx) : bestTagBucket.rawEntitiesArray();
-                                skipFlags = tagDriveSkipFlags(cs);
-                                if (!isArbitrary && needTrackingOrder) tieBreakIdx = idx;
-                            } else {
-                                arr = te.array();
-                                skipFlags = SKIP_POSITIVE_TYPE;
-                            }
-                            if (arr == null || arr.length == 0) {
-                                handled = true;
-                            } else if (canUseZeroAllocLocal && stream == null) {
-                                if (canUseSimpleTagMaskLoop(cs, hoistedTm)) {
-                                    return streamSingleSimpleFromArray(arr, searchLevel, sIdx, x, y, z, cs, hoistedTm, skipFlags, tieBreakIdx);
-                                }
-                                return streamSingleFromArray(arr, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, tieBreakIdx);
-                            } else {
-                                if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                                handled = true;
-                                if (tieBreakIdx != null) stream.setUnorderedIndex(tieBreakIdx);
-                                for (int i = 0; i < arr.length; i++) {
-                                    Entity e = arr[i];
-                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                        if (stream.offer(e)) {
-                                            if (tieBreakIdx != null) stream.setUnorderedIndex(null);
-                                            return stream.best;
-                                        }
-                                    }
-                                }
-                                if (tieBreakIdx != null) stream.setUnorderedIndex(null);
-                            }
-                        }
-                    }
-                } else {
-                    boolean directOrdered = isArbitrary && !hasSpatial && holderBucket == null;
-                    Collection<Entity> rawBucket = idx.smallestCandidateBucket(positiveType, requiredTags, directOrdered);
-                    if (rawBucket != null) {
-                        if (rawBucket.isEmpty()) {
-                            handled = true;
-                        } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, rawBucket.size(),
-                                trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)) {
-                            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                            if (!isArbitrary && needTrackingOrder) stream.setUnorderedIndex(idx);
-                            boolean ok = tryDriveSingleFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                    x, y, z, cs, sb, hoistedObjs, stream);
-                            stream.setUnorderedIndex(null);
-                            if (ok) {
-                                handled = true;
-                                if (stream.done) return stream.best;
-                            }
-                        }
-                        if (!handled && hasSpatial
-                                && shouldPreferSpatialOverBucket(rawBucket.size(), sectionVolume, spanX, !requiredTags.isEmpty(), trackedCount)) {
-                            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                            if (trySpatialStreamSingle(searchLevel, sectionVolume, cs, sb, hoistedObjs, hoistedTm, idx, stream)) {
-                                handled = true;
-                                spatialHandled = true;
-                            }
-                        }
-                        if (!handled) {
-                            Collection<Entity> bucket = (isArbitrary && !directOrdered && !requiredTags.isEmpty())
-                                    ? idx.smallestCandidateBucket(positiveType, requiredTags, true)
-                                    : rawBucket;
-                            if (bucket == null) bucket = rawBucket;
-                            EntityIndexAccess tieBreakIdx = (!isArbitrary && needTrackingOrder && !requiredTags.isEmpty()) ? idx : null;
-                            if (canUseZeroAllocLocal && stream == null) {
-                                return streamSingleFromIterable(bucket, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, SKIP_NONE, tieBreakIdx);
-                            }
-                            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                            handled = true;
-                            if (tieBreakIdx != null) stream.setUnorderedIndex(tieBreakIdx);
-                            for (Entity e : bucket) {
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, SKIP_NONE)) {
-                                    if (stream.offer(e)) {
-                                        if (tieBreakIdx != null) stream.setUnorderedIndex(null);
-                                        return stream.best;
-                                    }
-                                }
-                            }
-                            if (tieBreakIdx != null) stream.setUnorderedIndex(null);
-                        }
-                    }
-                }
-            } else if (cs.positiveTypeTagsArr.length > 0) {
-                Entity[] rawTagArr = idx.smallestTagBucketArray(requiredTags, false);
-                Collection<Entity> rawTagBucket = rawTagArr == null ? idx.smallestTagBucket(requiredTags, false) : null;
-                if ((rawTagArr != null && rawTagArr.length == 0) || (rawTagBucket != null && rawTagBucket.isEmpty())) {
-                    handled = true;
-                } else {
-                    EntityType<?>[] members = cs.resolvePrimaryTypeTagMembers();
-                    int typeGroupTotal = idx.countTypeGroupEntities(members);
-                    if (typeGroupTotal == 0) {
-                        handled = true;
-                    } else {
-                        int tagSz = rawTagArr != null ? rawTagArr.length : (rawTagBucket != null ? rawTagBucket.size() : Integer.MAX_VALUE);
-                        boolean useTagBucket = tagSz <= typeGroupTotal;
-                        int effectiveSize = useTagBucket ? tagSz : typeGroupTotal;
-                        if (shouldDriveFromHolderBucket(holderBucket, holderEst, effectiveSize,
-                                trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)) {
-                            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                            if (!isArbitrary && needTrackingOrder) stream.setUnorderedIndex(idx);
-                            boolean ok = tryDriveSingleFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                    x, y, z, cs, sb, hoistedObjs, stream);
-                            stream.setUnorderedIndex(null);
-                            if (ok) {
-                                handled = true;
-                                if (stream.done) return stream.best;
-                            }
-                        }
-                        if (!handled && hasSpatial
-                                && shouldPreferSpatialOverBucket(effectiveSize, sectionVolume, spanX, useTagBucket, trackedCount)) {
-                            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                            if (trySpatialStreamSingle(searchLevel, sectionVolume, cs, sb, hoistedObjs, hoistedTm, idx, stream)) {
-                                handled = true;
-                                spatialHandled = true;
-                            }
-                        }
-                        if (!handled) {
-                            handled = true;
-                            if (useTagBucket) {
-                                int skipFlags = tagDriveSkipFlags(cs);
-                                EntityIndexAccess tieBreakIdx = (!isArbitrary && needTrackingOrder) ? idx : null;
-                                if (rawTagArr != null) {
-                                    Entity[] arr = isArbitrary ? idx.smallestTagBucketArray(requiredTags, true) : rawTagArr;
-                                    if (arr == null) arr = rawTagArr;
-                                    if (canUseZeroAllocLocal && stream == null) {
-                                        return streamSingleFromArray(arr, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, tieBreakIdx);
-                                    }
-                                    if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                                    if (tieBreakIdx != null) stream.setUnorderedIndex(tieBreakIdx);
-                                    for (int i = 0; i < arr.length; i++) {
-                                        Entity e = arr[i];
-                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                            if (stream.offer(e)) {
-                                                if (tieBreakIdx != null) stream.setUnorderedIndex(null);
-                                                return stream.best;
-                                            }
-                                        }
-                                    }
-                                    if (tieBreakIdx != null) stream.setUnorderedIndex(null);
-                                } else {
-                                    Collection<Entity> tagBucket = isArbitrary
-                                            ? idx.smallestTagBucket(requiredTags, true)
-                                            : rawTagBucket;
-                                    if (tagBucket == null) tagBucket = rawTagBucket;
-                                    if (canUseZeroAllocLocal && stream == null) {
-                                        return streamSingleFromIterable(tagBucket, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, tieBreakIdx);
-                                    }
-                                    if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                                    if (tieBreakIdx != null) stream.setUnorderedIndex(tieBreakIdx);
-                                    for (Entity e : tagBucket) {
-                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                            if (stream.offer(e)) {
-                                                if (tieBreakIdx != null) stream.setUnorderedIndex(null);
-                                                return stream.best;
-                                            }
-                                        }
-                                    }
-                                    if (tieBreakIdx != null) stream.setUnorderedIndex(null);
-                                }
-                            } else {
-                                int skipFlags = cs.positiveTypeTagsArr.length == 1 ? SKIP_POSITIVE_TYPE_TAGS : SKIP_NONE;
-                                int nonEmptyCount = 0;
-                                Collection<Entity> singleBucket = null;
-                                EntityType<?> singleMember = null;
-                                for (int i = 0; i < members.length; i++) {
-                                    Collection<Entity> tb = idx.rawTypeBucket(members[i]);
-                                    if (tb != null && !tb.isEmpty()) {
-                                        if (++nonEmptyCount == 1) {
-                                            singleBucket = tb;
-                                            singleMember = members[i];
-                                        }
-                                    }
-                                }
-                                if (nonEmptyCount == 1 && singleBucket != null) {
-                                    if (sIdx != null) {
-                                        Entity[] arr = sIdx.rawTypeBucketArray(singleMember);
-                                        if (arr != null && arr.length > 0) {
-                                            if (canUseZeroAllocLocal && stream == null) {
-                                                return streamSingleFromArray(arr, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, null);
-                                            }
-                                            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                                            for (int i = 0; i < arr.length; i++) {
-                                                Entity e = arr[i];
-                                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                                    if (stream.offer(e)) return stream.best;
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        if (canUseZeroAllocLocal && stream == null) {
-                                            return streamSingleFromIterable(singleBucket, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, null);
-                                        }
-                                        if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                                        for (Entity e : singleBucket) {
-                                            if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                                if (stream.offer(e)) return stream.best;
-                                            }
-                                        }
-                                    }
-                                } else if (nonEmptyCount > 1) {
-                                    if (isArbitrary) {
-                                        Entity best = null;
-                                        long bestSeq = Long.MAX_VALUE;
-                                        for (int i = 0; i < members.length; i++) {
-                                            Collection<Entity> tb = idx.rawTypeBucket(members[i]);
-                                            if (tb == null || tb.isEmpty()) continue;
-                                            for (Entity e : tb) {
-                                                long seq = trackingOrderOrMax(idx, e);
-                                                if (best != null && seq >= bestSeq) break;
-                                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                                    if (best == null || seq < bestSeq) {
-                                                        best = e;
-                                                        bestSeq = seq;
-                                                    }
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        if (best != null) {
-                                            if (canUseZeroAllocLocal && stream == null) return best;
-                                            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                                            if (stream.offer(best)) return stream.best;
-                                        }
-                                    } else {
-                                        if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                                        if (needTrackingOrder) stream.setUnorderedIndex(idx);
-                                        for (int i = 0; i < members.length; i++) {
-                                            Collection<Entity> tb = idx.rawTypeBucket(members[i]);
-                                            if (tb == null || tb.isEmpty()) continue;
-                                            for (Entity e : tb) {
-                                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                                    if (stream.offer(e)) {
-                                                        stream.setUnorderedIndex(null);
-                                                        return stream.best;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        stream.setUnorderedIndex(null);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if (!requiredTags.isEmpty()) {
-                if (sIdx != null && lb.requiredTagBuckets != null) {
-                    ServerLevelEntityIndex.TagBucket bestTb = null;
-                    int bestSz = Integer.MAX_VALUE;
-                    boolean emptyTag = false;
-                    for (int ti = 0; ti < lb.requiredTagBuckets.length; ti++) {
-                        ServerLevelEntityIndex.TagBucket tb = lb.requiredTagBuckets[ti];
-                        if (tb == null || tb.isEmpty()) {
-                            emptyTag = true;
-                            break;
-                        }
-                        int tsz = tb.size();
-                        if (tsz < bestSz) {
-                            bestSz = tsz;
-                            bestTb = tb;
-                        }
-                    }
-                    if (emptyTag || bestTb == null) {
-                        handled = true;
-                    } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, bestSz,
-                            trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)) {
-                        if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                        if (!isArbitrary && needTrackingOrder) stream.setUnorderedIndex(idx);
-                        boolean ok = tryDriveSingleFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                x, y, z, cs, sb, hoistedObjs, stream);
-                        stream.setUnorderedIndex(null);
-                        if (ok) {
-                            handled = true;
-                            if (stream.done) return stream.best;
-                        }
-                    }
-                    if (!handled && hasSpatial
-                            && shouldPreferSpatialOverBucket(bestSz, sectionVolume, spanX, true, trackedCount)) {
-                        if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                        if (trySpatialStreamSingle(searchLevel, sectionVolume, cs, sb, hoistedObjs, hoistedTm, idx, stream)) {
-                            handled = true;
-                            spatialHandled = true;
-                        }
-                    }
-                    if (!handled) {
-                        Entity[] arr = isArbitrary ? bestTb.orderedEntitiesArray(sIdx) : bestTb.rawEntitiesArray();
-                        int skipFlags = tagDriveSkipFlags(cs);
-                        EntityIndexAccess tieBreakIdx = (!isArbitrary && needTrackingOrder) ? idx : null;
-                        if (arr == null || arr.length == 0) {
-                            handled = true;
-                        } else if (canUseZeroAllocLocal && stream == null) {
-                            if (canUseSimpleTagMaskLoop(cs, hoistedTm)) {
-                                return streamSingleSimpleFromArray(arr, searchLevel, sIdx, x, y, z, cs, hoistedTm, skipFlags, tieBreakIdx);
-                            }
-                            return streamSingleFromArray(arr, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, tieBreakIdx);
-                        } else {
-                            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                            handled = true;
-                            if (tieBreakIdx != null) stream.setUnorderedIndex(tieBreakIdx);
-                            for (int i = 0; i < arr.length; i++) {
-                                Entity e = arr[i];
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                    if (stream.offer(e)) {
-                                        if (tieBreakIdx != null) stream.setUnorderedIndex(null);
-                                        return stream.best;
-                                    }
-                                }
-                            }
-                            if (tieBreakIdx != null) stream.setUnorderedIndex(null);
-                        }
-                    }
-                } else {
-                    boolean directOrdered = isArbitrary && !hasSpatial && holderBucket == null;
-                    Collection<Entity> rawBucket = idx.smallestTagBucket(requiredTags, directOrdered);
-                    if (rawBucket != null) {
-                        if (rawBucket.isEmpty()) {
-                            handled = true;
-                        } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, rawBucket.size(),
-                                trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)) {
-                            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                            if (!isArbitrary && needTrackingOrder) stream.setUnorderedIndex(idx);
-                            boolean ok = tryDriveSingleFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                                    x, y, z, cs, sb, hoistedObjs, stream);
-                            stream.setUnorderedIndex(null);
-                            if (ok) {
-                                handled = true;
-                                if (stream.done) return stream.best;
-                            }
-                        }
-                        if (!handled && hasSpatial
-                                && shouldPreferSpatialOverBucket(rawBucket.size(), sectionVolume, spanX, true, trackedCount)) {
-                            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                            if (trySpatialStreamSingle(searchLevel, sectionVolume, cs, sb, hoistedObjs, hoistedTm, idx, stream)) {
-                                handled = true;
-                                spatialHandled = true;
-                            }
-                        }
-                        if (!handled) {
-                            Collection<Entity> bucket = (isArbitrary && !directOrdered)
-                                    ? idx.smallestTagBucket(requiredTags, true)
-                                    : rawBucket;
-                            if (bucket == null) bucket = rawBucket;
-                            int skipFlags = tagDriveSkipFlags(cs);
-                            EntityIndexAccess tieBreakIdx = (!isArbitrary && needTrackingOrder) ? idx : null;
-                            if (canUseZeroAllocLocal && stream == null) {
-                                return streamSingleFromIterable(bucket, searchLevel, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags, tieBreakIdx);
-                            }
-                            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                            handled = true;
-                            if (tieBreakIdx != null) stream.setUnorderedIndex(tieBreakIdx);
-                            for (Entity e : bucket) {
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs, hoistedTm, skipFlags)) {
-                                    if (stream.offer(e)) {
-                                        if (tieBreakIdx != null) stream.setUnorderedIndex(null);
-                                        return stream.best;
-                                    }
-                                }
-                            }
-                            if (tieBreakIdx != null) stream.setUnorderedIndex(null);
-                        }
-                    }
-                }
-            } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, Integer.MAX_VALUE,
-                    trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, idx)) {
-                if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                if (!isArbitrary && needTrackingOrder) stream.setUnorderedIndex(idx);
-                boolean ok = tryDriveSingleFromHolderBucket(searchLevel, idx, holderBucket, holderIsTeam,
-                        x, y, z, cs, sb, hoistedObjs, stream);
-                stream.setUnorderedIndex(null);
-                if (ok) {
-                    handled = true;
-                    if (stream.done) return stream.best;
-                }
-            }
-            if (!handled && positiveType == null && cs.positiveTypeTagsArr.length == 0
-                    && requiredTags.isEmpty()
-                    && (cs.excludedTypesArr.length > 0 || cs.excludedTypeTagsArr.length > 0)) {
-                EntityIndexAccess.TypeBucket[] buckets = idx.rawTypeBuckets();
-                if (buckets != null) {
-                    int nonExcludedCount = 0;
-                    int nonExcludedTotal = 0;
-                    Collection<Entity> singleBucket = null;
-                    for (int i = 0; i < buckets.length; i++) {
-                        if (!cs.isTypeExcluded(buckets[i].type())) {
-                            int sz = buckets[i].entities().size();
-                            if (sz > 0) {
-                                nonExcludedTotal += sz;
-                                if (++nonExcludedCount == 1) {
-                                    singleBucket = buckets[i].entities();
-                                }
-                            }
-                        }
-                    }
-                    if (nonExcludedTotal == 0) {
-                        handled = true;
-                    } else if (hasSpatial
-                            && shouldUseSpatialWithoutPositiveBucket(cs, sectionVolume, spanX, trackedCount)
-                            && shouldPreferSpatialOverBucket(nonExcludedTotal, sectionVolume, spanX, false, trackedCount)) {
-                        if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                        if (trySpatialStreamSingle(searchLevel, sectionVolume, cs, sb, hoistedObjs, hoistedTm, idx, stream)) {
-                            handled = true;
-                            spatialHandled = true;
-                        }
-                    }
-                    if (!handled) {
-                        if (isArbitrary) {
-                            if (nonExcludedCount <= 1) {
-                                handled = true;
-                                if (singleBucket != null) {
-                                    if (canUseZeroAllocLocal && stream == null) {
-                                        return streamSingleFromIterable(singleBucket, searchLevel, x, y, z, cs, sb, hoistedObjs);
-                                    }
-                                    if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                                    for (Entity e : singleBucket) {
-                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                                            if (stream.offer(e)) return stream.best;
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            handled = true;
-                            if (nonExcludedCount == 1 && singleBucket != null && canUseZeroAllocLocal && stream == null) {
-                                return streamSingleFromIterable(singleBucket, searchLevel, x, y, z, cs, sb, hoistedObjs);
-                            }
-                            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-                            if (needTrackingOrder && nonExcludedCount > 1) stream.setUnorderedIndex(idx);
-                            for (int i = 0; i < buckets.length; i++) {
-                                if (cs.isTypeExcluded(buckets[i].type())) continue;
-                                for (Entity e : buckets[i].entities()) {
-                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                                        if (stream.offer(e)) {
-                                            stream.setUnorderedIndex(null);
-                                            return stream.best;
-                                        }
-                                    }
-                                }
-                            }
-                            stream.setUnorderedIndex(null);
-                        }
-                    }
-                } else if (!hasSpatial || !shouldUseSpatialWithoutPositiveBucket(cs, sectionVolume, spanX, trackedCount)) {
-                    SingleEntityStream s = stream != null ? stream : new SingleEntityStream(plan.sort(), x, y, z, cs);
-                    if (idx.forEachEntityExcludingTypes(
-                            cs.typeExcludedPredicate,
-                            needTrackingOrder,
-                            e -> {
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                                    return !s.offer(e);
-                                }
-                                return true;
-                            })) {
-                        stream = s;
-                        handled = true;
-                    }
-                }
-            }
-        } else if (shouldDriveFromHolderBucket(holderBucket, holderEst, Integer.MAX_VALUE,
-                trackedCount, hasSpatial, sectionVolume, spanX, needTrackingOrder, null)) {
-            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-            if (tryDriveSingleFromHolderBucket(searchLevel, null, holderBucket, holderIsTeam,
-                    x, y, z, cs, sb, hoistedObjs, stream)) {
-                handled = true;
-                if (stream.done) return stream.best;
-            }
-        }
-
-        if (!handled && hasSpatial && shouldUseSpatialWithoutPositiveBucket(cs, sectionVolume, spanX, trackedCount)) {
-            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-            if (trySpatialStreamSingle(searchLevel, sectionVolume, cs, sb, hoistedObjs, hoistedTm, idx, stream)) {
-                handled = true;
-                spatialHandled = true;
-            }
-        }
-
-        if (!handled) {
-            if (canUseZeroAllocLocal && stream == null) {
-                return streamSingleFromIterable(searchLevel.getAllEntities(), searchLevel, x, y, z, cs, sb, hoistedObjs);
-            }
-            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-            for (Entity e : searchLevel.getAllEntities()) {
-                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs, sb, hoistedObjs)) {
-                    if (stream.offer(e)) return stream.best;
-                }
-            }
-        }
-
-        if (!spatialHandled && needsDragonParts) {
-            if (stream == null) stream = new SingleEntityStream(plan.sort(), x, y, z, cs);
-            stream.setUnorderedIndex(null);
-            if (!stream.done) {
-                streamSingleDragonParts(searchLevel, idx, x, y, z, cs, sb, hoistedObjs, stream);
-            }
-        }
-
-        return stream != null ? stream.best : null;
-    }
-
     private static Entity selectSingleFast(
             ServerLevel level,
             Entity exec,
@@ -6307,7 +3633,7 @@ public final class SelectorRuntimeOps {
         }
         ServerScoreboard baseSb = needBoard ? level.getScoreboard() : null;
         Objective[] baseObjs = resolveScoreObjectives(level, baseSb, cs);
-        SingleEntityStream stream = new SingleEntityStream(plan.sort(), ox, oy, oz, cs);
+        SelectorCollectors.SingleEntityStream stream = new SelectorCollectors.SingleEntityStream(plan.sort(), ox, oy, oz, cs);
         int levelOrd = 0;
         for (ServerLevel searchLevel : level.getServer().getAllLevels()) {
             if (plan.sort() == SelectorPlan.SelectorSort.NEAREST && stream.best != null && stream.bestDistSq == 0.0) {
@@ -6368,7 +3694,7 @@ public final class SelectorRuntimeOps {
             //? } else {
             //GameType gt = sp.gameMode.getGameModeForPlayer();
             //? }
-            if (gt == null || (cs.gamemodeAllowedMask & gamemodeBitForType(gt)) == 0) return false;
+            if (gt == null || (cs.gamemodeAllowedMask & SelectorCompiler.gamemodeBitForType(gt)) == 0) return false;
         }
         if (cs.hasLevelFilter) {
             if (!(e instanceof ServerPlayer sp)) return false;
@@ -6576,10 +3902,10 @@ public final class SelectorRuntimeOps {
         }
 
         // 8. NBT and predicate checks (most expensive — always evaluated last)
-        FastNbtFilter[] nbtArr = cs.nbtFiltersArr;
+        SelectorCompiler.FastNbtFilter[] nbtArr = cs.nbtFiltersArr;
         if (nbtArr.length > 0) {
             for (int i = 0; i < nbtArr.length; i++) {
-                FastNbtFilter f = nbtArr[i];
+                SelectorCompiler.FastNbtFilter f = nbtArr[i];
                 boolean hit = f.predicate().test(e);
                 if (f.negated() ? hit : !hit) return false;
             }
@@ -6595,397 +3921,6 @@ public final class SelectorRuntimeOps {
         return true;
     }
 
-    private static List<Entity> finalizeSelection(
-            ArrayList<Entity> matched,
-            SelectorPlan plan,
-            int limit,
-            double x, double y, double z,
-            EntityIndexAccess unorderedIdx
-    ) {
-        int size = matched.size();
-        if (size == 0 || limit <= 0) return List.of();
-        if (size == 1) return matched;
-
-        switch (plan.sort()) {
-            case ARBITRARY -> {
-                if (size > limit) {
-                    matched.subList(limit, size).clear();
-                }
-                return matched;
-            }
-            case RANDOM -> {
-                ThreadLocalRandom rnd = ThreadLocalRandom.current();
-                int k = Math.min(limit, size);
-                int swaps = (k == size) ? (size - 1) : k;
-                for (int i = 0; i < swaps; i++) {
-                    int j = i + rnd.nextInt(size - i);
-                    if (j != i) {
-                        Entity tmp = matched.get(i);
-                        matched.set(i, matched.get(j));
-                        matched.set(j, tmp);
-                    }
-                }
-                if (size > k) {
-                    matched.subList(k, size).clear();
-                }
-                return matched;
-            }
-            case NEAREST, FURTHEST -> {
-                boolean nearest = (plan.sort() == SelectorPlan.SelectorSort.NEAREST);
-                if (limit <= 32 && limit < (size >>> 2)) {
-                    selectTopKByDistance(matched, limit, x, y, z, nearest, unorderedIdx);
-                } else {
-                    sortAndTruncateByDistance(matched, limit, x, y, z, nearest, unorderedIdx);
-                }
-                return matched;
-            }
-        }
-        return matched;
-    }
-
-    private static void selectTopKByDistance(
-            ArrayList<Entity> matched,
-            int k,
-            double x, double y, double z,
-            boolean nearest,
-            EntityIndexAccess unorderedIdx
-    ) {
-        int size = matched.size();
-        Entity[] topE = new Entity[k];
-        double[] topD = new double[k];
-        int filled = 0;
-        if (unorderedIdx == null) {
-            for (int i = 0; i < size; i++) {
-                Entity e = matched.get(i);
-                double d = e.distanceToSqr(x, y, z);
-                if (filled < k) {
-                    int p = filled++;
-                    if (nearest) {
-                        while (p > 0 && d < topD[p - 1]) {
-                            topE[p] = topE[p - 1];
-                            topD[p] = topD[p - 1];
-                            p--;
-                        }
-                    } else {
-                        while (p > 0 && d > topD[p - 1]) {
-                            topE[p] = topE[p - 1];
-                            topD[p] = topD[p - 1];
-                            p--;
-                        }
-                    }
-                    topE[p] = e;
-                    topD[p] = d;
-                } else if (nearest ? (d < topD[k - 1]) : (d > topD[k - 1])) {
-                    int p = k - 1;
-                    if (nearest) {
-                        while (p > 0 && d < topD[p - 1]) {
-                            topE[p] = topE[p - 1];
-                            topD[p] = topD[p - 1];
-                            p--;
-                        }
-                    } else {
-                        while (p > 0 && d > topD[p - 1]) {
-                            topE[p] = topE[p - 1];
-                            topD[p] = topD[p - 1];
-                            p--;
-                        }
-                    }
-                    topE[p] = e;
-                    topD[p] = d;
-                }
-            }
-        } else {
-            // Lazy tie-breaking: allocate long[] and probe trackingOrder ONLY on rare exact distSq ties!
-            long[] topO = null;
-            for (int i = 0; i < size; i++) {
-                Entity e = matched.get(i);
-                double d = e.distanceToSqr(x, y, z);
-                long eo = -1L;
-                if (filled < k) {
-                    int p = filled++;
-                    while (p > 0) {
-                        double prevD = topD[p - 1];
-                        if (nearest ? (d < prevD) : (d > prevD)) {
-                            topE[p] = topE[p - 1];
-                            topD[p] = prevD;
-                            if (topO != null) topO[p] = topO[p - 1];
-                            p--;
-                        } else if (d == prevD) {
-                            if (topO == null) {
-                                topO = new long[k];
-                                Arrays.fill(topO, -1L);
-                            }
-                            if (eo < 0L) eo = trackingOrderOrMax(unorderedIdx, e);
-                            long po = topO[p - 1];
-                            if (po < 0L) {
-                                po = trackingOrderOrMax(unorderedIdx, topE[p - 1]);
-                                topO[p - 1] = po;
-                            }
-                            if (eo < po) {
-                                topE[p] = topE[p - 1];
-                                topD[p] = prevD;
-                                topO[p] = po;
-                                p--;
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    topE[p] = e;
-                    topD[p] = d;
-                    if (topO != null) topO[p] = eo;
-                } else {
-                    double lastD = topD[k - 1];
-                    boolean better;
-                    if (nearest ? (d < lastD) : (d > lastD)) {
-                        better = true;
-                    } else if (d == lastD) {
-                        if (topO == null) {
-                            topO = new long[k];
-                            Arrays.fill(topO, -1L);
-                        }
-                        eo = trackingOrderOrMax(unorderedIdx, e);
-                        long lastO = topO[k - 1];
-                        if (lastO < 0L) {
-                            lastO = trackingOrderOrMax(unorderedIdx, topE[k - 1]);
-                            topO[k - 1] = lastO;
-                        }
-                        better = eo < lastO;
-                    } else {
-                        better = false;
-                    }
-                    if (better) {
-                        int p = k - 1;
-                        while (p > 0) {
-                            double prevD = topD[p - 1];
-                            if (nearest ? (d < prevD) : (d > prevD)) {
-                                topE[p] = topE[p - 1];
-                                topD[p] = prevD;
-                                if (topO != null) topO[p] = topO[p - 1];
-                                p--;
-                            } else if (d == prevD) {
-                                if (topO == null) {
-                                    topO = new long[k];
-                                    Arrays.fill(topO, -1L);
-                                }
-                                if (eo < 0L) eo = trackingOrderOrMax(unorderedIdx, e);
-                                long po = topO[p - 1];
-                                if (po < 0L) {
-                                    po = trackingOrderOrMax(unorderedIdx, topE[p - 1]);
-                                    topO[p - 1] = po;
-                                }
-                                if (eo < po) {
-                                    topE[p] = topE[p - 1];
-                                    topD[p] = prevD;
-                                    topO[p] = po;
-                                    p--;
-                                } else {
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                        topE[p] = e;
-                        topD[p] = d;
-                        if (topO != null) topO[p] = eo;
-                    }
-                }
-            }
-        }
-        for (int i = 0; i < k; i++) {
-            matched.set(i, topE[i]);
-        }
-        if (size > k) {
-            matched.subList(k, size).clear();
-        }
-    }
-
-    private static void sortRangeByTrackingOrder(Entity[] es, int low, int high, EntityIndexAccess idx) {
-        int len = high - low;
-        if (len <= 1) return;
-        long[] orders = new long[len];
-        for (int i = 0; i < len; i++) {
-            orders[i] = trackingOrderOrMax(idx, es[low + i]);
-        }
-        if (len <= 32) {
-            for (int i = 1; i < len; i++) {
-                Entity ke = es[low + i];
-                long ko = orders[i];
-                int j = i - 1;
-                while (j >= 0 && ko < orders[j]) {
-                    es[low + j + 1] = es[low + j];
-                    orders[j + 1] = orders[j];
-                    j--;
-                }
-                es[low + j + 1] = ke;
-                orders[j + 1] = ko;
-            }
-            return;
-        }
-        Entity[] sub = Arrays.copyOfRange(es, low, high);
-        Arrays.sort(sub, (a, b) -> Long.compare(trackingOrderOrMax(idx, a), trackingOrderOrMax(idx, b)));
-        System.arraycopy(sub, 0, es, low, len);
-    }
-
-    private static void sortListRangeByTrackingOrder(ArrayList<Entity> list, int low, int high, EntityIndexAccess idx) {
-        int len = high - low;
-        if (len <= 1) return;
-        long[] orders = new long[len];
-        for (int i = 0; i < len; i++) {
-            orders[i] = trackingOrderOrMax(idx, list.get(low + i));
-        }
-        for (int i = 1; i < len; i++) {
-            Entity ke = list.get(low + i);
-            long ko = orders[i];
-            int j = i - 1;
-            while (j >= 0 && ko < orders[j]) {
-                list.set(low + j + 1, list.get(low + j));
-                orders[j + 1] = orders[j];
-                j--;
-            }
-            list.set(low + j + 1, ke);
-            orders[j + 1] = ko;
-        }
-    }
-
-    private static void sortAndTruncateByDistance(
-            ArrayList<Entity> matched,
-            int limit,
-            double x, double y, double z,
-            boolean nearest,
-            EntityIndexAccess unorderedIdx
-    ) {
-        int size = matched.size();
-        int keep = Math.min(limit, size);
-        double[] dists = new double[size];
-        if (size <= 16) {
-            for (int i = 0; i < size; i++) {
-                dists[i] = matched.get(i).distanceToSqr(x, y, z);
-            }
-            for (int i = 1; i < size; i++) {
-                Entity ke = matched.get(i);
-                double kd = dists[i];
-                int j = i - 1;
-                if (nearest) {
-                    while (j >= 0 && kd < dists[j]) {
-                        matched.set(j + 1, matched.get(j));
-                        dists[j + 1] = dists[j];
-                        j--;
-                    }
-                } else {
-                    while (j >= 0 && kd > dists[j]) {
-                        matched.set(j + 1, matched.get(j));
-                        dists[j + 1] = dists[j];
-                        j--;
-                    }
-                }
-                matched.set(j + 1, ke);
-                dists[j + 1] = kd;
-            }
-            if (unorderedIdx != null) {
-                int i = 0;
-                while (i < keep) {
-                    double d = dists[i];
-                    int end = i + 1;
-                    while (end < size && dists[end] == d) end++;
-                    if (end - i > 1) {
-                        sortListRangeByTrackingOrder(matched, i, end, unorderedIdx);
-                    }
-                    i = end;
-                }
-            }
-            if (size > keep) {
-                matched.subList(keep, size).clear();
-            }
-            return;
-        }
-
-        Entity[] es = new Entity[size];
-        for (int i = 0; i < size; i++) {
-            Entity e = matched.get(i);
-            es[i] = e;
-            dists[i] = e.distanceToSqr(x, y, z);
-        }
-        Entity[] srcE = es.clone();
-        double[] srcD = dists.clone();
-        mergeSortByDist(srcE, srcD, es, dists, 0, size, nearest);
-        if (unorderedIdx != null) {
-            int i = 0;
-            while (i < keep) {
-                double d = dists[i];
-                int end = i + 1;
-                while (end < size && dists[end] == d) end++;
-                if (end - i > 1) {
-                    sortRangeByTrackingOrder(es, i, end, unorderedIdx);
-                }
-                i = end;
-            }
-        }
-        for (int i = 0; i < keep; i++) {
-            matched.set(i, es[i]);
-        }
-        if (size > keep) {
-            matched.subList(keep, size).clear();
-        }
-    }
-
-    private static void mergeSortByDist(
-            Entity[] srcE, double[] srcD,
-            Entity[] dstE, double[] dstD,
-            int low, int high,
-            boolean nearest
-    ) {
-        int len = high - low;
-        if (len <= 16) {
-            for (int i = low + 1; i < high; i++) {
-                Entity ke = dstE[i];
-                double kd = dstD[i];
-                int j = i - 1;
-                if (nearest) {
-                    while (j >= low && kd < dstD[j]) {
-                        dstE[j + 1] = dstE[j];
-                        dstD[j + 1] = dstD[j];
-                        j--;
-                    }
-                } else {
-                    while (j >= low && kd > dstD[j]) {
-                        dstE[j + 1] = dstE[j];
-                        dstD[j + 1] = dstD[j];
-                        j--;
-                    }
-                }
-                dstE[j + 1] = ke;
-                dstD[j + 1] = kd;
-            }
-            return;
-        }
-        int mid = (low + high) >>> 1;
-        mergeSortByDist(dstE, dstD, srcE, srcD, low, mid, nearest);
-        mergeSortByDist(dstE, dstD, srcE, srcD, mid, high, nearest);
-
-        if (nearest ? (srcD[mid - 1] <= srcD[mid]) : (srcD[mid - 1] >= srcD[mid])) {
-            System.arraycopy(srcE, low, dstE, low, len);
-            System.arraycopy(srcD, low, dstD, low, len);
-            return;
-        }
-
-        int p = low, q = mid;
-        for (int out = low; out < high; out++) {
-            if (q >= high || (p < mid && (nearest ? (srcD[p] <= srcD[q]) : (srcD[p] >= srcD[q])))) {
-                dstE[out] = srcE[p];
-                dstD[out] = srcD[p];
-                p++;
-            } else {
-                dstE[out] = srcE[q];
-                dstD[out] = srcD[q];
-                q++;
-            }
-        }
-    }
-
     public static boolean hasAnyEntity(
             ServerLevel level,
             Entity exec,
@@ -6993,60 +3928,7 @@ public final class SelectorRuntimeOps {
             Object selectorPlanObj
     ) {
         CompiledSelector cs = resolveCompiledSelector(level, selectorPlanObj);
-        SelectorPlan plan = cs.plan;
-        if (!cs.fastPath) {
-            return !selectEntitiesCompiled(level, exec, x, y, z, cs, false).isEmpty();
-        }
-        if (cs.effectiveLimit == 0 || cs.impossibleDistance) return false;
-        double ox = cs.hasSelX ? cs.selX : x;
-        double oy = cs.hasSelY ? cs.selY : y;
-        double oz = cs.hasSelZ ? cs.selZ : z;
-        if (plan.base() == SelectorPlan.SelectorBase.SELF) {
-            if (exec == null || (cs.worldLimited && exec.level() != level)) return false;
-            boolean needBoard = cs.scoreFilterObjs.length > 0 || cs.hasTeamFilter;
-            ServerScoreboard sb = (needBoard && level != null) ? level.getScoreboard() : null;
-            Objective[] hoistedObjs = resolveScoreObjectives(level, sb, cs);
-            return hoistedObjs != null && matchesFast(level, exec, ox, oy, oz, cs, sb, hoistedObjs);
-        }
-        if (plan.base() == SelectorPlan.SelectorBase.NAMED_ENTITY) {
-            return findByNameOrUuid(level, plan.namedTarget()) != null;
-        }
-        if (cs.playersOnly) {
-            List<ServerPlayer> players = (cs.worldLimited || level.getServer() == null)
-                    ? level.players()
-                    : level.getServer().getPlayerList().getPlayers();
-            if (players.isEmpty()) return false;
-            boolean needBoard = cs.scoreFilterObjs.length > 0 || cs.hasTeamFilter;
-            ServerScoreboard sb = needBoard ? level.getScoreboard() : null;
-            Objective[] hoistedObjs = resolveScoreObjectives(level, sb, cs);
-            if (hoistedObjs == null) return false;
-            boolean reqAlive = cs.requiresAlive;
-            for (int i = 0, n = players.size(); i < n; i++) {
-                ServerPlayer p = players.get(i);
-                if ((!reqAlive || p.isAlive()) && matchesFast(level, p, ox, oy, oz, cs, sb, hoistedObjs)) return true;
-            }
-            return false;
-        }
-        boolean needBoard = cs.scoreFilterObjs.length > 0 || cs.hasTeamFilter;
-        if (cs.worldLimited || level.getServer() == null) {
-            ServerScoreboard sb = needBoard ? level.getScoreboard() : null;
-            Objective[] hoistedObjs = resolveScoreObjectives(level, sb, cs);
-            if (hoistedObjs == null) return false;
-            return countMatchingEntitiesInLevel(
-                    level, cs.positiveType, plan.requiredTags(), ox, oy, oz, cs, sb, hoistedObjs, 1) > 0;
-        }
-        ServerScoreboard baseSb = needBoard ? level.getScoreboard() : null;
-        Objective[] baseObjs = resolveScoreObjectives(level, baseSb, cs);
-        for (ServerLevel searchLevel : level.getServer().getAllLevels()) {
-            ServerScoreboard curSb = needBoard ? searchLevel.getScoreboard() : null;
-            Objective[] curObjs = (curSb == baseSb) ? baseObjs : resolveScoreObjectives(searchLevel, curSb, cs);
-            if (curObjs == null) continue;
-            if (countMatchingEntitiesInLevel(
-                    searchLevel, cs.positiveType, plan.requiredTags(), ox, oy, oz, cs, curSb, curObjs, 1) > 0) {
-                return true;
-            }
-        }
-        return false;
+        return countEntitiesCapped(level, exec, x, y, z, cs, Math.min(cs.effectiveLimit, 1)) > 0;
     }
 
     public static int countEntities(
@@ -7056,11 +3938,20 @@ public final class SelectorRuntimeOps {
             Object selectorPlanObj
     ) {
         CompiledSelector cs = resolveCompiledSelector(level, selectorPlanObj);
+        return countEntitiesCapped(level, exec, x, y, z, cs, cs.effectiveLimit);
+    }
+
+    private static int countEntitiesCapped(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            CompiledSelector cs,
+            int cap
+    ) {
         SelectorPlan plan = cs.plan;
         if (!cs.fastPath) {
             return selectEntitiesCompiled(level, exec, x, y, z, cs, false).size();
         }
-        int cap = cs.effectiveLimit;
         if (cap == 0 || cs.impossibleDistance) return 0;
         double ox = cs.hasSelX ? cs.selX : x;
         double oy = cs.hasSelY ? cs.selY : y;

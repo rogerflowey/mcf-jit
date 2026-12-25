@@ -99,7 +99,7 @@ public final class ScoreRuntimeOps {
     }
 
     /** Immutable per-slot binding snapshot for lock-free/JMM-safe direct {@link Objective} access. */
-    private record ObjectiveBinding(
+    record ObjectiveBinding(
             ServerScoreboard board,
             long objGen,
             @Nullable Objective obj,
@@ -1676,7 +1676,8 @@ public final class ScoreRuntimeOps {
     }
     private static final Object SINGLE_HOLDER_EMPTY = new Object();
 
-    private static boolean ensureLinkedObjectiveCached(
+    @Nullable
+    private static ObjectiveBinding ensureLinkedObjectiveCached(
             ServerScoreboard sb,
             CachedServerScoreboard csb,
             ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache,
@@ -1684,27 +1685,23 @@ public final class ScoreRuntimeOps {
             long objGen,
             String objName
     ) {
-        if (linked.cachedObjGen == objGen && linked.cachedBoard == sb) {
-            return !linked.cachedAbsent;
+        ObjectiveBinding b = linked.binding;
+        if (b != null && b.objGen() == objGen && b.board() == sb) {
+            return b.obj() != null ? b : null;
         }
         cache.ensureValid(sb, objGen);
         int objIdx = resolveObjectiveSlot(sb, csb, cache, objName);
-        linked.cachedObjGen = -1L;
-        linked.cachedBoard = sb;
         if (objIdx < 0) {
-            linked.cachedObj = null;
-            linked.cachedTracked = false;
-            linked.cachedReadOnly = false;
-            linked.cachedAbsent = true;
-            linked.cachedObjGen = objGen;
-            return false;
+            linked.binding = new ObjectiveBinding(sb, objGen, null, false, false);
+            return null;
         }
-        linked.cachedObj = cache.objectiveCacheAt(objIdx);
-        linked.cachedTracked = cache.isObjectiveTrackedAt(objIdx);
-        linked.cachedReadOnly = cache.isObjectiveReadOnlyAt(objIdx);
-        linked.cachedAbsent = false;
-        linked.cachedObjGen = objGen;
-        return true;
+        ObjectiveBinding rebuilt = new ObjectiveBinding(
+                sb, objGen,
+                cache.objectiveCacheAt(objIdx),
+                cache.isObjectiveTrackedAt(objIdx),
+                cache.isObjectiveReadOnlyAt(objIdx));
+        linked.binding = rebuilt;
+        return rebuilt;
     }
 
     /**
@@ -2002,14 +1999,15 @@ public final class ScoreRuntimeOps {
         final boolean objReadOnly;
         if (csb != null) {
             if (linkedDstSlot != null && dst.objectiveParamName() == null) {
-                if (!ensureLinkedObjectiveCached(sb, csb, cache, linkedDstSlot, objGen, dstObjName)) {
+                ObjectiveBinding dstBinding = ensureLinkedObjectiveCached(sb, csb, cache, linkedDstSlot, objGen, dstObjName);
+                if (dstBinding == null) {
                     state.lastSuccess = false;
                     state.lastResult = 0;
                     return;
                 }
-                obj = linkedDstSlot.cachedObj;
-                objTracked = linkedDstSlot.cachedTracked;
-                objReadOnly = linkedDstSlot.cachedReadOnly;
+                obj = dstBinding.obj();
+                objTracked = dstBinding.tracked();
+                objReadOnly = dstBinding.readOnly();
                 cache.ensureValid(sb, objGen);
             } else {
                 cache.ensureValid(sb, objGen);
@@ -2084,14 +2082,15 @@ public final class ScoreRuntimeOps {
                 rhsReadOnly = objReadOnly;
             } else if (csb != null) {
                 if (linkedRhsSlot != null && rhsScoreSlot.objectiveParamName() == null) {
-                    if (!ensureLinkedObjectiveCached(sb, csb, cache, linkedRhsSlot, objGen, rhsObjName)) {
+                    ObjectiveBinding rhsBinding = ensureLinkedObjectiveCached(sb, csb, cache, linkedRhsSlot, objGen, rhsObjName);
+                    if (rhsBinding == null) {
                         state.lastSuccess = false;
                         state.lastResult = 0;
                         return;
                     }
-                    rhsObj = linkedRhsSlot.cachedObj;
-                    rhsTracked = linkedRhsSlot.cachedTracked;
-                    rhsReadOnly = linkedRhsSlot.cachedReadOnly;
+                    rhsObj = rhsBinding.obj();
+                    rhsTracked = rhsBinding.tracked();
+                    rhsReadOnly = rhsBinding.readOnly();
                 } else {
                     int rhsObjIdx = resolveObjectiveSlot(sb, csb, cache, rhsObjName);
                     if (rhsObjIdx < 0) {

@@ -4,11 +4,9 @@ import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.TurboStats;
 import com.mcfjit.turbo.common.DenseIdList;
 import com.mcfjit.turbo.common.HolderSetBucket;
-import com.mcfjit.turbo.common.SharedCriterionRegistry;
 import com.mcfjit.turbo.common.SharedHolderSetIndex;
 import net.minecraft.advancements.CriterionTrigger;
 import net.minecraft.advancements.criterion.ContextAwarePredicate;
-import net.minecraft.advancements.criterion.EntityPredicate;
 import net.minecraft.advancements.criterion.ItemUsedOnLocationTrigger;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderSet;
@@ -35,36 +33,25 @@ import java.util.Optional;
  * Server-shared inverted index for {@link ItemUsedOnLocationTrigger} ({@code ITEM_USED_ON_BLOCK},
  * {@code PLACED_BLOCK}, {@code ALLAY_DROP_ITEM_ON_BLOCK}) (Battle D1 &amp; Battle D3).
  */
-public final class ItemUsedOnLocationTriggerIndex
-        extends McTriggerIndex<ItemUsedOnLocationTrigger.TriggerInstance> {
+public final class ItemUsedOnLocationTriggerIndex extends SharedBitSetTriggerIndex<
+        ItemUsedOnLocationTrigger.TriggerInstance,
+        ItemUsedOnLocationTriggerIndex.StaticCriterion,
+        ItemUsedOnLocationTriggerIndex.SharedState> {
 
     private static final byte KIND_BLOCK = 1;
     private static final byte KIND_TOOL = 2;
     private static final byte KIND_WILDCARD = 3;
+
+    private static final InstanceMatcher<ItemUsedOnLocationTrigger.TriggerInstance, LootContext, Void> MATCHER =
+            (inst, locCtx, ignored) -> inst.matches(locCtx);
 
     public ItemUsedOnLocationTriggerIndex(String name) {
         super(name);
     }
 
     @Override
-    protected PlayerBucketBase<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> createBucket(
-            PlayerAdvancements player
-    ) {
-        return new PlayerBucket(resolveSharedState(player, SharedState::new));
-    }
-
-    @Override
-    public void clear() {
-        super.clear();
-        clearAllSharedStates();
-    }
-
-    int staticAnalysisCount() {
-        return totalStaticAnalysisCount();
-    }
-
-    int sharedActiveEntryCount() {
-        return totalSharedActiveEntryCount();
+    protected SharedState createSharedState() {
+        return new SharedState();
     }
 
     public boolean dispatch(ServerPlayer player, BlockPos pos, ItemStack stack) {
@@ -73,7 +60,7 @@ public final class ItemUsedOnLocationTriggerIndex
             return false;
         }
         PlayerAdvancements pa = player.getAdvancements();
-        PlayerBucket bucket = getBucket(pa);
+        BitSetPlayerBucket<ItemUsedOnLocationTrigger.TriggerInstance, StaticCriterion, SharedState> bucket = getBucket(pa);
         if (bucket == null || bucket.isEmpty()) {
             return !hasUnindexedVanillaListeners(pa);
         }
@@ -115,59 +102,16 @@ public final class ItemUsedOnLocationTriggerIndex
                 .create(LootContextParamSets.ADVANCEMENT_LOCATION);
         LootContext locContext = new LootContext.Builder(params).create(Optional.empty());
 
-        Object[] metas = shared.registry.rawMetadata();
-        int candidateCount = 0;
-        LootContext playerCtx = null;
         TriggerEvalCache prevCache = TriggerEvalCache.open(level, locContext);
-        List<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> matched = null;
-
         try {
-            for (int pass = 0; pass < 5; pass++) {
-                DenseIdList list = switch (pass) {
-                    case 0 -> blockBucket;
-                    case 1 -> blockPending;
-                    case 2 -> toolBucket;
-                    case 3 -> toolPending;
-                    case 4 -> wild;
-                    default -> null;
-                };
-                if (list == null || list.isEmpty()) continue;
-                int[] ids = list.rawArray();
-                int n = Math.min(list.size(), ids.length);
-                for (int i = 0; i < n; i++) {
-                    int id = ids[i];
-                    if (!active.get(id)) continue;
-                    StaticCriterion sc = (id < metas.length) ? (StaticCriterion) metas[id] : null;
-                    if (sc == null) continue;
-                    candidateCount++;
-                    ItemUsedOnLocationTrigger.TriggerInstance inst = sc.listener.trigger();
-                    if (!inst.matches(locContext)) {
-                        continue;
-                    }
-                    if (sc.hasPlayerPredicate) {
-                        if (playerCtx == null) {
-                            playerCtx = EntityPredicate.createContext(player, player);
-                        }
-                        Optional<ContextAwarePredicate> playerPred = inst.player();
-                        if (playerPred.isPresent() && !playerPred.get().matches(playerCtx)) {
-                            continue;
-                        }
-                    }
-                    if (matched == null) {
-                        matched = new ArrayList<>(2);
-                    }
-                    matched.add(sc.listener);
-                }
-            }
+            dispatchLists(
+                    server, player, pa, bucket,
+                    blockBucket, blockPending, toolBucket, toolPending, wild,
+                    locContext, null,
+                    MATCHER,
+                    false);
         } finally {
             TriggerEvalCache.close(prevCache);
-        }
-
-        TurboStats.recordTriggerDispatch(server, statsSlot(), triggerName(), bucket.totalCount, candidateCount);
-        if (matched != null) {
-            for (int i = 0, n = matched.size(); i < n; i++) {
-                matched.get(i).run(pa);
-            }
         }
         return true;
     }
@@ -180,7 +124,7 @@ public final class ItemUsedOnLocationTriggerIndex
             Block block,
             @Nullable ItemStack stack
     ) {
-        PlayerBucket bucket = getBucket(pa);
+        BitSetPlayerBucket<ItemUsedOnLocationTrigger.TriggerInstance, StaticCriterion, SharedState> bucket = getBucket(pa);
         if (bucket == null || bucket.isEmpty()) return List.of();
         SharedState shared = bucket.shared;
         if (shared.hasPending()) {
@@ -198,44 +142,13 @@ public final class ItemUsedOnLocationTriggerIndex
         return out;
     }
 
-    private static boolean hasAnyActive(@Nullable DenseIdList list, BitSet active) {
-        if (list == null || list.isEmpty()) return false;
-        int[] ids = list.rawArray();
-        int n = Math.min(list.size(), ids.length);
-        for (int i = 0; i < n; i++) {
-            if (active.get(ids[i])) return true;
-        }
-        return false;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static void collectActive(
-            @Nullable DenseIdList list,
-            BitSet active,
-            Object[] listeners,
-            List<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> out
-    ) {
-        if (list == null || list.isEmpty()) return;
-        int[] ids = list.rawArray();
-        int n = Math.min(list.size(), ids.length);
-        for (int i = 0; i < n; i++) {
-            int id = ids[i];
-            if (active.get(id) && id < listeners.length && listeners[id] != null) {
-                out.add((CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>) listeners[id]);
-            }
-        }
-    }
-
-    private static final class StaticCriterion {
-        final CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance> listener;
-        final boolean hasPlayerPredicate;
+    static final class StaticCriterion extends StaticCriterionBase<ItemUsedOnLocationTrigger.TriggerInstance> {
         final @Nullable HolderSet<Block> blocks;
         final @Nullable HolderSet<Item> toolItems;
         byte kind;
 
         StaticCriterion(CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance> listener) {
-            this.listener = listener;
-            this.hasPlayerPredicate = listener.trigger().player().isPresent();
+            super(listener);
             ContextAwarePredicate loc = listener.trigger().location().orElse(null);
             HolderSet<Block> b = PredicateConstraintExtractor.extractRequiredBlocks(loc);
             if (b != null) {
@@ -251,88 +164,33 @@ public final class ItemUsedOnLocationTriggerIndex
         }
     }
 
-    private static final class SharedState implements ServerSharedState {
-        final SharedCriterionRegistry<
-                CriterionKey<ItemUsedOnLocationTrigger.TriggerInstance>,
-                CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>,
-                StaticCriterion> registry = new SharedCriterionRegistry<>();
+    static final class SharedState extends SharedStateBase<ItemUsedOnLocationTrigger.TriggerInstance, StaticCriterion> {
         final SharedHolderSetIndex<Block> byBlock = SharedHolderSetIndex.identityKeyed();
         final SharedHolderSetIndex<Item> byToolItem = SharedHolderSetIndex.identityKeyed();
-        final DenseIdList wildcardIds = new DenseIdList();
-
-        @Override
-        public int staticAnalysisCount() {
-            return registry.staticAnalysisCount();
-        }
-
-        @Override
-        public int sharedActiveEntryCount() {
-            return registry.activeEntryCount();
-        }
-
-        @Override
-        public synchronized void clear() {
-            registry.clear();
-            resetEmpty();
-        }
 
         boolean hasPending() {
             return byBlock.hasPending() || byToolItem.hasPending();
         }
 
-        synchronized int lookupId(CriterionKey<ItemUsedOnLocationTrigger.TriggerInstance> key) {
-            return registry.lookupId(key);
-        }
-
-        synchronized int acquire(
-                CriterionKey<ItemUsedOnLocationTrigger.TriggerInstance> key,
-                CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance> listener
-        ) {
-            return registry.acquire(key, listener, StaticCriterion::new, this::indexStatic);
-        }
-
-        synchronized void release(int id) {
-            registry.release(id, this::evictStatic, this::resetEmpty);
-        }
-
         synchronized void tryResolvePendingTags() {
-            if (byBlock.hasPending()) {
-                byBlock.tryResolvePending(id -> {
-                    StaticCriterion sc = registry.metadata(id);
-                    if (sc != null) {
-                        sc.kind = KIND_WILDCARD;
-                        wildcardIds.addUnchecked(id);
-                    }
-                });
-            }
-            if (byToolItem.hasPending()) {
-                byToolItem.tryResolvePending(id -> {
-                    StaticCriterion sc = registry.metadata(id);
-                    if (sc != null) {
-                        sc.kind = KIND_WILDCARD;
-                        wildcardIds.addUnchecked(id);
-                    }
-                });
-            }
+            resolvePendingIndex(byBlock, sc -> sc.kind = KIND_WILDCARD);
+            resolvePendingIndex(byToolItem, sc -> sc.kind = KIND_WILDCARD);
         }
 
-        @Nullable
-        StaticCriterion meta(int id) {
-            return registry.metadata(id);
+        @Override
+        protected StaticCriterion analyzeStatic(CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance> listener) {
+            return new StaticCriterion(listener);
         }
 
-        private void indexStatic(int id) {
-            StaticCriterion sc = registry.metadata(id);
-            if (sc == null) return;
+        @Override
+        protected void indexStatic(int id, StaticCriterion sc) {
             if (sc.kind == KIND_BLOCK && sc.blocks != null) {
-                var res = byBlock.add(id, holderSetValues(sc.blocks));
-                if (res == HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
+                if (byBlock.add(id, holderSetValues(sc.blocks)) == HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
                     sc.kind = KIND_WILDCARD;
                     wildcardIds.addUnchecked(id);
                 }
             } else if (sc.kind == KIND_TOOL && sc.toolItems != null) {
-                var res = byToolItem.add(id, holderSetValues(sc.toolItems));
-                if (res == HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
+                if (byToolItem.add(id, holderSetValues(sc.toolItems)) == HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
                     sc.kind = KIND_WILDCARD;
                     wildcardIds.addUnchecked(id);
                 }
@@ -342,9 +200,8 @@ public final class ItemUsedOnLocationTriggerIndex
             }
         }
 
-        private void evictStatic(int id) {
-            StaticCriterion sc = registry.metadata(id);
-            if (sc == null) return;
+        @Override
+        protected void evictStatic(int id, StaticCriterion sc) {
             switch (sc.kind) {
                 case KIND_BLOCK -> byBlock.remove(id);
                 case KIND_TOOL -> byToolItem.remove(id);
@@ -352,87 +209,14 @@ public final class ItemUsedOnLocationTriggerIndex
             }
         }
 
-        private void resetEmpty() {
+        @Override
+        protected void clearSubIndices() {
             byBlock.clear();
             byToolItem.clear();
-            wildcardIds.clear();
-        }
-    }
-
-    private static final class PlayerBucket
-            extends PlayerBucketBase<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> {
-
-        private final SharedState shared;
-        final BitSet activeCriteria = new BitSet();
-        int totalCount;
-
-        PlayerBucket(SharedState shared) {
-            this.shared = shared;
         }
 
-        @Override
-        public boolean add(CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance> listener) {
-            CriterionKey<ItemUsedOnLocationTrigger.TriggerInstance> key = new CriterionKey<>(listener);
-            int existingId = shared.lookupId(key);
-            if (existingId >= 0 && activeCriteria.get(existingId)) {
-                return false;
-            }
-            int id = shared.acquire(key, listener);
-            activeCriteria.set(id);
-            totalCount++;
-            return true;
-        }
-
-        @Override
-        public boolean remove(CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance> listener) {
-            int id = shared.lookupId(new CriterionKey<>(listener));
-            if (id < 0 || !activeCriteria.get(id)) {
-                return false;
-            }
-            activeCriteria.clear(id);
-            totalCount--;
-            shared.release(id);
-            return true;
-        }
-
-        @Override public int totalCount() { return totalCount; }
-
-        @Override
-        public int indexedCount() {
-            int c = 0;
-            for (int id = activeCriteria.nextSetBit(0); id >= 0; id = activeCriteria.nextSetBit(id + 1)) {
-                if (shared.byBlock.isBound(id) || shared.byToolItem.isBound(id)) c++;
-            }
-            return c;
-        }
-
-        @Override
-        public int wildcardCount() {
-            int c = 0;
-            for (int id = activeCriteria.nextSetBit(0); id >= 0; id = activeCriteria.nextSetBit(id + 1)) {
-                StaticCriterion sc = shared.meta(id);
-                if (sc != null && sc.kind == KIND_WILDCARD) c++;
-            }
-            return c;
-        }
-
-        @Override
-        public int pendingTagCount() {
-            int c = 0;
-            for (int id = activeCriteria.nextSetBit(0); id >= 0; id = activeCriteria.nextSetBit(id + 1)) {
-                if (shared.byBlock.isPending(id) || shared.byToolItem.isPending(id)) c++;
-            }
-            return c;
-        }
-
-        @Override
-        public void clear() {
-            for (int id = activeCriteria.nextSetBit(0); id >= 0; id = activeCriteria.nextSetBit(id + 1)) {
-                shared.release(id);
-            }
-            activeCriteria.clear();
-            totalCount = 0;
-            super.clear();
-        }
+        @Override protected boolean isIndexed(int id) { return byBlock.isBound(id) || byToolItem.isBound(id); }
+        @Override protected boolean isWildcard(StaticCriterion sc) { return sc.kind == KIND_WILDCARD; }
+        @Override protected boolean isPending(int id) { return byBlock.isPending(id) || byToolItem.isPending(id); }
     }
 }

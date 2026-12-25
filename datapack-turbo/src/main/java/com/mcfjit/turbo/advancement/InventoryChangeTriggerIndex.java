@@ -136,9 +136,7 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
         int full = 0;
         int empty = 0;
         int occupied = 0;
-        LootContext playerCtx = null;
-        TriggerEvalCache prevCache = null;
-        List<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>> matched = null;
+        DispatchMatchState matchState = null;
 
         try {
             for (int pass = 0; pass < 7; pass++) {
@@ -189,28 +187,8 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
                         slotsComputed = true;
                     }
 
-                    InventoryChangeTrigger.TriggerInstance inst = sc.listener.trigger();
-                    if (!inst.matches(inventory, changedStack, full, empty, occupied)) {
-                        continue;
-                    }
-                    if (sc.hasPlayerPredicate) {
-                        if (playerCtx == null) {
-                            playerCtx = EntityPredicate.createContext(player, player);
-                            //? if >=1.21.5 {
-                            prevCache = TriggerEvalCache.open(player.level(), playerCtx);
-                            //? } else {
-                            //prevCache = TriggerEvalCache.open(player.serverLevel(), playerCtx);
-                            //? }
-                        }
-                        Optional<ContextAwarePredicate> playerPred = inst.player();
-                        if (playerPred.isPresent() && !playerPred.get().matches(playerCtx)) {
-                            continue;
-                        }
-                    }
-                    if (matched == null) {
-                        matched = new ArrayList<>(2);
-                    }
-                    matched.add(sc.listener);
+                    matchState = evalCandidateMatch(
+                            matchState, player, inventory, changedStack, full, empty, occupied, sc);
                 }
             }
 
@@ -227,28 +205,9 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
                         StaticCriterion sc = (id < metas.length) ? (StaticCriterion) metas[id] : null;
                         if (sc == null || !sc.isMultiItem) continue;
                         candidateCount++;
-                        InventoryChangeTrigger.TriggerInstance inst = sc.listener.trigger();
-                        if (inventory == null || !inst.matches(inventory, changedStack, full, empty, occupied)) {
-                            continue;
-                        }
-                        if (sc.hasPlayerPredicate) {
-                            if (playerCtx == null) {
-                                playerCtx = EntityPredicate.createContext(player, player);
-                                //? if >=1.21.5 {
-                                prevCache = TriggerEvalCache.open(player.level(), playerCtx);
-                                //? } else {
-                                //prevCache = TriggerEvalCache.open(player.serverLevel(), playerCtx);
-                                //? }
-                            }
-                            Optional<ContextAwarePredicate> playerPred = inst.player();
-                            if (playerPred.isPresent() && !playerPred.get().matches(playerCtx)) {
-                                continue;
-                            }
-                        }
-                        if (matched == null) {
-                            matched = new ArrayList<>(2);
-                        }
-                        matched.add(sc.listener);
+                        if (inventory == null) continue;
+                        matchState = evalCandidateMatch(
+                                matchState, player, inventory, changedStack, full, empty, occupied, sc);
                     }
                 }
 
@@ -292,45 +251,76 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
                             StaticCriterion sc = (id < metas.length) ? (StaticCriterion) metas[id] : null;
                             if (sc == null || !sc.isMultiItem) continue;
                             candidateCount++;
-                            InventoryChangeTrigger.TriggerInstance inst = sc.listener.trigger();
-                            if (!inst.matches(inventory, changedStack, full, empty, occupied)) {
-                                continue;
-                            }
-                            if (sc.hasPlayerPredicate) {
-                                if (playerCtx == null) {
-                                    playerCtx = EntityPredicate.createContext(player, player);
-                                    //? if >=1.21.5 {
-                                    prevCache = TriggerEvalCache.open(player.level(), playerCtx);
-                                    //? } else {
-                                    //prevCache = TriggerEvalCache.open(player.serverLevel(), playerCtx);
-                                    //? }
-                                }
-                                Optional<ContextAwarePredicate> playerPred = inst.player();
-                                if (playerPred.isPresent() && !playerPred.get().matches(playerCtx)) {
-                                    continue;
-                                }
-                            }
-                            if (matched == null) {
-                                matched = new ArrayList<>(2);
-                            }
-                            matched.add(sc.listener);
+                            matchState = evalCandidateMatch(
+                                    matchState, player, inventory, changedStack, full, empty, occupied, sc);
                         }
                     }
                 }
             }
         } finally {
-            if (playerCtx != null) {
-                TriggerEvalCache.close(prevCache);
+            if (matchState != null && matchState.playerCtx != null) {
+                TriggerEvalCache.close(matchState.prevCache);
             }
         }
 
         TurboStats.recordTriggerDispatch(server, statsSlot(), triggerName(), bucket.totalCount, candidateCount);
-        if (matched != null) {
+        if (matchState != null && matchState.matched != null) {
+            List<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>> matched = matchState.matched;
             for (int i = 0, n = matched.size(); i < n; i++) {
                 matched.get(i).run(pa);
             }
         }
         return true;
+    }
+
+    /**
+     * Evaluates a single candidate criterion and lazily initializes {@link DispatchMatchState}
+     * (plus {@code EntityPredicate.createContext} / {@link TriggerEvalCache}) strictly on match,
+     * preserving zero heap allocations on the common miss path.
+     */
+    @Nullable
+    private static DispatchMatchState evalCandidateMatch(
+            @Nullable DispatchMatchState state,
+            ServerPlayer player,
+            @Nullable Inventory inventory,
+            ItemStack changedStack,
+            int full,
+            int empty,
+            int occupied,
+            StaticCriterion sc
+    ) {
+        InventoryChangeTrigger.TriggerInstance inst = sc.listener.trigger();
+        if (!inst.matches(inventory, changedStack, full, empty, occupied)) {
+            return state;
+        }
+        if (state == null) {
+            state = new DispatchMatchState();
+        }
+        if (sc.hasPlayerPredicate) {
+            if (state.playerCtx == null) {
+                state.playerCtx = EntityPredicate.createContext(player, player);
+                //? if >=1.21.5 {
+                state.prevCache = TriggerEvalCache.open(player.level(), state.playerCtx);
+                //? } else {
+                //state.prevCache = TriggerEvalCache.open(player.serverLevel(), state.playerCtx);
+                //? }
+            }
+            Optional<ContextAwarePredicate> playerPred = inst.player();
+            if (playerPred.isPresent() && !playerPred.get().matches(state.playerCtx)) {
+                return state;
+            }
+        }
+        if (state.matched == null) {
+            state.matched = new ArrayList<>(2);
+        }
+        state.matched.add(sc.listener);
+        return state;
+    }
+
+    private static final class DispatchMatchState {
+        @Nullable LootContext playerCtx;
+        @Nullable TriggerEvalCache prevCache;
+        @Nullable List<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>> matched;
     }
 
     @Nullable
