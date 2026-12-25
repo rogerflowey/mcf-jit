@@ -1,6 +1,7 @@
 package com.mcfjit.jit.codegen;
 
 import com.mcfjit.ir.lower.LoweredFunction;
+import com.mcfjit.ir.lower.NonPropLoopAnalyzer;
 import com.mcfjit.ir.model.ConstPool;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.pass.ClusterPlanner;
@@ -182,7 +183,7 @@ public final class ClusterBytecodeCompiler {
             Set<Integer> knownNonProp = nonPropLoopIdsByMember != null
                     ? nonPropLoopIdsByMember.getOrDefault(mid, Set.of())
                     : Set.of();
-            Map<Integer, int[]> nonPropMap = McfBytecodeCompiler.computeNonPropLoopsFromLowered(lf, knownNonProp);
+            Map<Integer, int[]> nonPropMap = NonPropLoopAnalyzer.computeNonPropLoopsFromLowered(lf, knownNonProp);
             nonPropMaps[i] = nonPropMap;
 
             String entryName = "fn$" + i;

@@ -424,7 +424,7 @@ public final class ExprBytecodeEmitter {
         }
 
         if (desc.needsMacroContext()) {
-            emitMacroArgsOrNull(c, McfBytecodeCompiler.opDescCallNeedsMacroArray(desc, args));
+            emitMacroArgsOrNull(c, FusedMacroBytecodeCompiler.opDescCallNeedsMacroArray(desc, args));
             emitParamNamesOrEmpty(c);
         }
 
@@ -1105,7 +1105,7 @@ public final class ExprBytecodeEmitter {
             mv.visitVarInsn(DLOAD, c.ySlot());
             mv.visitVarInsn(DLOAD, c.zSlot());
             emitConst(c, c.pool().add(nt.template()), "Ljava/lang/Object;");
-            emitMacroArgsOrNull(c, McfBytecodeCompiler.payloadNeedsMacroArray(nt.template()));
+            emitMacroArgsOrNull(c, FusedMacroBytecodeCompiler.payloadNeedsMacroArray(nt.template()));
             int pCid = c.paramNamesConstId();
             if (pCid >= 0) {
                 emitConst(c, pCid, "Ljava/lang/Object;");
@@ -1472,7 +1472,7 @@ public final class ExprBytecodeEmitter {
             mv.visitVarInsn(ALOAD, c.levelSlot());
             emitConst(c, c.pool().add(st.ns()), "Ljava/lang/Object;");
             emitConst(c, c.pool().add(st.path()), "Ljava/lang/Object;");
-            emitMacroArgsOrNull(c, McfBytecodeCompiler.payloadNeedsMacroArray(st.path()));
+            emitMacroArgsOrNull(c, FusedMacroBytecodeCompiler.payloadNeedsMacroArray(st.path()));
             emitParamNamesOrEmpty(c);
             RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.STORAGE_EXISTS);
         } else if (loc instanceof StateLoc.EntityPath ep) {
@@ -1483,8 +1483,8 @@ public final class ExprBytecodeEmitter {
             mv.visitVarInsn(DLOAD, c.zSlot());
             emitConst(c, c.pool().add(ep.entity()), "Ljava/lang/Object;");
             emitConst(c, c.pool().add(ep.path()), "Ljava/lang/Object;");
-            emitMacroArgsOrNull(c, McfBytecodeCompiler.payloadNeedsMacroArray(ep.entity())
-                    || McfBytecodeCompiler.payloadNeedsMacroArray(ep.path()));
+            emitMacroArgsOrNull(c, FusedMacroBytecodeCompiler.payloadNeedsMacroArray(ep.entity())
+                    || FusedMacroBytecodeCompiler.payloadNeedsMacroArray(ep.path()));
             emitParamNamesOrEmpty(c);
             RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.ENTITY_DATA_EXISTS);
         } else {

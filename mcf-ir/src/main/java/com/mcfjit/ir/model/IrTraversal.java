@@ -1,13 +1,9 @@
 package com.mcfjit.ir.model;
 
-import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
-import java.util.function.UnaryOperator;
 
 /**
  * Exhaustive Java 21 pattern-matching traversal &amp; rewriting utilities over all {@code sealed}
@@ -35,8 +31,7 @@ public final class IrTraversal {
         }
     }
 
-    /** Visits every {@link Expr} directly owned by {@code op} (recursively traversing sub-expressions). */
-    public static void forEachExprInOp(IrOp op, Consumer<Expr> visitor) {
+    private static void forEachExprInOp(IrOp op, Consumer<Expr> visitor) {
         switch (op) {
             case IrOp.If g -> forEachExpr(g.cond(), visitor);
             case IrOp.Switch sw -> forEachExpr(sw.scrutinee(), visitor);
@@ -170,7 +165,7 @@ public final class IrTraversal {
         });
     }
 
-    public static void forEachStateLocInNbt(NbtValueExpr nbt, Consumer<StateLoc> visitor) {
+    private static void forEachStateLocInNbt(NbtValueExpr nbt, Consumer<StateLoc> visitor) {
         forEachNbtExpr(nbt, n -> {
             switch (n) {
                 case NbtValueExpr.FromStorage fs -> visitor.accept(new StateLoc.Storage(fs.ns(), fs.path()));
@@ -189,7 +184,7 @@ public final class IrTraversal {
         });
     }
 
-    public static void forEachStateLocInCallee(Callee callee, Consumer<StateLoc> visitor) {
+    private static void forEachStateLocInCallee(Callee callee, Consumer<StateLoc> visitor) {
         switch (callee) {
             case Callee.Direct ignored -> {}
             case Callee.Tag ignored -> {}
@@ -450,164 +445,14 @@ public final class IrTraversal {
         return max[0];
     }
 
-    // ---- Exhaustive Alpha-Renaming ----
+    // ---- Exhaustive Alpha-Renaming & Entity-Local Rewriting (delegated to IrRewriter) ----
 
     public static Region renameLocal(Region region, int fromId, int toId) {
-        if (fromId == toId) return region;
-        List<IrOp> out = new ArrayList<>(region.ops().size());
-        boolean changed = false;
-        for (IrOp op : region.ops()) {
-            IrOp renamed = renameOp(op, fromId, toId);
-            if (renamed != op) changed = true;
-            out.add(renamed);
-        }
-        return changed ? new Region(out) : region;
-    }
-
-    public static IrOp renameOp(IrOp op, int fromId, int toId) {
-        return switch (op) {
-            case IrOp.If g -> new IrOp.If(
-                    renameExpr(g.cond(), fromId, toId),
-                    renameLocal(g.thenBody(), fromId, toId),
-                    renameLocal(g.elseBody(), fromId, toId),
-                    g.countsQuota(), g.sourceLine());
-            case IrOp.Switch sw -> new IrOp.Switch(
-                    renameExpr(sw.scrutinee(), fromId, toId),
-                    sw.cases().stream().map(c -> new IrOp.SwitchCase(c.key(), renameLocal(c.body(), fromId, toId))).toList(),
-                    renameLocal(sw.defaultBody(), fromId, toId),
-                    sw.sourceLine());
-            case IrOp.Loop l -> new IrOp.Loop(renameLocal(l.body(), fromId, toId),
-                    l.quotaWeight(), l.propagateReturn(), l.sourceLine());
-            case IrOp.LoopControl lc -> lc;
-            case IrOp.Return r -> new IrOp.Return(
-                    r.value() != null ? renameExpr(r.value(), fromId, toId) : null,
-                    r.isFail(), r.isRunWrapper(),
-                    r.isRunWrapper() ? renameLocal(r.runBody(), fromId, toId) : Region.EMPTY,
-                    r.sourceLine());
-            case IrOp.ForEachEntity f -> new IrOp.ForEachEntity(
-                    f.selector(), f.relation(), f.elemLocal(),
-                    f.elemLocal() == fromId ? f.body() : renameLocal(f.body(), fromId, toId),
-                    f.sourceLine());
-            case IrOp.CaptureResult cr -> new IrOp.CaptureResult(
-                    cr.mode(), renameLoc(cr.sink(), fromId, toId), cr.numericType(), cr.scale(),
-                    renameLocal(cr.body(), fromId, toId), cr.sourceLine());
-            case IrOp.WriteState ws -> new IrOp.WriteState(
-                    renameLoc(ws.target(), fromId, toId),
-                    renameExpr(ws.value(), fromId, toId),
-                    ws.countsQuota(), ws.sourceLine(), ws.ensurePresentSrc());
-            case IrOp.Call c -> new IrOp.Call(
-                    renameCallee(c.target(), fromId, toId),
-                    c.args().stream().map(a -> renameExpr(a, fromId, toId)).toList(),
-                    c.callSiteId(), c.sourceLine());
-            case IrOp.Intrinsic intr -> new IrOp.Intrinsic(
-                    intr.desc(),
-                    intr.args().stream().map(a -> renameExpr(a, fromId, toId)).toList(),
-                    intr.dstLocal() == fromId ? toId : intr.dstLocal(),
-                    intr.sourceLine());
-        };
-    }
-
-    public static StateLoc renameLoc(StateLoc loc, int fromId, int toId) {
-        return switch (loc) {
-            case StateLoc.Local l -> l.id() == fromId ? new StateLoc.Local(toId, l.type()) : l;
-            case StateLoc.EntityField ef -> new StateLoc.EntityField(renameEntityRef(ef.entity(), fromId, toId), ef.field());
-            case StateLoc.EntityTag et -> new StateLoc.EntityTag(renameEntityRef(et.entity(), fromId, toId), et.tag());
-            case StateLoc.EntityPath ep -> new StateLoc.EntityPath(renameEntityRef(ep.entity(), fromId, toId), ep.path());
-            case StateLoc.Ctx ignored -> loc;
-            case StateLoc.Score ignored -> loc;
-            case StateLoc.Storage ignored -> loc;
-            case StateLoc.Block ignored -> loc;
-            case StateLoc.BlockPath ignored -> loc;
-            case StateLoc.Bossbar ignored -> loc;
-        };
-    }
-
-    public static EntityRef renameEntityRef(EntityRef ref, int fromId, int toId) {
-        if (ref == null) return null;
-        return switch (ref) {
-            case EntityRef.EntityLocal el -> el.localIndex() == fromId
-                    ? new EntityRef.EntityLocal(toId, el.isSelfEntity()) : el;
-            case EntityRef.Self ignored -> ref;
-            case EntityRef.SingleSelector ignored -> ref;
-            case EntityRef.MacroEntity ignored -> ref;
-        };
-    }
-
-    public static Callee renameCallee(Callee callee, int fromId, int toId) {
-        return switch (callee) {
-            case Callee.Direct ignored -> callee;
-            case Callee.Tag ignored -> callee;
-            case Callee.TagMacro tm -> tm.argEntityTarget() == null ? tm
-                    : new Callee.TagMacro(tm.tagId(), tm.boundArgNames(),
-                            tm.argStorageNs(), tm.argStoragePath(),
-                            renameEntityRef(tm.argEntityTarget(), fromId, toId), tm.argEntityPath(),
-                            tm.argBlockPos(), tm.argBlockPath());
-            case Callee.ParamMacro pm -> pm.argEntityTarget() == null ? pm
-                    : new Callee.ParamMacro(pm.target(), pm.boundArgNames(),
-                            pm.argStorageNs(), pm.argStoragePath(),
-                            renameEntityRef(pm.argEntityTarget(), fromId, toId), pm.argEntityPath());
-            case Callee.DynamicMacro dm -> dm.argEntityTarget() == null ? dm
-                    : new Callee.DynamicMacro(dm.target(), dm.inlineArgNames(),
-                            dm.argStorageNs(), dm.argStoragePath(),
-                            renameEntityRef(dm.argEntityTarget(), fromId, toId), dm.argEntityPath());
-            case Callee.DynamicTarget dt -> dt.argEntityTarget() == null ? dt
-                    : new Callee.DynamicTarget(dt.targetTemplate(), dt.boundArgNames(),
-                            dt.argStorageNs(), dt.argStoragePath(),
-                            renameEntityRef(dt.argEntityTarget(), fromId, toId), dt.argEntityPath(),
-                            dt.argBlockPos(), dt.argBlockPath(), dt.rawFallbackTemplate());
-        };
-    }
-
-    public static NbtValueExpr renameNbtExpr(NbtValueExpr nbt, int fromId, int toId) {
-        if (nbt == null) return null;
-        return switch (nbt) {
-            case NbtValueExpr.Literal ignored -> nbt;
-            case NbtValueExpr.FromStorage ignored -> nbt;
-            case NbtValueExpr.FromBlock ignored -> nbt;
-            case NbtValueExpr.MacroParam ignored -> nbt;
-            case NbtValueExpr.None ignored -> nbt;
-            case NbtValueExpr.FromEntity fe -> new NbtValueExpr.FromEntity(
-                    renameEntityRef(fe.target(), fromId, toId), fe.path());
-            case NbtValueExpr.StringSlice ss -> new NbtValueExpr.StringSlice(
-                    renameNbtExpr(ss.source(), fromId, toId),
-                    renameExpr(ss.start(), fromId, toId),
-                    renameExpr(ss.end(), fromId, toId));
-            case NbtValueExpr.MacroTemplateCompound c -> {
-                Map<String, NbtValueExpr> next = new LinkedHashMap<>();
-                for (var e : c.entries().entrySet()) {
-                    next.put(e.getKey(), renameNbtExpr(e.getValue(), fromId, toId));
-                }
-                yield new NbtValueExpr.MacroTemplateCompound(next);
-            }
-            case NbtValueExpr.MacroTemplateList l -> new NbtValueExpr.MacroTemplateList(
-                    l.elements().stream().map(e -> renameNbtExpr(e, fromId, toId)).toList());
-        };
+        return IrRewriter.renameLocal(fromId, toId).rewriteRegion(region);
     }
 
     public static Expr renameExpr(Expr expr, int fromId, int toId) {
-        if (expr == null) return null;
-        return switch (expr) {
-            case Expr.Load ld -> new Expr.Load(renameLoc(ld.loc(), fromId, toId), ld.type());
-            case Expr.HasState hs -> new Expr.HasState(renameLoc(hs.loc(), fromId, toId));
-            case Expr.Const c -> {
-                if (c.value() instanceof EntityRef ref) yield Expr.Const.ofObj(renameEntityRef(ref, fromId, toId));
-                if (c.value() instanceof NbtValueExpr nbt) yield Expr.Const.ofObj(renameNbtExpr(nbt, fromId, toId));
-                if (c.value() instanceof Expr embedded) yield Expr.Const.ofObj(renameExpr(embedded, fromId, toId));
-                if (c.value() instanceof Callee callee) {
-                    Callee nc = renameCallee(callee, fromId, toId);
-                    yield nc == callee ? c : Expr.Const.ofObj(nc);
-                }
-                yield c;
-            }
-            case Expr.NbtTemplate nt -> new Expr.NbtTemplate(renameNbtExpr(nt.template(), fromId, toId));
-            case Expr.MacroArg ignored -> expr;
-            case Expr.Unary ignored -> expr.mapChildren(child -> renameExpr(child, fromId, toId));
-            case Expr.Binary ignored -> expr.mapChildren(child -> renameExpr(child, fromId, toId));
-            case Expr.InRange ignored -> expr.mapChildren(child -> renameExpr(child, fromId, toId));
-            case Expr.LocalDir ignored -> expr.mapChildren(child -> renameExpr(child, fromId, toId));
-            case Expr.Vec3 ignored -> expr.mapChildren(child -> renameExpr(child, fromId, toId));
-            case Expr.Query ignored -> expr.mapChildren(child -> renameExpr(child, fromId, toId));
-        };
+        return IrRewriter.renameLocal(fromId, toId).rewriteExpr(expr);
     }
 
     /**
@@ -616,228 +461,14 @@ public final class IrTraversal {
      * {@code ForEachEntity(@s, elemLocal, body)} scopes where {@code CTX_EXECUTOR} is invariant).
      */
     public static Region replaceEntityLocalWithSelf(Region region, int elemLocal) {
-        List<IrOp> out = new ArrayList<>(region.ops().size());
-        boolean changed = false;
-        for (IrOp op : region.ops()) {
-            IrOp updated = replaceEntityLocalWithSelfOp(op, elemLocal);
-            if (updated != op) changed = true;
-            out.add(updated);
-        }
-        return changed ? new Region(out) : region;
-    }
-
-    public static IrOp replaceEntityLocalWithSelfOp(IrOp op, int elemLocal) {
-        return switch (op) {
-            case IrOp.If g -> new IrOp.If(
-                    replaceEntityLocalWithSelfExpr(g.cond(), elemLocal),
-                    replaceEntityLocalWithSelf(g.thenBody(), elemLocal),
-                    replaceEntityLocalWithSelf(g.elseBody(), elemLocal),
-                    g.countsQuota(), g.sourceLine());
-            case IrOp.Switch sw -> new IrOp.Switch(
-                    replaceEntityLocalWithSelfExpr(sw.scrutinee(), elemLocal),
-                    sw.cases().stream()
-                            .map(c -> new IrOp.SwitchCase(c.key(), replaceEntityLocalWithSelf(c.body(), elemLocal)))
-                            .toList(),
-                    replaceEntityLocalWithSelf(sw.defaultBody(), elemLocal),
-                    sw.sourceLine());
-            case IrOp.Loop l -> new IrOp.Loop(
-                    replaceEntityLocalWithSelf(l.body(), elemLocal),
-                    l.quotaWeight(), l.propagateReturn(), l.sourceLine());
-            case IrOp.LoopControl lc -> lc;
-            case IrOp.Return r -> new IrOp.Return(
-                    r.value() != null ? replaceEntityLocalWithSelfExpr(r.value(), elemLocal) : null,
-                    r.isFail(), r.isRunWrapper(),
-                    r.isRunWrapper() ? replaceEntityLocalWithSelf(r.runBody(), elemLocal) : Region.EMPTY,
-                    r.sourceLine());
-            case IrOp.ForEachEntity f -> new IrOp.ForEachEntity(
-                    f.selector(), f.relation(), f.elemLocal(),
-                    f.elemLocal() == elemLocal ? f.body() : replaceEntityLocalWithSelf(f.body(), elemLocal),
-                    f.sourceLine());
-            case IrOp.CaptureResult cr -> new IrOp.CaptureResult(
-                    cr.mode(),
-                    replaceEntityLocalWithSelfLoc(cr.sink(), elemLocal),
-                    cr.numericType(), cr.scale(),
-                    replaceEntityLocalWithSelf(cr.body(), elemLocal),
-                    cr.sourceLine());
-            case IrOp.WriteState ws -> new IrOp.WriteState(
-                    replaceEntityLocalWithSelfLoc(ws.target(), elemLocal),
-                    replaceEntityLocalWithSelfExpr(ws.value(), elemLocal),
-                    ws.countsQuota(), ws.sourceLine(), ws.ensurePresentSrc());
-            case IrOp.Call c -> new IrOp.Call(
-                    replaceEntityLocalWithSelfCallee(c.target(), elemLocal),
-                    c.args().stream().map(a -> replaceEntityLocalWithSelfExpr(a, elemLocal)).toList(),
-                    c.callSiteId(), c.sourceLine());
-            case IrOp.Intrinsic intr -> new IrOp.Intrinsic(
-                    intr.desc(),
-                    intr.args().stream().map(a -> replaceEntityLocalWithSelfExpr(a, elemLocal)).toList(),
-                    intr.dstLocal(), intr.sourceLine());
-        };
-    }
-
-    public static StateLoc replaceEntityLocalWithSelfLoc(StateLoc loc, int elemLocal) {
-        return switch (loc) {
-            case StateLoc.EntityField ef -> {
-                EntityRef nr = replaceEntityLocalWithSelfRef(ef.entity(), elemLocal);
-                yield nr == ef.entity() ? ef : new StateLoc.EntityField(nr, ef.field());
-            }
-            case StateLoc.EntityTag et -> {
-                EntityRef nr = replaceEntityLocalWithSelfRef(et.entity(), elemLocal);
-                yield nr == et.entity() ? et : new StateLoc.EntityTag(nr, et.tag());
-            }
-            case StateLoc.EntityPath ep -> {
-                EntityRef nr = replaceEntityLocalWithSelfRef(ep.entity(), elemLocal);
-                yield nr == ep.entity() ? ep : new StateLoc.EntityPath(nr, ep.path());
-            }
-            case StateLoc.Local ignored -> loc;
-            case StateLoc.Ctx ignored -> loc;
-            case StateLoc.Score ignored -> loc;
-            case StateLoc.Storage ignored -> loc;
-            case StateLoc.Block ignored -> loc;
-            case StateLoc.BlockPath ignored -> loc;
-            case StateLoc.Bossbar ignored -> loc;
-        };
-    }
-
-    public static EntityRef replaceEntityLocalWithSelfRef(EntityRef ref, int elemLocal) {
-        if (ref == null) return null;
-        return switch (ref) {
-            case EntityRef.EntityLocal el -> el.localIndex() == elemLocal ? EntityRef.SELF : el;
-            case EntityRef.Self ignored -> ref;
-            case EntityRef.SingleSelector ignored -> ref;
-            case EntityRef.MacroEntity ignored -> ref;
-        };
-    }
-
-    public static Callee replaceEntityLocalWithSelfCallee(Callee callee, int elemLocal) {
-        return switch (callee) {
-            case Callee.Direct ignored -> callee;
-            case Callee.Tag ignored -> callee;
-            case Callee.TagMacro tm -> {
-                if (tm.argEntityTarget() == null) yield tm;
-                EntityRef nr = replaceEntityLocalWithSelfRef(tm.argEntityTarget(), elemLocal);
-                yield nr == tm.argEntityTarget() ? tm
-                        : new Callee.TagMacro(tm.tagId(), tm.boundArgNames(),
-                                tm.argStorageNs(), tm.argStoragePath(),
-                                nr, tm.argEntityPath(),
-                                tm.argBlockPos(), tm.argBlockPath());
-            }
-            case Callee.ParamMacro pm -> {
-                if (pm.argEntityTarget() == null) yield pm;
-                EntityRef nr = replaceEntityLocalWithSelfRef(pm.argEntityTarget(), elemLocal);
-                yield nr == pm.argEntityTarget() ? pm
-                        : new Callee.ParamMacro(pm.target(), pm.boundArgNames(),
-                                pm.argStorageNs(), pm.argStoragePath(),
-                                nr, pm.argEntityPath());
-            }
-            case Callee.DynamicMacro dm -> {
-                if (dm.argEntityTarget() == null) yield dm;
-                EntityRef nr = replaceEntityLocalWithSelfRef(dm.argEntityTarget(), elemLocal);
-                yield nr == dm.argEntityTarget() ? dm
-                        : new Callee.DynamicMacro(dm.target(), dm.inlineArgNames(),
-                                dm.argStorageNs(), dm.argStoragePath(),
-                                nr, dm.argEntityPath());
-            }
-            case Callee.DynamicTarget dt -> {
-                if (dt.argEntityTarget() == null) yield dt;
-                EntityRef nr = replaceEntityLocalWithSelfRef(dt.argEntityTarget(), elemLocal);
-                yield nr == dt.argEntityTarget() ? dt
-                        : new Callee.DynamicTarget(dt.targetTemplate(), dt.boundArgNames(),
-                                dt.argStorageNs(), dt.argStoragePath(),
-                                nr, dt.argEntityPath(),
-                                dt.argBlockPos(), dt.argBlockPath(),
-                                dt.rawFallbackTemplate());
-            }
-        };
-    }
-
-    public static NbtValueExpr replaceEntityLocalWithSelfNbt(NbtValueExpr nbt, int elemLocal) {
-        if (nbt == null) return null;
-        return switch (nbt) {
-            case NbtValueExpr.Literal ignored -> nbt;
-            case NbtValueExpr.FromStorage ignored -> nbt;
-            case NbtValueExpr.FromBlock ignored -> nbt;
-            case NbtValueExpr.MacroParam ignored -> nbt;
-            case NbtValueExpr.None ignored -> nbt;
-            case NbtValueExpr.FromEntity fe -> {
-                EntityRef nr = replaceEntityLocalWithSelfRef(fe.target(), elemLocal);
-                yield nr == fe.target() ? fe : new NbtValueExpr.FromEntity(nr, fe.path());
-            }
-            case NbtValueExpr.StringSlice ss -> new NbtValueExpr.StringSlice(
-                    replaceEntityLocalWithSelfNbt(ss.source(), elemLocal),
-                    replaceEntityLocalWithSelfExpr(ss.start(), elemLocal),
-                    replaceEntityLocalWithSelfExpr(ss.end(), elemLocal));
-            case NbtValueExpr.MacroTemplateCompound c -> {
-                Map<String, NbtValueExpr> next = new LinkedHashMap<>();
-                for (var e : c.entries().entrySet()) {
-                    next.put(e.getKey(), replaceEntityLocalWithSelfNbt(e.getValue(), elemLocal));
-                }
-                yield new NbtValueExpr.MacroTemplateCompound(next);
-            }
-            case NbtValueExpr.MacroTemplateList l -> new NbtValueExpr.MacroTemplateList(
-                    l.elements().stream().map(e -> replaceEntityLocalWithSelfNbt(e, elemLocal)).toList());
-        };
+        return IrRewriter.replaceEntityLocalWithSelf(elemLocal).rewriteRegion(region);
     }
 
     public static Expr replaceEntityLocalWithSelfExpr(Expr expr, int elemLocal) {
-        if (expr == null) return null;
-        return switch (expr) {
-            case Expr.Load ld -> {
-                if (ld.loc() instanceof StateLoc.Local l && l.id() == elemLocal) {
-                    yield new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY);
-                }
-                StateLoc nl = replaceEntityLocalWithSelfLoc(ld.loc(), elemLocal);
-                yield nl == ld.loc() ? ld : new Expr.Load(nl, ld.type());
-            }
-            case Expr.HasState hs -> {
-                if (hs.loc() instanceof StateLoc.Local l && l.id() == elemLocal) {
-                    yield new Expr.Unary(Expr.UnaryOp.NOT_NULL,
-                            new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY), ValueType.BOOL);
-                }
-                StateLoc nl = replaceEntityLocalWithSelfLoc(hs.loc(), elemLocal);
-                yield nl == hs.loc() ? hs : new Expr.HasState(nl);
-            }
-            case Expr.Const c -> {
-                if (c.value() instanceof EntityRef ref) {
-                    EntityRef nr = replaceEntityLocalWithSelfRef(ref, elemLocal);
-                    yield nr == ref ? c : Expr.Const.ofObj(nr);
-                }
-                if (c.value() instanceof NbtValueExpr nbt) {
-                    yield Expr.Const.ofObj(replaceEntityLocalWithSelfNbt(nbt, elemLocal));
-                }
-                if (c.value() instanceof Expr embedded) {
-                    yield Expr.Const.ofObj(replaceEntityLocalWithSelfExpr(embedded, elemLocal));
-                }
-                if (c.value() instanceof Callee callee) {
-                    Callee nc = replaceEntityLocalWithSelfCallee(callee, elemLocal);
-                    yield nc == callee ? c : Expr.Const.ofObj(nc);
-                }
-                yield c;
-            }
-            case Expr.NbtTemplate nt -> new Expr.NbtTemplate(replaceEntityLocalWithSelfNbt(nt.template(), elemLocal));
-            case Expr.MacroArg ignored -> expr;
-            case Expr.Unary ignored -> expr.mapChildren(child -> replaceEntityLocalWithSelfExpr(child, elemLocal));
-            case Expr.Binary ignored -> expr.mapChildren(child -> replaceEntityLocalWithSelfExpr(child, elemLocal));
-            case Expr.InRange ignored -> expr.mapChildren(child -> replaceEntityLocalWithSelfExpr(child, elemLocal));
-            case Expr.LocalDir ignored -> expr.mapChildren(child -> replaceEntityLocalWithSelfExpr(child, elemLocal));
-            case Expr.Vec3 ignored -> expr.mapChildren(child -> replaceEntityLocalWithSelfExpr(child, elemLocal));
-            case Expr.Query ignored -> expr.mapChildren(child -> replaceEntityLocalWithSelfExpr(child, elemLocal));
-        };
+        return IrRewriter.replaceEntityLocalWithSelf(elemLocal).rewriteExpr(expr);
     }
 
     // ---- Fine-Grained Scoreboard Dummy-Objective Assumption Collector ----
-
-    /**
-     * Collects every scoreboard objective name that {@code pack} may rely upon as
-     * {@link ObjectiveKind#DUMMY} during lifting, optimization, or codegen (fine-grained deopt).
-     */
-    public static Set<String> collectAssumedDummyObjectives(IrPack pack) {
-        if (pack == null) return Set.of();
-        Set<String> out = new HashSet<>();
-        for (IrFunction fn : pack.functions().values()) {
-            collectAssumedDummyObjectivesInto(fn, pack, out);
-        }
-        return out.isEmpty() ? Set.of() : Set.copyOf(out);
-    }
 
     /**
      * Collects every scoreboard objective name assumed to be {@link ObjectiveKind#DUMMY} by
@@ -894,16 +525,6 @@ public final class IrTraversal {
             IrFunction dep = pack.function(id);
             if (dep != null) queue.add(dep);
         }
-    }
-
-    /**
-     * Collects every scoreboard objective name that {@code fn} assumes to be {@link ObjectiveKind#DUMMY}.
-     */
-    public static Set<String> collectAssumedDummyObjectives(IrFunction fn, IrPack packOrNull) {
-        if (fn == null) return Set.of();
-        Set<String> out = new HashSet<>();
-        collectAssumedDummyObjectivesInto(fn, packOrNull, out);
-        return out.isEmpty() ? Set.of() : Set.copyOf(out);
     }
 
     private static void collectAssumedDummyObjectivesInto(IrFunction fn, IrPack pack, Set<String> out) {

@@ -428,7 +428,8 @@ final class CfgMethodOutliner {
         cw.visitSource(lf.sourceFile(), null);
         if (prologueSpec != null) {
             prologueSpec.emitFieldsAndCtor(cw, className);
-            compiler.emitFusedBoxedTryExecuteMethod(cw, className, entryName, entryDesc, prologueSpec, pool, classState);
+            FusedMacroBytecodeCompiler.emitFusedBoxedTryExecuteMethod(
+                    compiler.abi(), cw, className, entryName, entryDesc, prologueSpec, pool, classState);
         }
         int entryAccess = prologueSpec != null ? (ACC_PRIVATE | ACC_STATIC) : (ACC_PUBLIC | ACC_STATIC);
         boolean writeBackLastResult = prologueSpec != null && prologueSpec.writeBackLastResultToState();
@@ -507,7 +508,8 @@ final class CfgMethodOutliner {
         cw.visitSource(lf.sourceFile(), null);
         if (prologueSpec != null) {
             prologueSpec.emitFieldsAndCtor(cw, className);
-            compiler.emitFusedBoxedTryExecuteMethod(cw, className, entryName, entryDesc, prologueSpec, pool, classState);
+            FusedMacroBytecodeCompiler.emitFusedBoxedTryExecuteMethod(
+                    compiler.abi(), cw, className, entryName, entryDesc, prologueSpec, pool, classState);
         }
 
         emitOutlinedMethodsIntoClass(
@@ -689,7 +691,7 @@ final class CfgMethodOutliner {
                 primSpillVars, refSpillVars, splitBudgetBytes, writeBackLastResult, privateEntry, naming);
     }
 
-    private static McfBytecodeCompiler.LocalLayout buildRegionLocalLayout(
+    private static MethodEmitCtx.LocalLayout buildRegionLocalLayout(
             boolean isMacro, LoweredFunction lf, int layoutExtraSlots, StateUniverse u, BitSet regionUsedVars
     ) {
         boolean needLastSuccess = regionUsedVars.get(u.lastSuccess);
@@ -727,7 +729,7 @@ final class CfgMethodOutliner {
         for (int l = 0; l < needLoopFlag.length; l++) {
             needLoopFlag[l] = regionUsedVars.get(u.loopFlagVar(l));
         }
-        return McfBytecodeCompiler.LocalLayout.compactedForRegion(
+        return MethodEmitCtx.LocalLayout.compactedForRegion(
                 isMacro, lf, layoutExtraSlots,
                 needLastSuccess, needLastResult, needDirtyMask, needPresentMask,
                 needPromoted, needIrLocals, needCtxSave, needFork, needLoopFlag);
@@ -771,7 +773,7 @@ final class CfgMethodOutliner {
         int entryBlockLocal = extraSlot++;
         int layoutExtraSlots = (primSpillCount > 0 ? 1 : 0) + (refSpillCount > 0 ? 1 : 0) + 1;
 
-        McfBytecodeCompiler.LocalLayout layout = buildRegionLocalLayout(isMacro, lf, layoutExtraSlots, u, regionUsedVars);
+        MethodEmitCtx.LocalLayout layout = buildRegionLocalLayout(isMacro, lf, layoutExtraSlots, u, regionUsedVars);
 
         // Zero-initialize ONLY the compacted region-local slots for deterministic COMPUTE_FRAMES stackmaps
         compiler.emitLocalZeroInits(mv, lf, layout, -1);
@@ -815,7 +817,7 @@ final class CfgMethodOutliner {
             mv.visitLookupSwitchInsn(lbls[0], keys, lbls);
         }
 
-        McfBytecodeCompiler.MethodEmitCtx emitCtx = new McfBytecodeCompiler.MethodEmitCtx(
+        MethodEmitCtx emitCtx = new MethodEmitCtx(
                 mv, compiler.abi(), lf, layout, pool, resolver, blockLabels, isMacro,
                 paramNamesConstId, -1, false, nonPropMap, classState, intraClusterTargets);
 
@@ -1268,7 +1270,7 @@ final class CfgMethodOutliner {
     }
 
     private static void emitPackVar(
-            MethodVisitor mv, StateUniverse u, McfBytecodeCompiler.LocalLayout layout,
+            MethodVisitor mv, StateUniverse u, MethodEmitCtx.LocalLayout layout,
             int primSpillLocal, int refSpillLocal, int v, int primIdx, int refIdx
     ) {
         VarDesc vd = u.vars.get(v);
@@ -1300,7 +1302,7 @@ final class CfgMethodOutliner {
     }
 
     private static void emitUnpackVar(
-            MethodVisitor mv, RuntimeAbiSpec abi, StateUniverse u, McfBytecodeCompiler.LocalLayout layout,
+            MethodVisitor mv, RuntimeAbiSpec abi, StateUniverse u, MethodEmitCtx.LocalLayout layout,
             int primSpillLocal, int refSpillLocal, int v, int primIdx, int refIdx
     ) {
         VarDesc vd = u.vars.get(v);
@@ -1335,7 +1337,7 @@ final class CfgMethodOutliner {
         }
     }
 
-    private static int resolveJvmSlot(StateUniverse u, McfBytecodeCompiler.LocalLayout layout, VarDesc vd) {
+    private static int resolveJvmSlot(StateUniverse u, MethodEmitCtx.LocalLayout layout, VarDesc vd) {
         return switch (vd.kind) {
             case CTX_EXEC -> McfBytecodeCompiler.L_EXECUTOR;
             case CTX_X -> McfBytecodeCompiler.L_X;
