@@ -3105,9 +3105,12 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         queue.add(rootFn);
 
         boolean first = true;
-        while (!queue.isEmpty() && visited.size() < CLOSURE_MAX_FNS) {
+        while (!queue.isEmpty()) {
             IrFunction fn = queue.poll();
             builder.addFunction(fn);
+            if (!first && visited.size() >= CLOSURE_MAX_FNS) {
+                continue;
+            }
             List<ResourceId> directDeps;
             List<ResourceId> tagDeps;
             if (first) {

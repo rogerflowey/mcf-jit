@@ -332,4 +332,107 @@ class Tier2CallClusterRuntimeTest {
             assertFalse(rt.isClusterSlot(rootId));
         }
     }
+
+    @Test
+    void clusterMemberWithTruncatedRootClosureLoadsMemberCenteredPackForMacroSchema() {
+        ResourceId rootId = ResourceId.parse("t2m:root");
+        ResourceId midId = ResourceId.parse("t2m:mid");
+        ResourceId macroId = ResourceId.parse("t2m:check_macro");
+
+        // Callee declares (b, a) in REVERSE order from call-site boundArgNames (a, b)!
+        IrFunction macroFn = new IrFunction(
+                macroId,
+                FunctionKind.STRUCTURED_MACRO,
+                List.of(
+                        new MacroParamSchema("b", MacroParamSchema.MacroParamType.INT),
+                        new MacroParamSchema("a", MacroParamSchema.MacroParamType.INT)
+                ),
+                Region.of(
+                        new IrOp.WriteState(new StateLoc.Score(ScoreSlot.dummyNamed("#got_b", "s")),
+                                new Expr.MacroArg("b", ValueType.INT), false, 1),
+                        new IrOp.WriteState(new StateLoc.Score(ScoreSlot.dummyNamed("#got_a", "s")),
+                                new Expr.MacroArg("a", ValueType.INT), false, 2)
+                ),
+                ConstPool.EMPTY);
+        IrFunction midFn = new IrFunction(
+                midId,
+                FunctionKind.PLAIN,
+                List.of(),
+                Region.of(new IrOp.Call(
+                        new Callee.ParamMacro(macroId, List.of("a", "b"), null, null, null, null),
+                        List.of(Expr.Const.ofInt(11), Expr.Const.ofInt(22)), 0, 1)),
+                ConstPool.EMPTY);
+        IrFunction rootFn = new IrFunction(
+                rootId,
+                FunctionKind.PLAIN,
+                List.of(),
+                Region.of(new IrOp.Call(new Callee.Direct(midId), List.of(), 0, 1)),
+                ConstPool.EMPTY);
+
+        // Simulate CLOSURE_MAX_FNS truncation: root's closure contains [root, mid] ONLY (missing macroFn!),
+        // while mid's centered closure contains [mid, macroFn].
+        IrPack truncatedRootPack = IrPack.builder().dummyObjective("s").addFunction(rootFn).addFunction(midFn).build();
+        IrPack midCenteredPack = IrPack.builder().dummyObjective("s").addFunction(midFn).addFunction(macroFn).build();
+        IrPack macroPack = IrPack.builder().dummyObjective("s").addFunction(macroFn).build();
+
+        LazyFunctionProvider provider = new LazyFunctionProvider() {
+            @Override
+            public boolean functionExists(ResourceId id) {
+                return id.equals(rootId) || id.equals(midId) || id.equals(macroId);
+            }
+
+            @Override
+            public int estimateOpCount(ResourceId id) {
+                return functionExists(id) ? 4 : -1;
+            }
+
+            @Override
+            public java.util.Optional<IrPack> loadClosurePack(
+                    ResourceId id, boolean isMacro, java.util.Map<String, ObjectiveKind> objKinds
+            ) {
+                if (id.equals(rootId)) return java.util.Optional.of(truncatedRootPack);
+                if (id.equals(midId)) return java.util.Optional.of(midCenteredPack);
+                if (id.equals(macroId)) return java.util.Optional.of(macroPack);
+                return java.util.Optional.empty();
+            }
+
+            @Override
+            public List<ResourceId> resolveTagTargets(ResourceId tagId) {
+                return List.of();
+            }
+
+            @Override
+            public java.util.Map<String, ObjectiveKind> snapshotObjectiveKinds() {
+                return java.util.Map.of("s", ObjectiveKind.DUMMY);
+            }
+        };
+
+        List<Object[]> observedArgs = new java.util.ArrayList<>();
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                nonInlineConfig(1, false),
+                provider,
+                (fnId, isMacro, st, w, e, x, y, z, yaw, pitch, fl, args) -> {
+                    if (fnId.equals(macroId) && args != null) {
+                        observedArgs.add(args.clone());
+                    }
+                })) {
+            rt.compileNow(macroId, true);
+            rt.compileNow(rootId, false);
+            assertNotNull(rt.compileClusterNow(rootId));
+            assertTrue(rt.isClusterSlot(rootId));
+
+            MockWorld world = new MockWorld();
+            MockEntity player = world.spawnEntity("minecraft:player", "P", 0, 64, 0);
+            JitExecState st = rt.borrowState();
+            st.remainingQuota = 10_000;
+            assertEquals(ExecOutcome.EXECUTED_OK, rt.tryExecute(rootId, st, world, player, 0, 64, 0, 0f, 0f, 0));
+            rt.releaseState(st);
+
+            assertEquals(22, world.getScore("#got_b", "s"),
+                    "Cluster member must bind callee param 'b' (22) via member-centered pack, NOT call-site order!");
+            assertEquals(11, world.getScore("#got_a", "s"),
+                    "Cluster member must bind callee param 'a' (11) via member-centered pack, NOT call-site order!");
+            assertTrue(observedArgs.isEmpty(), "Macro must execute directly in JIT without fallback!");
+        }
+    }
 }

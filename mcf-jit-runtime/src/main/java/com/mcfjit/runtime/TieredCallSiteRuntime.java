@@ -2299,13 +2299,16 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
 
             long depT0 = System.nanoTime();
             try {
-                Set<String> depAssumed = IrTraversal.collectAssumedDummyObjectives(rawPack, depId);
+                IrPack depRawPack = packHasCompleteDirectNeighborhood(rawPack, depId)
+                        ? rawPack
+                        : gen.provider().loadClosurePack(depId, false, rawPack.objectiveKinds()).orElse(rawPack);
+                Set<String> depAssumed = IrTraversal.collectAssumedDummyObjectives(depRawPack, depId);
                 if (hasObjectiveChangedSince(depAssumed, objSnapStamp)) {
                     continue;
                 }
                 IrPack depOptPack = verifyIr
-                        ? pipeline.runWithStats(rawPack, depId, sharedAnalyses, true).pack()
-                        : pipeline.runForFunction(rawPack, depId, sharedAnalyses);
+                        ? pipeline.runWithStats(depRawPack, depId, sharedAnalyses, true).pack()
+                        : pipeline.runForFunction(depRawPack, depId, sharedAnalyses);
                 IrFunction depOptFn = depOptPack.function(depId);
                 if (depOptFn == null || depOptFn.kind() != FunctionKind.PLAIN) {
                     continue;
@@ -2381,6 +2384,66 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 }
             });
         }
+    }
+
+    /**
+     * Checks whether {@code pack} already contains every direct function and tag target referenced by
+     * {@code fnId}. When a root-centered closure pack was truncated before a depth-2+ member's direct
+     * callees (e.g. a {@code Callee.ParamMacro} whose authoritative {@code MacroParamSchema} lives
+     * outside the root closure), non-root compilation loads a member-centered closure pack instead so
+     * schema resolution, tag devirtualization, and effect analysis match standalone Tier-1 exactly.
+     */
+    private static boolean packHasCompleteDirectNeighborhood(IrPack pack, ResourceId fnId) {
+        if (pack == null || fnId == null) {
+            return false;
+        }
+        IrFunction fn = pack.function(fnId);
+        if (fn == null) {
+            return false;
+        }
+        boolean[] complete = new boolean[]{true};
+        IrTraversal.forEachOp(fn.body(), op -> {
+            if (!complete[0]) return;
+            if (op instanceof com.mcfjit.ir.model.IrOp.Call call) {
+                switch (call.target()) {
+                    case Callee.Direct d -> {
+                        if (pack.function(d.target()) == null) complete[0] = false;
+                    }
+                    case Callee.ParamMacro pm -> {
+                        if (pack.function(pm.target()) == null) complete[0] = false;
+                    }
+                    case Callee.DynamicMacro dm -> {
+                        if (pack.function(dm.target()) == null) complete[0] = false;
+                    }
+                    case Callee.Tag t -> {
+                        if (!pack.isTagKnown(t.tagId())) {
+                            complete[0] = false;
+                        } else {
+                            for (ResourceId tid : pack.tagTargets(t.tagId())) {
+                                if (pack.function(tid) == null) {
+                                    complete[0] = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    case Callee.TagMacro tm -> {
+                        if (!pack.isTagKnown(tm.tagId())) {
+                            complete[0] = false;
+                        } else {
+                            for (ResourceId tid : pack.tagTargets(tm.tagId())) {
+                                if (pack.function(tid) == null) {
+                                    complete[0] = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    case Callee.DynamicTarget ignored -> {}
+                }
+            }
+        });
+        return complete[0];
     }
 
     private static void enqueuePlainCallee(
@@ -2619,6 +2682,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             boolean verifyIr = config.verifyIrOnCompile() || HiddenClassLoader.isGlobalVerifyEnabled();
             AnalysisManager sharedAnalyses = new AnalysisManager();
             Map<ResourceId, Set<Integer>> nonPropLoopsByMember = new HashMap<>();
+            Map<ResourceId, IrPack> memberRawPacks = new HashMap<>();
 
             ClusterPlanner.MemberEligibility eligibility = new ClusterPlanner.MemberEligibility() {
                 @Override
@@ -2641,9 +2705,13 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                     return null;
                 }
                 try {
+                    IrPack memberRawPack = (memberId.equals(slot.id) || packHasCompleteDirectNeighborhood(rawPack, memberId))
+                            ? rawPack
+                            : gen.provider().loadClosurePack(memberId, false, objKinds).orElse(rawPack);
+                    memberRawPacks.put(memberId, memberRawPack);
                     IrPack optPack = verifyIr
-                            ? pipeline.runWithStats(rawPack, memberId, sharedAnalyses, true).pack()
-                            : pipeline.runForFunction(rawPack, memberId, sharedAnalyses);
+                            ? pipeline.runWithStats(memberRawPack, memberId, sharedAnalyses, true).pack()
+                            : pipeline.runForFunction(memberRawPack, memberId, sharedAnalyses);
                     IrFunction optFn = optPack.function(memberId);
                     if (optFn == null || optFn.kind() != FunctionKind.PLAIN) {
                         return null;
@@ -2678,7 +2746,8 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
 
             Set<String> assumedDummies = new LinkedHashSet<>();
             for (ResourceId mid : plan.members()) {
-                assumedDummies.addAll(IrTraversal.collectAssumedDummyObjectives(rawPack, mid));
+                IrPack mPack = memberRawPacks.getOrDefault(mid, rawPack);
+                assumedDummies.addAll(IrTraversal.collectAssumedDummyObjectives(mPack, mid));
             }
             Set<String> immutableAssumed = assumedDummies.isEmpty() ? Set.of() : Set.copyOf(assumedDummies);
             if (hasObjectiveChangedSince(immutableAssumed, objSnapStamp)) {

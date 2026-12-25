@@ -243,4 +243,45 @@ class ClusterPlannerTest {
         assertEquals(0L, calls, "Non-barrier VANILLA_ACTION_CMD callee must inline cleanly");
         assertEquals(0L, retBranches, "Non-returning VANILLA_ACTION_CMD must not split CFG with BranchIfCalleeReturned");
     }
+
+    @Test
+    void missingParamMacroCalleeDemotesFailClosedToDynamicMacro() {
+        ResourceId missingMacro = ResourceId.parse("fm:missing_macro");
+        ResourceId callerId = ResourceId.parse("fm:caller");
+        IrFunction caller = new IrFunction(callerId, FunctionKind.PLAIN, List.of(),
+                Region.of(
+                        new IrOp.Call(
+                                new Callee.ParamMacro(missingMacro, List.of(), null, null,
+                                        new EntityRef.Self(), CompiledPath.parse("data")),
+                                List.of(), 0, 1),
+                        new IrOp.Call(
+                                new Callee.ParamMacro(missingMacro, List.of("a", "b"), null, null, null, null),
+                                List.of(Expr.Const.ofInt(1), Expr.Const.ofInt(2)), 1, 2)
+                ),
+                ConstPool.EMPTY);
+        // Deliberately omit missingMacro from pack (simulates closure truncation or oversized >500 callee)
+        IrPack truncatedPack = IrPack.builder().addFunction(caller).build();
+
+        SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true, false, false, false);
+        LoweredFunction lf = lowerer.lower(caller, truncatedPack);
+        IrVerifier.assertValid(lf);
+
+        List<LoweredInst.CallInst> calls = lf.blocks().stream()
+                .flatMap(bb -> bb.instructions().stream())
+                .filter(i -> i instanceof LoweredInst.CallInst)
+                .map(i -> (LoweredInst.CallInst) i)
+                .toList();
+        assertEquals(2, calls.size());
+        for (LoweredInst.CallInst ci : calls) {
+            assertInstanceOf(Callee.DynamicMacro.class, ci.target(),
+                    "Missing ParamMacro callee must fail closed to Callee.DynamicMacro instead of guessing targetParamNames!");
+            assertNull(ci.prepackedStaticMacroArgs(),
+                    "Demoted DynamicMacro call must not prepack static args with unverified parameter order");
+        }
+        long matCount = lf.blocks().stream()
+                .flatMap(bb -> bb.instructions().stream())
+                .filter(i -> i instanceof LoweredInst.CtxMaterialize)
+                .count();
+        assertTrue(matCount >= 2, "Demoted DynamicMacro calls must materialize execution context");
+    }
 }

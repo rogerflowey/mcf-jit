@@ -1586,6 +1586,7 @@ public final class SemanticToCfgLowerer {
                     }
                     emitFlushMask(flushMask, line);
 
+                    Callee effectiveTarget = call.target();
                     MacroCallDesc desc = null;
                     Object[] prepacked = null;
                     switch (call.target()) {
@@ -1593,16 +1594,33 @@ public final class SemanticToCfgLowerer {
                         case Callee.Tag ignored -> {}
                         case Callee.ParamMacro pm -> {
                             IrFunction callee = pack.function(pm.target());
-                            List<String> targetParams = callee != null
-                                    ? callee.params().stream().map(MacroParamSchema::name).toList()
-                                    : pm.boundArgNames();
-                            boolean borrowSafe = isMacroStorageBorrowSafe(
-                                    pm.argStorageNs(), pm.argStoragePath(), pm.target(), false, pack, effects);
-                            desc = new MacroCallDesc(pm.target(), pm.boundArgNames(), call.args(),
-                                    pm.argStorageNs(), pm.argStoragePath(), pm.argEntityTarget(), pm.argEntityPath(),
-                                    targetParams, false, null, null, borrowSafe);
-                            if (pm.argStorageNs() == null && pm.argEntityTarget() == null && !targetParams.isEmpty()) {
-                                prepacked = tryPrepackConstantMacroArgs(pm.boundArgNames(), call.args(), targetParams);
+                            if (callee == null) {
+                                // Fail-closed soundness: without the callee's authoritative MacroParamSchema
+                                // (e.g. closure truncation or oversized/missing callee), NEVER guess
+                                // targetParamNames from pm.boundArgNames() (which drops storage/entity args
+                                // or scrambles argument order). Demote safely to Callee.DynamicMacro so the
+                                // runtime builds the exact CompoundTag and binds against the real schema.
+                                containsOpaqueBarrier = true;
+                                emit(new LoweredInst.CtxMaterialize(line));
+                                effectiveTarget = new Callee.DynamicMacro(
+                                        pm.target(), pm.boundArgNames(),
+                                        pm.argStorageNs(), pm.argStoragePath(),
+                                        pm.argEntityTarget(), pm.argEntityPath());
+                                boolean borrowSafe = isMacroStorageBorrowSafe(
+                                        pm.argStorageNs(), pm.argStoragePath(), pm.target(), false, pack, effects);
+                                desc = new MacroCallDesc(pm.target(), pm.boundArgNames(), call.args(),
+                                        pm.argStorageNs(), pm.argStoragePath(), pm.argEntityTarget(), pm.argEntityPath(),
+                                        List.of(), false, null, null, borrowSafe);
+                            } else {
+                                List<String> targetParams = callee.params().stream().map(MacroParamSchema::name).toList();
+                                boolean borrowSafe = isMacroStorageBorrowSafe(
+                                        pm.argStorageNs(), pm.argStoragePath(), pm.target(), false, pack, effects);
+                                desc = new MacroCallDesc(pm.target(), pm.boundArgNames(), call.args(),
+                                        pm.argStorageNs(), pm.argStoragePath(), pm.argEntityTarget(), pm.argEntityPath(),
+                                        targetParams, false, null, null, borrowSafe);
+                                if (pm.argStorageNs() == null && pm.argEntityTarget() == null && !targetParams.isEmpty()) {
+                                    prepacked = tryPrepackConstantMacroArgs(pm.boundArgNames(), call.args(), targetParams);
+                                }
                             }
                         }
                         case Callee.DynamicMacro dm -> {
@@ -1626,7 +1644,7 @@ public final class SemanticToCfgLowerer {
                     }
 
                     boolean calleeMayRet = effects == null || effects.calleeMaySetReturn(call.target());
-                    emit(new LoweredInst.CallInst(call.target(), call.args(), call.callSiteId(),
+                    emit(new LoweredInst.CallInst(effectiveTarget, call.args(), call.callSiteId(),
                             desc, prepacked, needResult && calleeMayRet, exitBlockId, line,
                             insideReturnRun, calleeMayRet));
                     emitLoadMask(reloadMask, line);
