@@ -4,6 +4,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mcfjit.turbo.nbt.FilteringValueOutput;
+import com.mcfjit.turbo.nbt.LivingEntityEquipmentAccess;
 import com.mcfjit.turbo.nbt.PatchingValueInput;
 import com.mcfjit.turbo.nbt.SelectiveNbtKeys;
 import net.minecraft.core.Holder;
@@ -33,7 +34,7 @@ import java.util.Map;
  * so unrelated {@code Map.isEmpty()} calls (Vanilla or modded) can never be swallowed.
  */
 @Mixin(LivingEntity.class)
-public abstract class MixinLivingEntityFilterGuard {
+public abstract class MixinLivingEntityFilterGuard implements LivingEntityEquipmentAccess {
 
     @Shadow
     @Final
@@ -42,6 +43,11 @@ public abstract class MixinLivingEntityFilterGuard {
     @Shadow
     @Final
     protected EntityEquipment equipment;
+
+    @Override
+    public EntityEquipment dpturbo$getEquipment() {
+        return this.equipment;
+    }
 
     @WrapOperation(
             method = "addAdditionalSaveData(Lnet/minecraft/world/level/storage/ValueOutput;)V",

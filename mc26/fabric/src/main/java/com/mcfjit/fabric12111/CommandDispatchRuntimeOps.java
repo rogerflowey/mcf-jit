@@ -38,6 +38,7 @@ import net.minecraft.world.flag.FeatureFlags;
 //import net.minecraft.commands.Commands;
 //? }
 import net.minecraft.commands.arguments.EntityAnchorArgument;
+import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.commands.arguments.ResourceArgument;
 import net.minecraft.commands.arguments.coordinates.Coordinates;
 import net.minecraft.commands.arguments.coordinates.LocalCoordinates;
@@ -325,6 +326,16 @@ public final class CommandDispatchRuntimeOps {
         boolean tryExecuteSilent(JitExecState state, ServerLevel execLevel, CommandSourceStack css);
     }
 
+    @FunctionalInterface
+    interface BlueprintNativeLeaf {
+        boolean tryExecuteSilent(
+                JitExecState state,
+                ServerLevel execLevel,
+                CommandSourceStack css,
+                CommandContext<CommandSourceStack> leafCtx
+        );
+    }
+
     @Nullable
     private static DirectNativeLeaf tryBuildDirectNativeLeaf(
             String root, String trimmedCmd, @Nullable CommandContext<CommandSourceStack> top
@@ -492,13 +503,199 @@ public final class CommandDispatchRuntimeOps {
                     return true;
                 };
             }
+            if ("data".equals(root)) {
+                return tryBuildDataStorageDirectLeaf(top, nodes);
+            }
         } catch (Throwable ignored) {
             // Unexpected argument shape -> fall back cleanly to Vanilla command lambda.
         }
         return null;
     }
 
-    private static final class CachedActionMeta {
+    @Nullable
+    private static StorageOpKind classifyStorageModifyOp(String opName) {
+        return switch (opName) {
+            case "set" -> StorageOpKind.SET;
+            case "merge" -> StorageOpKind.MERGE;
+            case "append" -> StorageOpKind.APPEND;
+            case "prepend" -> StorageOpKind.PREPEND;
+            case "insert" -> StorageOpKind.INSERT;
+            default -> null;
+        };
+    }
+
+    @Nullable
+    private static DirectNativeLeaf tryBuildDataStorageDirectLeaf(
+            CommandContext<CommandSourceStack> top,
+            List<ParsedCommandNode<CommandSourceStack>> nodes
+    ) {
+        int n = nodes.size();
+        if (n < 4 || !"storage".equals(nodes.get(2).getNode().getName())) {
+            return null;
+        }
+        String sub = nodes.get(1).getNode().getName();
+        Identifier targetId = top.getArgument("target", Identifier.class);
+        if ("get".equals(sub)) {
+            if (n == 4) {
+                return (state, execLevel, css) -> css.isSilent()
+                        && NbtRuntimeOps.executeSilentStorageGet(state, execLevel, targetId, null, false, 1.0);
+            }
+            if (n == 5) {
+                NbtPathArgument.NbtPath path = top.getArgument("path", NbtPathArgument.NbtPath.class);
+                return (state, execLevel, css) -> css.isSilent()
+                        && NbtRuntimeOps.executeSilentStorageGet(state, execLevel, targetId, path, false, 1.0);
+            }
+            if (n == 6) {
+                NbtPathArgument.NbtPath path = top.getArgument("path", NbtPathArgument.NbtPath.class);
+                double scale = top.getArgument("scale", Double.class);
+                return (state, execLevel, css) -> css.isSilent()
+                        && NbtRuntimeOps.executeSilentStorageGet(state, execLevel, targetId, path, true, scale);
+            }
+            return null;
+        }
+        if ("remove".equals(sub) && n == 5) {
+            NbtPathArgument.NbtPath path = top.getArgument("path", NbtPathArgument.NbtPath.class);
+            return (state, execLevel, css) -> css.isSilent()
+                    && NbtRuntimeOps.executeSilentStorageRemove(state, execLevel, targetId, path);
+        }
+        if ("merge".equals(sub) && n == 5) {
+            CompoundTag patch = top.getArgument("nbt", CompoundTag.class);
+            return (state, execLevel, css) -> css.isSilent()
+                    && NbtRuntimeOps.executeSilentStorageMerge(state, execLevel, targetId, patch);
+        }
+        if ("modify".equals(sub) && n >= 8) {
+            StorageOpKind op = classifyStorageModifyOp(nodes.get(5).getNode().getName());
+            if (op == null) return null;
+            NbtPathArgument.NbtPath targetPath = top.getArgument("targetPath", NbtPathArgument.NbtPath.class);
+            int insertIdx = op == StorageOpKind.INSERT ? top.getArgument("index", Integer.class) : 0;
+            int srcStart = op == StorageOpKind.INSERT ? 7 : 6;
+            if (n == srcStart + 2 && "value".equals(nodes.get(srcStart).getNode().getName())) {
+                Tag val = top.getArgument("value", Tag.class);
+                return (state, execLevel, css) -> css.isSilent()
+                        && NbtRuntimeOps.executeSilentStorageModify(
+                                state, execLevel, targetId, targetPath, op, insertIdx, val, null, null);
+            }
+            if ((n == srcStart + 3 || n == srcStart + 4)
+                    && "from".equals(nodes.get(srcStart).getNode().getName())
+                    && "storage".equals(nodes.get(srcStart + 1).getNode().getName())) {
+                Identifier srcId = top.getArgument("source", Identifier.class);
+                NbtPathArgument.NbtPath srcPath = n == srcStart + 4
+                        ? top.getArgument("sourcePath", NbtPathArgument.NbtPath.class) : null;
+                return (state, execLevel, css) -> css.isSilent()
+                        && NbtRuntimeOps.executeSilentStorageModify(
+                                state, execLevel, targetId, targetPath, op, insertIdx, null, srcId, srcPath);
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    static BlueprintNativeLeaf tryBuildDataStorageBlueprintLeaf(
+            CommandContext<CommandSourceStack> sampleCtx
+    ) {
+        if (sampleCtx == null) return null;
+        try {
+            List<ParsedCommandNode<CommandSourceStack>> nodes = sampleCtx.getNodes();
+            int n = nodes.size();
+            if (n < 4 || !"data".equals(nodes.get(0).getNode().getName())
+                    || !"storage".equals(nodes.get(2).getNode().getName())) {
+                return null;
+            }
+            sampleCtx.getArgument("target", Identifier.class);
+            String sub = nodes.get(1).getNode().getName();
+            if ("get".equals(sub)) {
+                if (n == 4) {
+                    return (state, execLevel, css, ctx) -> css.isSilent()
+                            && NbtRuntimeOps.executeSilentStorageGet(
+                                    state, execLevel,
+                                    ctx.getArgument("target", Identifier.class),
+                                    null, false, 1.0);
+                }
+                if (n == 5) {
+                    sampleCtx.getArgument("path", NbtPathArgument.NbtPath.class);
+                    return (state, execLevel, css, ctx) -> css.isSilent()
+                            && NbtRuntimeOps.executeSilentStorageGet(
+                                    state, execLevel,
+                                    ctx.getArgument("target", Identifier.class),
+                                    ctx.getArgument("path", NbtPathArgument.NbtPath.class),
+                                    false, 1.0);
+                }
+                if (n == 6) {
+                    sampleCtx.getArgument("path", NbtPathArgument.NbtPath.class);
+                    sampleCtx.getArgument("scale", Double.class);
+                    return (state, execLevel, css, ctx) -> css.isSilent()
+                            && NbtRuntimeOps.executeSilentStorageGet(
+                                    state, execLevel,
+                                    ctx.getArgument("target", Identifier.class),
+                                    ctx.getArgument("path", NbtPathArgument.NbtPath.class),
+                                    true, ctx.getArgument("scale", Double.class));
+                }
+                return null;
+            }
+            if ("remove".equals(sub) && n == 5) {
+                sampleCtx.getArgument("path", NbtPathArgument.NbtPath.class);
+                return (state, execLevel, css, ctx) -> css.isSilent()
+                        && NbtRuntimeOps.executeSilentStorageRemove(
+                                state, execLevel,
+                                ctx.getArgument("target", Identifier.class),
+                                ctx.getArgument("path", NbtPathArgument.NbtPath.class));
+            }
+            if ("merge".equals(sub) && n == 5) {
+                sampleCtx.getArgument("nbt", CompoundTag.class);
+                return (state, execLevel, css, ctx) -> css.isSilent()
+                        && NbtRuntimeOps.executeSilentStorageMerge(
+                                state, execLevel,
+                                ctx.getArgument("target", Identifier.class),
+                                ctx.getArgument("nbt", CompoundTag.class));
+            }
+            if ("modify".equals(sub) && n >= 8) {
+                StorageOpKind op = classifyStorageModifyOp(nodes.get(5).getNode().getName());
+                if (op == null) return null;
+                sampleCtx.getArgument("targetPath", NbtPathArgument.NbtPath.class);
+                boolean hasIdx = op == StorageOpKind.INSERT;
+                if (hasIdx) {
+                    sampleCtx.getArgument("index", Integer.class);
+                }
+                int srcStart = hasIdx ? 7 : 6;
+                if (n == srcStart + 2 && "value".equals(nodes.get(srcStart).getNode().getName())) {
+                    sampleCtx.getArgument("value", Tag.class);
+                    return (state, execLevel, css, ctx) -> css.isSilent()
+                            && NbtRuntimeOps.executeSilentStorageModify(
+                                    state, execLevel,
+                                    ctx.getArgument("target", Identifier.class),
+                                    ctx.getArgument("targetPath", NbtPathArgument.NbtPath.class),
+                                    op,
+                                    hasIdx ? ctx.getArgument("index", Integer.class) : 0,
+                                    ctx.getArgument("value", Tag.class),
+                                    null, null);
+                }
+                if ((n == srcStart + 3 || n == srcStart + 4)
+                        && "from".equals(nodes.get(srcStart).getNode().getName())
+                        && "storage".equals(nodes.get(srcStart + 1).getNode().getName())) {
+                    sampleCtx.getArgument("source", Identifier.class);
+                    boolean hasSrcPath = n == srcStart + 4;
+                    if (hasSrcPath) {
+                        sampleCtx.getArgument("sourcePath", NbtPathArgument.NbtPath.class);
+                    }
+                    return (state, execLevel, css, ctx) -> css.isSilent()
+                            && NbtRuntimeOps.executeSilentStorageModify(
+                                    state, execLevel,
+                                    ctx.getArgument("target", Identifier.class),
+                                    ctx.getArgument("targetPath", NbtPathArgument.NbtPath.class),
+                                    op,
+                                    hasIdx ? ctx.getArgument("index", Integer.class) : 0,
+                                    null,
+                                    ctx.getArgument("source", Identifier.class),
+                                    hasSrcPath ? ctx.getArgument("sourcePath", NbtPathArgument.NbtPath.class) : null);
+                }
+            }
+        } catch (Throwable ignored) {
+            // Unexpected or modded argument shape -> fall back cleanly to Vanilla command lambda.
+        }
+        return null;
+    }
+
+    static final class CachedActionMeta {
         final String trimmedCmd;
         final Command<CommandSourceStack> directLeafCmd;
         final CommandContext<CommandSourceStack> directTopCtx;
@@ -570,18 +767,22 @@ public final class CommandDispatchRuntimeOps {
         final ParameterizedChainBlueprint<Object> blueprint;
         final String trimmedCmd;
         final int leafMode;
+        final boolean isDataRoot;
         final boolean mayMutateCss;
         final boolean allowMutableCss;
         final boolean preservesBlockSectionCache;
         @Nullable final Command<CommandSourceStack> directLeafCmd;
         volatile CommandSourceStack lastAllowedPermSrc;
+        @Nullable BlueprintNativeLeaf blueprintNativeLeaf;
+        volatile boolean blueprintNativeChecked;
 
         @SuppressWarnings({"unchecked", "rawtypes"})
         LinkedBlueprintAction(ParameterizedChainBlueprint<?> rawBlueprint) {
             this.blueprint = (ParameterizedChainBlueprint<Object>) rawBlueprint;
             this.trimmedCmd = trimOptionalPrefix(this.blueprint.trimmedSampleInput().trim());
             String root = firstCommandToken(this.trimmedCmd);
-            this.mayMutateCss = "team".equals(root) || "data".equals(root);
+            this.isDataRoot = "data".equals(root);
+            this.mayMutateCss = "team".equals(root) || this.isDataRoot;
             this.allowMutableCss = isMutableCssSafeRoot(root);
             this.preservesBlockSectionCache = isInPlaceBlockMutatorRoot(root);
             boolean singleStage = this.blueprint.isSingleExecuteStage();
@@ -761,22 +962,29 @@ public final class CommandDispatchRuntimeOps {
             Entity ent = SelectorRuntimeOps.resolveEntityRef(desc.argEntityTarget(), level, exec, x, y, z, callerArgs, callerParams);
             if (ent != null) {
                 CompiledPath ep = desc.argEntityPath() == null ? CompiledPath.ROOT : desc.argEntityPath();
-                CompoundTag saved;
-                if (ep.isEmpty()) {
-                    Set<String> needed = null;
-                    List<String> boundNames = desc.boundArgNames();
-                    for (int i = 0; i < targetParams.size(); i++) {
-                        String pname = targetParams.get(i);
-                        if (!boundNames.contains(pname)) {
-                            if (needed == null) needed = new HashSet<>(targetParams.size());
-                            needed.add(pname);
-                        }
-                    }
-                    saved = needed == null ? new CompoundTag() : EntityNbtFilterBridge.saveFilteredForRead(ent, needed);
+                Tag raw;
+                if (NbtRuntimeOps.isDirectEntityDataPath(ep, callerArgs, callerParams)
+                        && EntityNbtFilterBridge.hasDirectEntityDataKey(ent)
+                        && EntityNbtFilterBridge.usesVanillaSaveWithoutId(ent)) {
+                    raw = NbtRuntimeOps.readEntityCustomDataPathReadOnly(level, ent, ep, callerArgs, callerParams);
                 } else {
-                    saved = NbtRuntimeOps.saveEntityForCompiledPath(ent, ep);
+                    CompoundTag saved;
+                    if (ep.isEmpty()) {
+                        Set<String> needed = null;
+                        List<String> boundNames = desc.boundArgNames();
+                        for (int i = 0; i < targetParams.size(); i++) {
+                            String pname = targetParams.get(i);
+                            if (!boundNames.contains(pname)) {
+                                if (needed == null) needed = new HashSet<>(targetParams.size());
+                                needed.add(pname);
+                            }
+                        }
+                        saved = needed == null ? new CompoundTag() : EntityNbtFilterBridge.saveFilteredForRead(ent, needed);
+                    } else {
+                        saved = NbtRuntimeOps.saveEntityForCompiledPath(ent, ep, callerArgs, callerParams);
+                    }
+                    raw = NbtRuntimeOps.readMcTagPath(level, saved, ep, callerArgs, callerParams);
                 }
-                Tag raw = NbtRuntimeOps.readMcTagPath(level, saved, ep, callerArgs, callerParams);
                 if (raw instanceof CompoundTag cmp) {
                     entityCmp = cmp;
                 }
@@ -1199,8 +1407,18 @@ public final class CommandDispatchRuntimeOps {
                 state.lastResult = 0;
                 return;
             }
+            BlueprintNativeLeaf bpLeaf = null;
+            if (lba.isDataRoot) {
+                if (lba.blueprintNativeChecked) {
+                    bpLeaf = lba.blueprintNativeLeaf;
+                } else {
+                    bpLeaf = tryBuildDataStorageBlueprintLeaf(leafCtx);
+                    lba.blueprintNativeLeaf = bpLeaf;
+                    lba.blueprintNativeChecked = true;
+                }
+            }
             executeDirectLeaf(state, execLevel, lba.directLeafCmd, leafCtx,
-                    lba.mayMutateCss, lba.allowMutableCss, null, null, lba, true);
+                    lba.mayMutateCss, lba.allowMutableCss, null, null, bpLeaf, lba, true);
             if (mgr != null) mgr.recordMacroTemplateFastDispatch();
             return;
         }
@@ -2716,6 +2934,23 @@ public final class CommandDispatchRuntimeOps {
             @Nullable PermCheckCache permCache,
             boolean permAlreadyChecked
     ) {
+        executeDirectLeaf(state, execLevel, leafCmd, topCtx, mayMutateCss, allowMutableCss,
+                linkedAction, directNativeLeaf, null, permCache, permAlreadyChecked);
+    }
+
+    private static void executeDirectLeaf(
+            JitExecState state,
+            ServerLevel execLevel,
+            Command<CommandSourceStack> leafCmd,
+            CommandContext<CommandSourceStack> topCtx,
+            boolean mayMutateCss,
+            boolean allowMutableCss,
+            @Nullable LinkedVanillaAction linkedAction,
+            @Nullable DirectNativeLeaf directNativeLeaf,
+            @Nullable BlueprintNativeLeaf blueprintNativeLeaf,
+            @Nullable PermCheckCache permCache,
+            boolean permAlreadyChecked
+    ) {
         if (!state.strictQuota) {
             if (state.remainingQuota <= 0) {
                 state.lastSuccess = false;
@@ -2749,6 +2984,9 @@ public final class CommandDispatchRuntimeOps {
         }
         try {
             if (directNativeLeaf != null && directNativeLeaf.tryExecuteSilent(state, execLevel, css)) {
+                return;
+            }
+            if (blueprintNativeLeaf != null && blueprintNativeLeaf.tryExecuteSilent(state, execLevel, css, topCtx)) {
                 return;
             }
             CommandContext<CommandSourceStack> bound;

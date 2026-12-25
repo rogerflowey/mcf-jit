@@ -15,10 +15,15 @@ import com.mcfjit.turbo.mixin.AccessorCustomDataTag;
 import com.mcfjit.turbo.mixin.InvokerBaseContainerBlockEntity;
 import net.minecraft.core.NonNullList;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.item.component.CustomData;
+import net.minecraft.world.level.storage.loot.LootTable;
 //? }
 //? if >=1.21.6 {
 import com.mcfjit.turbo.mixin.AccessorEntityCustomData;
+import net.minecraft.world.ItemStackWithSlot;
+import net.minecraft.world.entity.EntityEquipment;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.level.storage.TagValueInput;
 import net.minecraft.world.level.storage.ValueInput;
@@ -27,6 +32,7 @@ import net.minecraft.world.level.storage.ValueInputContextHelper;
 //import com.mcfjit.turbo.mixin.AccessorMarkerData;
 //import net.minecraft.world.entity.Marker;
 //? }
+import com.mcfjit.turbo.mixin.AccessorMob;
 import net.minecraft.nbt.ByteTag;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.DoubleTag;
@@ -62,6 +68,8 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.RandomizableContainer;
+import net.minecraft.world.level.LevelReader;
+import net.minecraft.world.level.block.entity.BaseContainerBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.core.BlockPos;
@@ -448,6 +456,7 @@ public final class EntityNbtFilterBridge {
             case "Age" -> entity instanceof AgeableMob || entity instanceof ItemEntity;
             case "Sitting" -> entity instanceof TamableAnimal;
             case "SelectedItemSlot" -> entity instanceof Player;
+            case "data" -> hasDirectEntityDataKey(entity);
             default -> false;
         };
     }
@@ -684,6 +693,21 @@ public final class EntityNbtFilterBridge {
                 //? }
                 return true;
             }
+            case "data" -> {
+                if (!hasDirectEntityDataKey(entity)) {
+                    return false;
+                }
+                CompoundTag customTag = readEntityCustomDataReadOnly(entity);
+                if (customTag != null) {
+                    out.put("data", customTag.copy());
+                }
+                //? if <1.21.6 {
+                //else {
+                //    return false;
+                //}
+                //? }
+                return true;
+            }
             default -> {
                 return false;
             }
@@ -717,6 +741,55 @@ public final class EntityNbtFilterBridge {
             }
         }
     }
+
+    //? if >=1.21.6 {
+    @Nullable
+    private static CompoundTag trySaveDirectContainerKey(Entity entity, String wantedKey) {
+        if (!usesVanillaSaveWithoutId(entity)) {
+            return null;
+        }
+        if ("equipment".equals(wantedKey)) {
+            if (entity instanceof LivingEntity && ((Object) entity) instanceof LivingEntityEquipmentAccess acc) {
+                EntityEquipment eq = acc.dpturbo$getEquipment();
+                if (eq == null) {
+                    return null;
+                }
+                CompoundTag out = new CompoundTag();
+                if (!eq.isEmpty()) {
+                    DataResult<Tag> encoded = EntityEquipment.CODEC.encodeStart(
+                            getOrCreateRegistryOps(entity.registryAccess()),
+                            eq
+                    );
+                    encoded.result().ifPresent(tag -> out.put("equipment", tag));
+                }
+                preserveEmptyFilterSideEffects(entity);
+                return out;
+            }
+            return null;
+        }
+        if ("Inventory".equals(wantedKey) && entity instanceof Player player) {
+            Inventory inv = player.getInventory();
+            if (inv == null) {
+                return null;
+            }
+            TagValueOutput tmp = createTagValueOutput(entity.registryAccess());
+            inv.save(tmp.list("Inventory", ItemStackWithSlot.CODEC));
+            preserveEmptyFilterSideEffects(entity);
+            return tmp.buildResult();
+        }
+        if ("EnderItems".equals(wantedKey) && entity instanceof Player player) {
+            var ender = player.getEnderChestInventory();
+            if (ender == null) {
+                return null;
+            }
+            TagValueOutput tmp = createTagValueOutput(entity.registryAccess());
+            ender.storeAsSlots(tmp.list("EnderItems", ItemStackWithSlot.CODEC));
+            preserveEmptyFilterSideEffects(entity);
+            return tmp.buildResult();
+        }
+        return null;
+    }
+    //? }
 
     @Nullable
     private static CompoundTag trySaveDirectSingle(Entity entity, String wantedKey) {
@@ -864,6 +937,105 @@ public final class EntityNbtFilterBridge {
         //? }
     }
 
+    @Nullable
+    private static CompoundTag trySaveBlockEntityDirectSingleKey(BlockEntity be, String singleKey) {
+        if ("CustomName".equals(singleKey) && be instanceof BaseContainerBlockEntity bcb) {
+            if (bcb.getCustomName() == null) {
+                return new CompoundTag();
+            }
+            return null;
+        }
+        if ("LootTable".equals(singleKey) && be instanceof RandomizableContainer rc) {
+            var loot = rc.getLootTable();
+            CompoundTag out = new CompoundTag();
+            if (loot != null) {
+                //? if >=1.21.11 {
+                out.putString("LootTable", loot.identifier().toString());
+                //? } else if >=1.20.5 {
+                //out.putString("LootTable", loot.location().toString());
+                //? } else {
+                //out.putString("LootTable", loot.toString());
+                //? }
+            }
+            return out;
+        }
+        if ("LootTableSeed".equals(singleKey) && be instanceof RandomizableContainer rc) {
+            CompoundTag out = new CompoundTag();
+            if (rc.getLootTable() != null && rc.getLootTableSeed() != 0L) {
+                out.putLong("LootTableSeed", rc.getLootTableSeed());
+            }
+            return out;
+        }
+        return null;
+    }
+
+    /**
+     * Filtered {@link BlockEntity} NBT extraction for {@code BlockPredicate.matchesBlockEntity},
+     * serializing ONLY the top-level keys present in {@code predicate.tag()} (or short-circuiting
+     * empty / absent {@code CustomName} / {@code LootTable} checks completely).
+     *
+     * @return filtered {@link CompoundTag}, or {@code null} to delegate to Vanilla {@code saveWithFullMetadata}
+     */
+    @Nullable
+    public static CompoundTag saveBlockEntityFilteredForNbtPredicate(
+            @Nullable LevelReader level,
+            @Nullable BlockEntity be,
+            @Nullable HolderLookup.Provider registries,
+            @Nullable NbtPredicate predicate
+    ) {
+        if (be == null || predicate == null) {
+            return null;
+        }
+        MinecraftServer server = (level instanceof ServerLevel sl)
+                ? sl.getServer()
+                : (be.getLevel() instanceof ServerLevel sl ? sl.getServer() : null);
+        if (!TurboConfig.isNbtFilterEnabled(server)) {
+            return null;
+        }
+        CompoundTag expected = predicate.tag();
+        if (expected == null) {
+            return null;
+        }
+        int size = expected.size();
+        if (size == 0) {
+            TurboStats.recordNbtFilteredPredicate(server);
+            return new CompoundTag();
+        }
+        if (size == 1) {
+            //? if >=1.21.5 {
+            String singleKey = expected.keySet().iterator().next();
+            //? } else {
+            //String singleKey = expected.getAllKeys().iterator().next();
+            //? }
+            CompoundTag direct = trySaveBlockEntityDirectSingleKey(be, singleKey);
+            if (direct != null) {
+                TurboStats.recordNbtFilteredPredicate(server);
+                return direct;
+            }
+            //? if >=1.21.6 {
+            if (registries == null) {
+                return null;
+            }
+            TurboStats.recordNbtFilteredPredicate(server);
+            return saveBlockEntityFilteredSingle(be, registries, singleKey);
+            //? } else {
+            //return null;
+            //? }
+        }
+        //? if >=1.21.6 {
+        if (registries == null) {
+            return null;
+        }
+        TurboStats.recordNbtFilteredPredicate(server);
+        TagValueOutput delegate = createTagValueOutput(registries);
+        FilteringValueOutput filtered = FilteringValueOutput.forKeys(delegate, expected.keySet());
+        be.saveWithFullMetadata(filtered);
+        return delegate.buildResult();
+        //? } else {
+        //return null;
+        //? }
+    }
+
     // =========================================================================
     // 1b. SELECTIVE ENTITY & BLOCK-ENTITY WRITE (DUAL OF FilteringValueOutput)
     // =========================================================================
@@ -923,6 +1095,20 @@ public final class EntityNbtFilterBridge {
             @Nullable String modifiedTopKey,
             Predicate<CompoundTag> mutator
     ) {
+        return modifyEntitySelectiveSingle(entity, modifiedTopKey, false, mutator);
+    }
+
+    /**
+     * Variant of {@link #modifyEntitySelectiveSingle(Entity, String, Predicate)} that optionally
+     * runs a cheap {@link #saveFilteredSingle} no-op pre-check before {@link #saveEntityExcluding}
+     * (ideal for {@code data remove} where missing keys skip full-entity serialization completely).
+     */
+    public static boolean modifyEntitySelectiveSingle(
+            Entity entity,
+            @Nullable String modifiedTopKey,
+            boolean precheckNoOp,
+            Predicate<CompoundTag> mutator
+    ) {
         if (entity == null || entity instanceof Player) {
             return false;
         }
@@ -930,12 +1116,112 @@ public final class EntityNbtFilterBridge {
         int excludedMask = (modifiedTopKey != null && TurboConfig.isNbtFilterEnabled(server))
                 ? SelectiveNbtKeys.computeExcludedEntityMaskSingle(entity, modifiedTopKey)
                 : 0;
+        if (precheckNoOp && modifiedTopKey != null && excludedMask != 0) {
+            CompoundTag pre = saveFilteredSingle(entity, modifiedTopKey);
+            if (!mutator.test(pre)) {
+                return false;
+            }
+            int saveMask = excludedMask | SelectiveNbtKeys.keyBit(modifiedTopKey);
+            CompoundTag working = saveEntityExcluding(entity, saveMask);
+            if (pre.contains(modifiedTopKey)) {
+                working.put(modifiedTopKey, pre.get(modifiedTopKey));
+            } else {
+                working.remove(modifiedTopKey);
+            }
+            loadEntityExcluding(entity, working, excludedMask);
+            return true;
+        }
         CompoundTag working = saveEntityExcluding(entity, excludedMask);
         if (!mutator.test(working)) {
             return false;
         }
         loadEntityExcluding(entity, working, excludedMask);
         return true;
+    }
+
+    /**
+     * Direct {@code Mob.DeathLootTable} write/remove without {@code saveWithoutId} or {@code Entity.load}.
+     *
+     * @param newId {@code null} to remove {@code DeathLootTable}, or a loot table identifier string to set
+     * @return {@code 1} if changed, {@code 0} if already equal / already absent, or {@code -1} to fall back
+     */
+    public static int writeEntityDeathLootTable(Entity entity, @Nullable String newId) {
+        if (!(entity instanceof Mob) || !(((Object) entity) instanceof AccessorMob acc)) {
+            return -1;
+        }
+        //? if >=1.21.2 {
+        Optional<ResourceKey<LootTable>> cur = acc.dpturbo$getLootTable();
+        if (cur == null) {
+            cur = Optional.empty();
+        }
+        if (newId == null) {
+            if (cur.isEmpty()) {
+                return 0;
+            }
+            acc.dpturbo$setLootTable(Optional.empty());
+            return 1;
+        }
+        if (newId.isEmpty()) {
+            return -1;
+        }
+        net.minecraft.resources.Identifier id = net.minecraft.resources.Identifier.tryParse(newId);
+        if (id == null) {
+            return -1;
+        }
+        ResourceKey<LootTable> target = ResourceKey.create(Registries.LOOT_TABLE, id);
+        //? if >=1.21.11 {
+        if (cur.isPresent() && cur.get().equals(target) && cur.get().identifier().toString().equals(newId)) {
+        //? } else {
+        //if (cur.isPresent() && cur.get().equals(target) && cur.get().location().toString().equals(newId)) {
+        //? }
+            return 0;
+        }
+        acc.dpturbo$setLootTable(Optional.of(target));
+        return 1;
+        //? } else if >=1.20.5 {
+        //ResourceKey<LootTable> cur = acc.dpturbo$getLootTable();
+        //if (newId == null) {
+        //    if (cur == null) {
+        //        return 0;
+        //    }
+        //    acc.dpturbo$setLootTable(null);
+        //    return 1;
+        //}
+        //if (newId.isEmpty()) {
+        //    return -1;
+        //}
+        //net.minecraft.resources.Identifier id = net.minecraft.resources.Identifier.tryParse(newId);
+        //if (id == null) {
+        //    return -1;
+        //}
+        //ResourceKey<LootTable> target = ResourceKey.create(Registries.LOOT_TABLE, id);
+        //if (target.equals(cur) && cur.location().toString().equals(newId)) {
+        //    return 0;
+        //}
+        //acc.dpturbo$setLootTable(target);
+        //return 1;
+        //? } else {
+        //net.minecraft.resources.Identifier cur = acc.dpturbo$getLootTable();
+        //if (newId == null) {
+        //    if (cur == null) {
+        //        return 0;
+        //    }
+        //    acc.dpturbo$setLootTable(null);
+        //    return 1;
+        //}
+        //if (newId.isEmpty()) {
+        //    return -1;
+        //}
+        //net.minecraft.resources.Identifier target = net.minecraft.resources.Identifier.tryParse(newId);
+        //if (target == null) {
+        //    return -1;
+        //}
+        //if (target.equals(cur) && cur.toString().equals(newId)) {
+        //    return 0;
+        //}
+        //acc.dpturbo$setLootTable(target);
+        //return 1;
+        //? }
     }
 
     /**
@@ -975,19 +1261,68 @@ public final class EntityNbtFilterBridge {
             @Nullable String modifiedTopKey,
             Predicate<CompoundTag> mutator
     ) {
+        return modifyBlockEntitySelectiveSingle(level, pos, be, modifiedTopKey, false, mutator);
+    }
+
+    /**
+     * Variant of {@link #modifyBlockEntitySelectiveSingle(ServerLevel, BlockPos, BlockEntity, String, Predicate)}
+     * that optionally runs a single-key {@link #saveBlockEntityFilteredSingle} no-op pre-check before
+     * saving unrelated metadata/subtrees and running {@code loadWithComponents}.
+     */
+    public static boolean modifyBlockEntitySelectiveSingle(
+            ServerLevel level,
+            BlockPos pos,
+            BlockEntity be,
+            @Nullable String modifiedTopKey,
+            boolean precheckNoOp,
+            Predicate<CompoundTag> mutator
+    ) {
         if (be == null || level == null) {
             return false;
         }
-        boolean canSkipItems = false;
         //? if >=1.21.6 {
-        if (modifiedTopKey != null
+        boolean filterEnabled = TurboConfig.isNbtFilterEnabled(level.getServer());
+        boolean canSkipItems = modifiedTopKey != null
                 && !"Items".equals(modifiedTopKey)
                 && !"LootTable".equals(modifiedTopKey)
                 && !"LootTableSeed".equals(modifiedTopKey)
                 && ((Object) be) instanceof InvokerBaseContainerBlockEntity
                 && (!(be instanceof RandomizableContainer rc) || rc.getLootTable() == null)
-                && TurboConfig.isNbtFilterEnabled(level.getServer())) {
-            canSkipItems = true;
+                && filterEnabled;
+        if (precheckNoOp && modifiedTopKey != null && filterEnabled) {
+            CompoundTag pre = saveBlockEntityFilteredSingle(be, level.registryAccess(), modifiedTopKey);
+            if (!mutator.test(pre)) {
+                return false;
+            }
+            NonNullList<ItemStack> savedItems = null;
+            InvokerBaseContainerBlockEntity inv = null;
+            if (canSkipItems) {
+                inv = (InvokerBaseContainerBlockEntity) (Object) be;
+                savedItems = inv.dpturbo$getItems();
+            }
+            TagValueOutput out = createTagValueOutput(level.registryAccess());
+            boolean excludeItemsOnSave = canSkipItems
+                    || ("Items".equals(modifiedTopKey) && ((Object) be) instanceof InvokerBaseContainerBlockEntity);
+            if (excludeItemsOnSave) {
+                be.saveWithFullMetadata(ExcludingValueOutput.of(out, SelectiveNbtKeys.BIT_ITEMS));
+            } else {
+                be.saveWithFullMetadata(out);
+            }
+            CompoundTag working = out.buildResult();
+            if (pre.contains(modifiedTopKey)) {
+                working.put(modifiedTopKey, pre.get(modifiedTopKey));
+            } else {
+                working.remove(modifiedTopKey);
+            }
+            ValueInput in = createTagValueInput(level.registryAccess(), working);
+            be.loadWithComponents(in);
+            if (canSkipItems) {
+                inv.dpturbo$setItems(savedItems);
+            }
+            be.setChanged();
+            BlockState bs = level.getBlockState(pos);
+            level.sendBlockUpdated(be.getBlockPos(), bs, bs, 3);
+            return true;
         }
         if (canSkipItems) {
             InvokerBaseContainerBlockEntity inv = (InvokerBaseContainerBlockEntity) (Object) be;
@@ -1464,6 +1799,12 @@ public final class EntityNbtFilterBridge {
             preserveEmptyFilterSideEffects(entity);
             return out;
         }
+        //? if >=1.21.6 {
+        CompoundTag directContainer = trySaveDirectContainerKey(entity, wantedKey);
+        if (directContainer != null) {
+            return directContainer;
+        }
+        //? }
         CompoundTag direct = trySaveDirectSingle(entity, wantedKey);
         if (direct != null) {
             return direct;

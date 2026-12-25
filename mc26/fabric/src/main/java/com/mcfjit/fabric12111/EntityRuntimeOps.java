@@ -901,10 +901,8 @@ public final class EntityRuntimeOps {
         Entity e = SelectorRuntimeOps.resolveEntityRefObj(targetRefObj, level, exec, x, y, z, macroArgs, params);
         if (e == null) return false;
         CompiledPath path = (CompiledPath) pathObj;
-        if (!path.hasDynamicSegments()) {
-            Boolean fast = NbtRuntimeOps.tryFastEntityDataExists(e, path);
-            if (fast != null) return fast;
-        }
+        Boolean fast = NbtRuntimeOps.tryFastEntityDataExists(level, e, path, macroArgs, params);
+        if (fast != null) return fast;
         CompoundTag partial = NbtRuntimeOps.saveEntityForDataExists(e, path);
         return NbtRuntimeOps.readMcTagPath(level, partial, path, macroArgs, params) != null;
     }
@@ -953,10 +951,8 @@ public final class EntityRuntimeOps {
             return -1;
         }
         if (e == null) return -1;
-        if (!path.hasDynamicSegments()) {
-            Boolean fast = NbtRuntimeOps.tryFastEntityDataExists(e, path);
-            if (fast != null) return fast ? 1 : 0;
-        }
+        int fastCount = NbtRuntimeOps.tryFastEntityDataCount(level, e, path, macroArgs, params);
+        if (fastCount >= 0) return fastCount;
         CompoundTag partial = NbtRuntimeOps.saveEntityForDataExists(e, path);
         return NbtRuntimeOps.countMcTagPath(level, partial, path, macroArgs, params);
     }
