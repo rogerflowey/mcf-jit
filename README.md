@@ -44,7 +44,7 @@ Heavy datapacks — large RPG/CTM adventure maps, Animated Java rigs, massive ad
 
 | Minecraft Versions | Java | Loader & Dependencies | Branch / Release Line |
 |---|:---:|---|---|
-| **`1.20.4`**, **`1.21.1`**, **`1.21.4`**, **`1.21.8`**, **`1.21.11`** | **Java 21+** | Fabric Loader `>=0.18.0` + Fabric API | `main` (`v0.5.x`, 10 active JARs) |
+| **`1.20.4`**, **`1.21.1`**, **`1.21.4`**, **`1.21.8`**, **`1.21.11`** | **Java 21+** | Fabric Loader `>=0.18.0` + Fabric API | `main` (`v0.6.x`, 10 active JARs) |
 | **`26.1.2`**, **`26.3`**, **`26.4.1`** *(frozen)* | **Java 25+** | Fabric Loader `>=0.19.0` + Fabric API | [`freeze/mc-26`](https://github.com/rogerflowey/mcf-jit/tree/freeze/mc-26) (`v0.5.x`) |
 | **`1.20.1`** *(legacy)* | **Java 17+** | Fabric Loader `>=0.18.0` + Fabric API | [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1) (`v0.3.0-alpha.1`) |
 
