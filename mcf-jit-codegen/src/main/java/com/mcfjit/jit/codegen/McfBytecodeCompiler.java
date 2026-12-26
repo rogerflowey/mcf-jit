@@ -362,10 +362,45 @@ public final class McfBytecodeCompiler {
             SelectorAliasAnalysis.SnapshotAnalysis snapshots,
             CallSiteResolver resolver
     ) {
+        // Fast O(N) top-level linear chunking BEFORE monolithic CFG lowering for giant functions
+        // (avoids O(B^2) CFG/SSA/liveness blowup and gives each chunk its own 64-slot score-reg budget).
+        if (fn.body().ops().size() > TopLevelOutliner.LINEAR_SPLIT_OP_THRESHOLD) {
+            CompiledArtifact outlined = TopLevelOutliner.tryCompile(
+                    this, fn, pack, lowerer, effects, liveness, snapshots, resolver, null);
+            if (outlined != null) {
+                return outlined;
+            }
+        }
+
         Set<Integer> nonPropLoopIds = collectNonPropLoopIds(fn.body());
         LoweredFunction full = lowerer.lower(fn, pack, effects, liveness, snapshots);
         Map<Integer, int[]> fullNonProp = computeNonPropLoopsFromLowered(full, nonPropLoopIds);
-        return compileLoweredWithNonProp(full, resolver, fullNonProp);
+
+        if (!shouldSkipSingleMethodAttempt(full, splitBudgetBytes)) {
+            try {
+                CompiledArtifact single = compileLoweredSingle(full, resolver, fullNonProp);
+                int entrySize = single.methodBytecodeSizes().getOrDefault(single.entryMethodName(), 0);
+                if (entrySize <= splitBudgetBytes) {
+                    return single;
+                }
+            } catch (MethodTooLargeException ignored) {
+                // Fall through to TopLevelOutliner / CfgMethodOutliner
+            }
+        }
+
+        // Prefer zero-spill, zero-trampoline top-level linear chunking or direct switch outlining
+        // before falling back to the general Layer-2 CFG Region Outliner.
+        CompiledArtifact topOutlined = TopLevelOutliner.tryCompile(
+                this, fn, pack, lowerer, effects, liveness, snapshots, resolver, full);
+        if (topOutlined != null) {
+            return topOutlined;
+        }
+
+        boolean isMacro = full.kind() == FunctionKind.STRUCTURED_MACRO;
+        String entryName = isMacro ? "runMacro" : "run";
+        String className = makeClassName(full.id());
+        return CfgMethodOutliner.compileOutlinedFunction(
+                this, full, resolver, className, entryName, isMacro, splitBudgetBytes, fullNonProp);
     }
 
     // =========================================================================
