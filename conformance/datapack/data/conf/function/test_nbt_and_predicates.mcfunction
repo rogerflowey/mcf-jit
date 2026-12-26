@@ -8,9 +8,12 @@ execute as @e[tag=m_east,limit=1] store result score #nbt_root_ok conf_nbt if da
 execute as @e[tag=m_east,limit=1] store result score #nbt_root_miss conf_nbt if data entity @s {NoGravity:0b}
 execute as @e[tag=m_east,limit=1] store result score #nbt_root_pos conf_nbt run data get entity @s {NoGravity:1b}.Pos[0] 10
 
-# Entity NBT writes & read-back
+# Entity NBT writes & read-back (including selective write preserving unmodified CustomName on MC 1.20.4-1.21.11)
 execute as @e[tag=disp_1,limit=1] run data modify entity @s interpolation_duration set value 9
 execute as @e[tag=disp_1,limit=1] store result score #nbt_disp_after conf_nbt run data get entity @s interpolation_duration
+execute as @e[tag=vil_nw,limit=1] run data modify entity @s Offers.Recipes set value []
+execute as @e[tag=vil_nw,limit=1] run data merge entity @s {NoAI:1b,Invulnerable:1b}
+execute as @e[tag=vil_nw,limit=1] store result score #nbt_vil_has_name conf_nbt if data entity @s CustomName
 
 # Storage NBT operations (set, append, prepend, insert, remove, get with scale)
 data modify storage conf:st nbt.list set value [10,20]

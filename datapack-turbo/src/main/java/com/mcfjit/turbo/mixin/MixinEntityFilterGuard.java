@@ -12,6 +12,15 @@ import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.level.storage.ValueInput;
 import net.minecraft.world.level.storage.ValueOutput;
 import org.objectweb.asm.Opcodes;
+//? } else if >=1.21.2 {
+//import com.mcfjit.turbo.nbt.FilteringCompoundTag;
+//import com.mcfjit.turbo.nbt.PatchingCompoundTag;
+//import com.mcfjit.turbo.nbt.SelectiveNbtKeys;
+//import net.minecraft.nbt.CompoundTag;
+//import net.minecraft.network.chat.Component;
+//import net.minecraft.network.syncher.EntityDataAccessor;
+//import net.minecraft.network.syncher.SynchedEntityData;
+//import java.util.Optional;
 //? } else {
 //import com.mcfjit.turbo.nbt.FilteringCompoundTag;
 //import net.minecraft.nbt.CompoundTag;
@@ -39,6 +48,12 @@ public abstract class MixinEntityFilterGuard {
     @Shadow
     @Final
     private Set<String> tags;
+
+    //? if <1.21.6 && >=1.21.2 {
+    //@Shadow
+    //@Final
+    //private static EntityDataAccessor<Optional<Component>> DATA_CUSTOM_NAME;
+    //? }
 
     //? if >=1.21.6 {
     @WrapOperation(
@@ -153,6 +168,28 @@ public abstract class MixinEntityFilterGuard {
     //        return false;
     //    }
     //    return original.call(instance);
+    //}
+    //? }
+
+    //? if <1.21.6 && >=1.21.2 {
+    //@WrapOperation(
+    //        method = "load(Lnet/minecraft/nbt/CompoundTag;)V",
+    //        at = @At(
+    //                value = "INVOKE",
+    //                target = "Lnet/minecraft/network/syncher/SynchedEntityData;set(Lnet/minecraft/network/syncher/EntityDataAccessor;Ljava/lang/Object;)V"
+    //        )
+    //)
+    //private void dpturbo$preserveCustomNameOnPatchLoad(
+    //        SynchedEntityData instance,
+    //        EntityDataAccessor<?> key,
+    //        Object value,
+    //        Operation<Void> original,
+    //        @Local(argsOnly = true) CompoundTag nbt
+    //) {
+    //    if (key == DATA_CUSTOM_NAME && PatchingCompoundTag.shouldSkipBit(nbt, SelectiveNbtKeys.BIT_CUSTOM_NAME)) {
+    //        return;
+    //    }
+    //    original.call(instance, key, value);
     //}
     //? }
 }

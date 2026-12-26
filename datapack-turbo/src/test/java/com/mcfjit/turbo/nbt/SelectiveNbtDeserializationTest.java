@@ -278,5 +278,19 @@ class SelectiveNbtDeserializationTest {
                 }
             }
         }
+        // MC 1.21.2+ (both CompoundTag 1.21.2-1.21.5 and ValueInput >=1.21.6) clears CustomName
+        // when omitted from Entity.load; MixinEntityFilterGuard must guard against wiping it.
+        //? if >=1.21.2 {
+        Class<?> entityGuard = Class.forName("com.mcfjit.turbo.mixin.MixinEntityFilterGuard");
+        boolean hasCustomNameGuard = false;
+        for (Method m : entityGuard.getDeclaredMethods()) {
+            if ("dpturbo$preserveCustomNameOnPatchLoad".equals(m.getName())) {
+                hasCustomNameGuard = true;
+                break;
+            }
+        }
+        assertTrue(hasCustomNameGuard,
+                "MixinEntityFilterGuard must declare dpturbo$preserveCustomNameOnPatchLoad on MC >=1.21.2");
+        //? }
     }
 }

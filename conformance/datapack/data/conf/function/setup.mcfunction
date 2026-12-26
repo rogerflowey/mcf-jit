@@ -30,7 +30,7 @@ summon minecraft:marker -2 64 0 {Tags:["conf_ent","conf_a","conf_tie","m_west"],
 summon minecraft:marker 0 64 2 {Tags:["conf_ent","conf_a","conf_b","conf_tie","m_south"],NoGravity:1b,Silent:1b}
 summon minecraft:armor_stand 0 64 -4 {Tags:["conf_ent","conf_b","as_north"],NoGravity:1b,Invulnerable:1b,Silent:1b}
 summon minecraft:pig 3 64 4 {Tags:["conf_ent","conf_a","pig_se"],NoGravity:1b,Silent:1b,NoAI:1b}
-summon minecraft:villager -3 64 -4 {Tags:["conf_ent","conf_b","vil_nw"],NoGravity:1b,Silent:1b,NoAI:1b,VillagerData:{level:2,profession:"minecraft:librarian",type:"minecraft:plains"}}
+summon minecraft:villager -3 64 -4 {Tags:["conf_ent","conf_b","vil_nw"],NoGravity:1b,Silent:1b,NoAI:1b,CustomName:'{"translate":"conf.named_villager"}',VillagerData:{level:2,profession:"minecraft:librarian",type:"minecraft:plains"}}
 summon minecraft:zombie 5 64 0 {Tags:["conf_ent","conf_mob","zom_e"],NoGravity:1b,Silent:1b,NoAI:1b}
 summon minecraft:item_display 1 65 1 {Tags:["conf_ent","conf_disp","disp_1"],NoGravity:1b,interpolation_duration:4}
 
